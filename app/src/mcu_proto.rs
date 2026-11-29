@@ -1160,3 +1160,23 @@ mod tests {
             .collect()
     }
 }
+#[cfg(test)]
+mod responder_compat {
+    use super::*;
+
+    #[test]
+    fn decodes_a_responder_frame() {
+        // Exactly what emulator/mcu_responder.py emits for a 0x1006 reply
+        // reporting 77.3% and 201 W.
+        let hex = "0001010a000700061000000503c900d4";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let f = decode(&bytes).expect("responder frame must decode");
+        assert_eq!(f.typ, TYPE_RESPONSE);
+        assert_eq!(f.seq, 7);
+        assert_eq!(f.command, CMD_READ_BATTERY_INFO);
+        assert_eq!(&f.data[..], &[0x05, 0x03, 0xc9, 0x00]);
+    }
+}

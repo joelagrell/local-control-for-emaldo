@@ -141,7 +141,7 @@ hardware:
   317/349/365, health 98–100 %, 15–27 °C. This is now decoded by
   `driver/src/can.rs` and shown in the driver UI.
 
-## MCU sysfs (validated live 2026-11-25)
+## MCU sysfs
 
 `/sys/class/mcu/mcu1/` on the live battery (read by the Rust driver every
 poll cycle; values are raw — semantics of the flags still vendor-specific):
@@ -161,7 +161,7 @@ poll cycle; values are raw — semantics of the flags still vendor-specific):
 | `network_4g_power` | `0` | rw | do not write |
 | `mcu_rst` | — | **write-only** | vendor recovery reset (pulse); do not use in normal operation. Pulsed once in the 2026-11-25 MCU window; no responses followed. |
 
-## MCU protocol: Bmtp over the vendor "tower" serial codec (recovered 2026-11-25)
+## MCU protocol: Bmtp over the vendor "tower" serial codec
 
 The housekeeping MCU speaks the Bmtp message protocol over `/dev/mcu1`
 (live) / `/dev/ttymxc2` (emulator); the MCU is a register bridge/IO
@@ -235,7 +235,7 @@ register bridge if you are talking to the MCU. The driver's live read path
 uses the CAN/BMS bus, and its Modbus RTU poll targets the CH9344 inverter
 ports.
 
-### Live result on the MCU link (controlled window, 2026-11-25)
+### Live result on the MCU link
 
 - `/dev/mcu1` has the write quirk: `write()` returns the driver's packet
   size (20) for a 12-byte Bmtp frame; `std::io::Write::write_all` panics.

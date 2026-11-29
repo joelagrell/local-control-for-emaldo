@@ -409,7 +409,7 @@ fn login_answer_points_at_the_bridge_and_carries_the_provisioned_identity() {
             "POST",
             path,
             body.as_bytes(),
-            "192.168.50.20:40000".parse().unwrap(),
+            "192.168.240.20:40000".parse().unwrap(),
             &[],
         );
         let env: Value = serde_json::from_slice(&api.handle(&r).body).unwrap();
@@ -464,7 +464,7 @@ fn login_answer_points_at_the_bridge_and_carries_the_provisioned_identity() {
 fn ui_requires_setup_then_authentication() {
     let (_dir, bridge) = fixture("ui");
     let ui = Ui::new(bridge.clone());
-    let lan: SocketAddr = "192.168.50.20:40001".parse().unwrap();
+    let lan: SocketAddr = "192.168.240.20:40001".parse().unwrap();
     let internet: SocketAddr = "203.0.113.9:40002".parse().unwrap();
 
     // Nothing but the shared page and the setup probe until an operator
@@ -664,10 +664,10 @@ fn mode_switch_rewrites_only_the_managed_hosts_block() {
     assert!(st["pin_line"].as_str().unwrap().contains("api.emaldo.com"));
 
     // Pinning twice must not duplicate the block.
-    mode::pin_hosts(&bridge, "192.168.50.186").unwrap();
+    mode::pin_hosts(&bridge, "192.168.240.186").unwrap();
     let text = std::fs::read_to_string(&hosts).unwrap();
     assert_eq!(text.matches("emaldo-local (managed)").count() / 2, 1, "block duplicated: {text}");
-    assert!(text.contains("192.168.50.186"));
+    assert!(text.contains("192.168.240.186"));
     assert!(!text.contains("203.0.113.10\n"));
 
     // Vendor mode: the block disappears, everything else is untouched.
@@ -695,7 +695,7 @@ fn mode_switch_moves_the_vendor_app_endpoint_key() {
     )
     .unwrap();
 
-    mode::pin_app_config(&bridge, "192.168.50.185").unwrap();
+    mode::pin_app_config(&bridge, "192.168.240.185").unwrap();
     let text = std::fs::read_to_string(&appcfg).unwrap();
     let live_urls = text
         .lines()
@@ -704,7 +704,7 @@ fn mode_switch_moves_the_vendor_app_endpoint_key() {
     // A duplicate key would make the app ignore the whole file and dial the
     // vendor again, so only the pinned pair may be live assignments.
     assert_eq!(live_urls, 2, "duplicate endpoint keys: {text}");
-    assert!(text.contains("https://192.168.50.185:443"), "not pinned: {text}");
+    assert!(text.contains("https://192.168.240.185:443"), "not pinned: {text}");
     assert!(
         text.contains("home_id = \"6ac8a4b4c4eee0acceaf7f77\""),
         "vendor keys were lost"
@@ -712,21 +712,21 @@ fn mode_switch_moves_the_vendor_app_endpoint_key() {
     assert_eq!(mode::app_config_status(&bridge)["pinned"], json!(true));
     assert_eq!(
         mode::app_config_status(&bridge)["base_url"],
-        json!("https://192.168.50.185:443")
+        json!("https://192.168.240.185:443")
     );
 
-    mode::pin_app_config(&bridge, "192.168.50.186").unwrap();
+    mode::pin_app_config(&bridge, "192.168.240.186").unwrap();
     let text = std::fs::read_to_string(&appcfg).unwrap();
     assert_eq!(
         text.matches("emaldo-local (managed)").count() / 2,
         1,
         "block duplicated: {text}"
     );
-    assert!(text.contains("192.168.50.186"));
+    assert!(text.contains("192.168.240.186"));
     // Re-pinning must not park the previous pin: vendor mode has to restore the
     // app's own endpoint, not an address we made up earlier.
     assert!(
-        !text.contains(r#"# base_url = "https://192.168.50.185:443""#),
+        !text.contains(r#"# base_url = "https://192.168.240.185:443""#),
         "old pin parked: {text}"
     );
     assert!(
@@ -752,7 +752,7 @@ fn vendor_mode_deletes_an_app_config_that_only_held_our_keys() {
     let appcfg = PathBuf::from(bridge.cfg.get().app_config_file);
     assert!(!appcfg.exists(), "the vendor app ships no config file");
 
-    mode::pin_app_config(&bridge, "192.168.50.185").unwrap();
+    mode::pin_app_config(&bridge, "192.168.240.185").unwrap();
     assert!(appcfg.exists());
     assert_eq!(
         std::fs::metadata(&appcfg).unwrap().permissions().mode() & 0o777,
@@ -869,7 +869,7 @@ fn bridge_config_round_trips_the_mqtt_section() {
 fn the_page_is_one_document_for_both_roles() {
     let (_dir, bridge) = fixture("unified");
     let ui = Ui::new(bridge.clone());
-    let lan: SocketAddr = "192.168.50.20:40010".parse().unwrap();
+    let lan: SocketAddr = "192.168.240.20:40010".parse().unwrap();
 
     // Unauthenticated: the page is still served (it carries the sign-in), and
     // it is the same document the driver role embeds.
@@ -883,6 +883,15 @@ fn the_page_is_one_document_for_both_roles() {
     assert!(page.contains("data-pane=\"driver\""));
     // No legacy standalone sign-in pages survive.
     assert!(!page.contains("emaldo-local sign in"));
+}
+
+#[test]
+fn both_roles_serve_the_page_script() {
+    // The page loads /app.js; the driver role served only index.html and the
+    // document came up empty.
+    for src in [include_str!("../web.rs"), include_str!("../bridge/ui.rs")] {
+        assert!(src.contains("/app.js"), "a role does not serve the page script");
+    }
 }
 
 #[test]
@@ -934,7 +943,7 @@ fn the_login_form_sends_the_typed_user_not_a_default() {
 fn the_role_probe_answers_before_login() {
     let (_dir, bridge) = fixture("roleprobe");
     let ui = Ui::new(bridge.clone());
-    let lan: SocketAddr = "192.168.50.21:40011".parse().unwrap();
+    let lan: SocketAddr = "192.168.240.21:40011".parse().unwrap();
     let p: Value = serde_json::from_slice(&ui.handle(&req("GET", "/api/v1/role", b"", lan, &[])).body).unwrap();
     assert_eq!(p["role"], json!("bridge"));
     assert_eq!(p["authed"], json!(false));
@@ -959,7 +968,7 @@ fn dotted_config_keys_reach_policy_fields() {
     // knew these paths the write was silently dropped.
     let (_dir, bridge) = fixture("dotted");
     let ui = Ui::new(bridge.clone());
-    let lan: SocketAddr = "192.168.50.22:40012".parse().unwrap();
+    let lan: SocketAddr = "192.168.240.22:40012".parse().unwrap();
     let users: BTreeMap<String, crate::bridge::config::User> =
         [("op".to_string(), crate::bridge::config::new_user("correct battery horse"))]
             .into_iter()
@@ -991,7 +1000,7 @@ fn a_restart_request_outside_systemd_is_refused() {
     // raise a polkit prompt); the handler must refuse instead.
     let (_dir, bridge) = fixture("restartguard");
     let ui = Ui::new(bridge.clone());
-    let lan: SocketAddr = "192.168.50.23:40013".parse().unwrap();
+    let lan: SocketAddr = "192.168.240.23:40013".parse().unwrap();
     let users: BTreeMap<String, crate::bridge::config::User> =
         [("op".to_string(), crate::bridge::config::new_user("correct battery horse"))]
             .into_iter()

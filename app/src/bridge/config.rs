@@ -683,9 +683,9 @@ mod lan_tests {
 
     #[test]
     fn lan_prefixes_gate_the_operator_ui() {
-        let cidrs = ["192.168.50.0/24".to_string(), "10.7.1.9".to_string()];
-        assert!(lan_allowed(&cidrs, ip("192.168.50.1")));
-        assert!(lan_allowed(&cidrs, ip("192.168.50.254")));
+        let cidrs = ["192.168.240.0/24".to_string(), "10.7.1.9".to_string()];
+        assert!(lan_allowed(&cidrs, ip("192.168.240.1")));
+        assert!(lan_allowed(&cidrs, ip("192.168.240.254")));
         assert!(lan_allowed(&cidrs, ip("127.0.0.1")));
         assert!(lan_allowed(&cidrs, ip("10.7.1.9")));
         // The battery's LTE address and the wider 10/8 must not sneak in.
@@ -694,7 +694,7 @@ mod lan_tests {
         assert!(!lan_allowed(&cidrs, ip("203.0.113.7")));
         assert!(!lan_allowed(&cidrs, ip("fe80::2")));
         // A malformed prefix never grants access.
-        assert!(!lan_allowed(&["192.168.50.0/33".to_string()], ip("192.168.50.5")));
-        assert!(!lan_allowed(&["not-a-prefix".to_string()], ip("192.168.50.5")));
+        assert!(!lan_allowed(&["192.168.240.0/33".to_string()], ip("192.168.240.5")));
+        assert!(!lan_allowed(&["not-a-prefix".to_string()], ip("192.168.240.5")));
     }
 }

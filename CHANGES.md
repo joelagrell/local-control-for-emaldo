@@ -1,12 +1,25 @@
 # Changelog
 
-Dated entries, newest first. This is a chronological log of changes; for the
-current state of any subsystem read `docs/` (`REGISTERS.md`, `ISSUES.md`,
-`PROTOCOL.md`, …) and `app/README.md`.
+Dated entries, newest first.
+
+## boot-order unit removed
+
+`emaldo-netguard.service` was ordered `Before=network-pre.target` with
+`DefaultDependencies=no` and also stopped `pppd`/downed `ppp0`, putting it ahead
+of the vendor's own interface bring-up. The signature it produces is a unit with
+radios associated but no IP layer on any interface, and the vendor app then
+fails every network operation. BLE (read-only) confirms
+associated-but-no-address.
+
+The unit is removed, and the guard now runs as `ExecStartPre=` on
+`emaldo-local.service`, after `network-online.target`, where it cannot preempt
+the network stack or strand the box. The fault signature and the rule that
+prevents it are in `docs/NETWORK_BOOT_FAULTS.md`. Every other change from this
+day is unaffected and committed.
 
 ---
 
-# Deployed to the live unit (2026-11-27 14:0x UTC)
+# Deployed to the live unit 
 
 ARMv7 build pushed to `/root/emaldo-local/emaldo-local` (old binary kept as
 `backups/emaldo-local-20261127-1305`, config as `config.json.pre-deploy-*`).
@@ -22,7 +35,7 @@ Bridge soak running: 30 samples, one a minute.
 
 ---
 
-# E-ink: full clear at start, role-aware (2026-11-27, last)
+# E-ink: full clear at start, role-aware 
 
 Leftover pixels after a role switch came from two things: the boot clear only
 repainted the visible rectangle of the mapping, and nothing cleared the panel
@@ -37,7 +50,7 @@ Tests: 146 (2 new: full-mapping clear, role default).
 
 ---
 
-# Driver writes by default, --read-only (2026-11-27, last)
+# Driver writes by default, --read-only 
 
 The driver role owns the bus it runs on, so `control.writes_enabled` now
 defaults to **on** there; `emaldo-local driver --read-only` (in-memory only, the
@@ -50,7 +63,7 @@ Tests: 144 (2 new: role defaults, absent gate in an old document).
 
 ---
 
-# JSON only, with comments (2026-11-27, last)
+# JSON only, with comments 
 
 The TOML reader, the `toml` dependency and the standalone-install migration are
 gone: this project's config has only ever been JSON. `/root/config.toml` is the
@@ -71,7 +84,7 @@ Tests: 142 (2 new: new-key insertion, comment survival across a real save).
 
 ---
 
-# One config file, versioned API (2026-11-27, later)
+# One config file, versioned API 
 
 **API is versioned again**: every route lives under `/api/v1/` in both roles
 (`/api/v1/role`, `/api/v1/status`, `/api/v1/stream`, …) and the page calls only
@@ -103,7 +116,7 @@ migration).
 
 ---
 
-# One page, one port, one auth model (2026-11-27)
+# One page, one port, one auth model 
 
 The two operator UIs are one document (`app/src/web/index.html`), embedded by
 both roles; panes carry `data-pane="bridge|driver"` and the page asks
@@ -147,7 +160,7 @@ login, status, SSE frame, history, password change, LAN gate drop
 
 ---
 
-# The optimizer runs in the bridge role too (2026-11-26)
+# The optimizer runs in the bridge role too 
 
 Cost-aware control no longer needs the Modbus side of the house. The bridge role
 now fills the shared `telemetry::State` from the module's E2E reports
@@ -255,7 +268,7 @@ clobber flag.
 
 ---
 
-# Bridge role publishes telemetry; three E2E/MQTT fixes (2026-11-26)
+# Bridge role publishes telemetry; three E2E/MQTT fixes 
 
 The bridge role now feeds the shared `telemetry::State` and publishes it, so a
 single MQTT/HA surface works whichever role is running. New

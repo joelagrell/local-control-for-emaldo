@@ -14,7 +14,7 @@ test bench tooling. The roles differ in what they keep and what they give up.
 
 ## One binary, two roles
 
-Since 2026-11-26 the two approaches are **one Rust package** (`app/`, binary
+The two approaches are **one Rust package** (`app/`, binary
 `emaldo-local`) with two roles selected by the leading command word:
 
 | role | command | what it does |
@@ -35,7 +35,7 @@ the vendor out** (cloud + its remote-access tunnel) — plus the safety and
 reversal steps — is in [`docs/ACCESS.md`](docs/ACCESS.md). Read it before
 changing anything on a live box.
 
-### Status (2026-11-26)
+### Status 
 
 | | bridge role | driver role |
 |---|---|---|

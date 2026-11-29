@@ -6,3 +6,5 @@ bin/
 app/target/
 bridge/target/
 /target/
+docs/boot0.img
+emulator/logs/

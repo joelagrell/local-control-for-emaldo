@@ -1,0 +1,56 @@
+# Serial console on the Power Core 2.0
+
+The SoC's only console is `ttymxc0`, configured on the kernel command line as
+`console=ttymxc0,115200`. `serial-getty@.service` is enabled, so a login prompt
+appears whenever the kernel reaches userspace. This is a full root shell and
+the least invasive way to inspect a unit that will not come up on the network.
+
+## Parameters
+
+| | |
+|---|---|
+| Port | `ttymxc0` (UART1 on the i.MX6ULL EVK reference design) |
+| Format | **115200 8N1**, no flow control |
+| 3.3 V USB-TTL adapter | `picocom -b 115200 /dev/ttyUSB0` |
+| Wiring | GND–GND, adapter RX ← board TX, adapter TX → board RX |
+
+Leave the adapter's 3.3 V line disconnected; the board supplies its own power.
+Cross the data lines — a straight-through connection produces silence, not
+garbage.
+
+## USB-C is not the console
+
+The front USB-C port is the OTG data port, and a **charge-only cable gives no
+enumeration** with a host. It carries the SoC console only when u-boot is built
+to expose it, which is what the CDC-ACM port in `sources/u-boot/` provides; with
+the stock images it carries no console at all.
+
+## Pads and test points
+
+Several `TP*` test points exist on the carrier, and `J65` (three pads near
+`VCC_MCU`/`VCC_SWDIO`) is the cabinet MCU's debug port — UART2, not the SoC
+console. `VCC_3V3` and the `3V3/GND/TX2/RX2` column are likewise MCU-side.
+
+Before trusting a silent capture, loop the adapter's own TX to its RX and send
+a marker; if it does not come back at 115200, the fault is in the adapter or
+its leads, not on the board.
+
+## Boot stages visible on the console
+
+| Stage | What appears |
+|---|---|
+| ROM | nothing (it prints only on a console it was built for) |
+| u-boot | version banner, DDR init, then the prompt |
+| kernel | `console=ttymxc0` lines from early boot |
+| userspace | `serial-getty` login prompt |
+
+A board that reaches the kernel prompt but not the login prompt has stopped in
+early userspace — check the kernel line for `ro`/`rw` and the root filesystem
+argument before assuming the image is bad.
+
+## Seat check
+
+`systemd` on this unit also runs `serial-getty@ttymxc0`, which the vendor
+autologins on some images. Confirm with `systemctl is-enabled
+serial-getty@ttymxc0` rather than assuming; an image without it gives you
+u-boot and kernel output but no shell.

@@ -571,7 +571,7 @@ mod conn_wire_tests {
             &format!("mqtt://127.0.0.1:{port}"),
             "user",
             "pass",
-            "HMvSUfAafuYCokvv",
+            "HMvTESTDEVICE1",
             false,
             Some(("emaldo/powercore/status", b"offline".as_slice())),
         );
@@ -588,7 +588,7 @@ mod conn_wire_tests {
         assert_eq!(buf[9], 0xEE, "connect flags");
         assert_eq!(&buf[10..12], &[0x00, 0x3C], "keepalive 60");
         let clen = u16::from_be_bytes([buf[12], buf[13]]) as usize;
-        assert_eq!(&buf[14..14 + clen], b"HMvSUfAafuYCokvv", "client id");
+        assert_eq!(&buf[14..14 + clen], b"HMvTESTDEVICE1", "client id");
         let mut p = 14 + clen;
         let wlen = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
         assert_eq!(&buf[p + 2..p + 2 + wlen], b"emaldo/powercore/status", "will topic");

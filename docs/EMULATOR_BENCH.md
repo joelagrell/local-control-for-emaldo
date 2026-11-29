@@ -197,7 +197,7 @@ text out in functab order.
   remain 0 because they are fed by the master/cloud state, not the local
   MCU responses; SOC/battery data is local.
 
-## Bench-validating the MCU and CAN paths (2026-11-25)
+## Bench-validating the MCU and CAN paths
 
 MCU responder (replaces the logging stub; stop the app first because a pty
 slave has one read queue):
@@ -281,7 +281,7 @@ Never commit that file: it contains live end/chat secrets.
   `internal/diagchan` has no `/bmt/*` command-fetch endpoint; the vendor
   support SDK uses this same cloudr route.
 
-### Diagchan reachable on the app/users e2e channel (verified 2026-11-25)
+### Diagchan reachable on the app/users e2e channel
 
 Reproduced end to end on the emulator (v2.35.3) **and** on live v2.35.5 with
 **no firmware patch and no OTA**:
@@ -413,7 +413,7 @@ Two important qualifications found 2026-11-25:
 10. **`baseinfo_v1` is not a provisioning input.** It is the app's own filedb
     bucket store and changes when identity is persisted; do not try to forge it.
 
-## Running the app against the bridge role (2026-11-26)
+## Running the app against the bridge role
 
 What has to be true for the firmware in the guest to talk to `emaldo-local
 run` instead of the python sandbox, in the order that actually took:

@@ -1,0 +1,650 @@
+From eeba281570776759f9837a298d0d096d63c7d1d7 Mon Sep 17 00:00:00 2001
+From: Port Worker <port@localhost>
+Date: Sat, 28 Nov 2026 16:25:05 +0100
+Subject: [PATCH] i.MX6ULL: USB CDC-ACM console via DM ChipIdea UDC
+
+Port the ChipIdea device controller to the UDC uclass so that f_acm
+(CDC-ACM) can bind to it and be used as the u-boot console:
+
+- ci_udc: add a UCLASS_USB_GADGET_GENERIC driver with udc_start/udc_stop,
+  probe through usb_setup_ehci_gadget() and usb_add_gadget_udc(); keep the
+  legacy registration path when DM_USB_GADGET is disabled.  Guard the IRQ
+  and pullup paths against a torn-down controller.
+- f_acm: probe the UDC before registering the composite gadget (the uclass
+  only knows probed controllers); keep the console instance allocated and
+  inert when its function is unbound, so switching away cannot fault.
+- g_dnl: unbind an already active gadget function before registering the
+  new one, so commands such as 'ums' can take over from the USB console.
+- console: add CONFIG_CONSOLE_USB which registers usbacm before the UART
+  devices; with SYS_CONSOLE_IS_IN_ENV off this makes it the console.
+- board: instantiate the ci-udc device (board/freescale/mx6ullevk), add
+  a board DTS forcing OTG1 to peripheral mode.
+- build: mx6ull_14x14_evk_acm defconfig with the vendor DDR DCD carried
+  through a custom imximage config.
+- host tools: let rsa-sign build against OpenSSL 4 (ENGINE stubs).
+---
+ arch/arm/dts/Makefile                         |   1 +
+ arch/arm/dts/imx6ull-14x14-emaldo.dts         |  27 +++++
+ .../mx6ullevk/imximage-vendor-dcd.cfg         |  72 ++++++++++++
+ board/freescale/mx6ullevk/mx6ullevk.c         |  12 ++
+ common/Kconfig                                |  10 ++
+ common/stdio.c                                |  11 +-
+ configs/mx6ull_14x14_evk_acm_defconfig        |  87 ++++++++++++++
+ drivers/usb/gadget/ci_udc.c                   | 111 +++++++++++++++++-
+ drivers/usb/gadget/f_acm.c                    |  46 +++++++-
+ drivers/usb/gadget/g_dnl.c                    |  11 ++
+ lib/rsa/rsa-sign.c                            |   8 ++
+ 11 files changed, 388 insertions(+), 8 deletions(-)
+ create mode 100644 arch/arm/dts/imx6ull-14x14-emaldo.dts
+ create mode 100644 board/freescale/mx6ullevk/imximage-vendor-dcd.cfg
+ create mode 100644 configs/mx6ull_14x14_evk_acm_defconfig
+
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 9d28a485..fee18dee 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -1015,6 +1015,7 @@ dtb-$(CONFIG_MX6UL) += \
+ 
+ dtb-$(CONFIG_MX6ULL) += \
+ 	imx6ull-14x14-evk.dtb \
++	imx6ull-14x14-emaldo.dtb \
+ 	imx6ull-colibri-emmc-eval-v3.dtb \
+ 	imx6ull-colibri-eval-v3.dtb \
+ 	imx6ull-myir-mys-6ulx-eval.dtb \
+diff --git a/arch/arm/dts/imx6ull-14x14-emaldo.dts b/arch/arm/dts/imx6ull-14x14-emaldo.dts
+new file mode 100644
+index 00000000..b8d31dc2
+--- /dev/null
++++ b/arch/arm/dts/imx6ull-14x14-emaldo.dts
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++//
++// Copyright (C) 2016 Freescale Semiconductor, Inc.
++//
++// i.MX6ULL 14x14 EVK derived devicetree for the Emaldo recovery image.
++// The only delta from imx6ull-14x14-evk.dts is that OTG1 is forced to
++// peripheral mode: the carrier has no connected OTG ID pin and no VBUS
++// detection, so the controller must not try to auto-detect the role.
++
++/dts-v1/;
++
++#include "imx6ull.dtsi"
++#include "imx6ul-14x14-evk.dtsi"
++
++/ {
++	model = "Freescale i.MX6 UltraLiteLite 14x14 EVK Board";
++	compatible = "fsl,imx6ull-14x14-evk", "fsl,imx6ull";
++};
++
++&clks {
++	assigned-clocks = <&clks IMX6UL_CLK_PLL3_PFD2>;
++	assigned-clock-rates = <320000000>;
++};
++
++&usbotg1 {
++	dr_mode = "peripheral";
++};
+diff --git a/board/freescale/mx6ullevk/imximage-vendor-dcd.cfg b/board/freescale/mx6ullevk/imximage-vendor-dcd.cfg
+new file mode 100644
+index 00000000..83f12fca
+--- /dev/null
++++ b/board/freescale/mx6ullevk/imximage-vendor-dcd.cfg
+@@ -0,0 +1,72 @@
++/*
++ * i.MX6ULL DDR init DCD for the Emaldo unit.
++ *
++ * The 60 address/value pairs below are copied verbatim from the vendor
++ * u-boot (2021.04-g99885ff3) boot image boot0-vendor.img:
++ *   DCD header at offset 0x42c: tag 0xd2, len 0x01e8, param 0x40
++ *   one 0xcc (WRITE DATA 4) command, len 0x1e4, param 4
++ *   pairs start at 0x434, all big-endian
++ */
++IMAGE_VERSION 2
++BOOT_FROM sd
++
++DATA 4 0x020c4068 0xffffffff
++DATA 4 0x020c406c 0xffffffff
++DATA 4 0x020c4070 0xffffffff
++DATA 4 0x020c4074 0xffffffff
++DATA 4 0x020c4078 0xffffffff
++DATA 4 0x020c407c 0xffffffff
++DATA 4 0x020c4080 0xffffffff
++DATA 4 0x020e04b4 0x000c0000
++DATA 4 0x020e04ac 0x00000000
++DATA 4 0x020e027c 0x00000030
++DATA 4 0x020e0250 0x00000030
++DATA 4 0x020e024c 0x00000030
++DATA 4 0x020e0490 0x00000030
++DATA 4 0x020e0288 0x000c0030
++DATA 4 0x020e0270 0x00000000
++DATA 4 0x020e0260 0x00000030
++DATA 4 0x020e0264 0x00000030
++DATA 4 0x020e04a0 0x00000030
++DATA 4 0x020e0494 0x00020000
++DATA 4 0x020e0280 0x00000030
++DATA 4 0x020e0284 0x00000030
++DATA 4 0x020e04b0 0x00020000
++DATA 4 0x020e0498 0x00000030
++DATA 4 0x020e04a4 0x00000030
++DATA 4 0x020e0244 0x00000030
++DATA 4 0x020e0248 0x00000030
++DATA 4 0x021b001c 0x00008000
++DATA 4 0x021b0800 0xa1390003
++DATA 4 0x021b080c 0x00000004
++DATA 4 0x021b083c 0x41640158
++DATA 4 0x021b0848 0x40403237
++DATA 4 0x021b0850 0x40403c33
++DATA 4 0x021b081c 0x33333333
++DATA 4 0x021b0820 0x33333333
++DATA 4 0x021b082c 0xf3333333
++DATA 4 0x021b0830 0xf3333333
++DATA 4 0x021b08c0 0x00944009
++DATA 4 0x021b08b8 0x00000800
++DATA 4 0x021b0004 0x0002002d
++DATA 4 0x021b0008 0x1b333030
++DATA 4 0x021b000c 0x676b52f3
++DATA 4 0x021b0010 0xb66d0b63
++DATA 4 0x021b0014 0x01ff00db
++DATA 4 0x021b0018 0x00201740
++DATA 4 0x021b001c 0x00008000
++DATA 4 0x021b002c 0x000026d2
++DATA 4 0x021b0030 0x006b1023
++DATA 4 0x021b0040 0x00000047
++DATA 4 0x021b0000 0x83180000
++DATA 4 0x021b0890 0x00400000
++DATA 4 0x021b001c 0x02008032
++DATA 4 0x021b001c 0x00008033
++DATA 4 0x021b001c 0x00048031
++DATA 4 0x021b001c 0x15208030
++DATA 4 0x021b001c 0x04008040
++DATA 4 0x021b0020 0x00000800
++DATA 4 0x021b0818 0x00000227
++DATA 4 0x021b0004 0x0002552d
++DATA 4 0x021b0404 0x00011006
++DATA 4 0x021b001c 0x00000000
+diff --git a/board/freescale/mx6ullevk/mx6ullevk.c b/board/freescale/mx6ullevk/mx6ullevk.c
+index de45f8b1..d7132e12 100644
+--- a/board/freescale/mx6ullevk/mx6ullevk.c
++++ b/board/freescale/mx6ullevk/mx6ullevk.c
+@@ -16,6 +16,7 @@
+ #include <asm/mach-imx/boot_mode.h>
+ #include <asm/io.h>
+ #include <common.h>
++#include <dm.h>
+ #include <env.h>
+ #include <fsl_esdhc_imx.h>
+ #include <linux/sizes.h>
+@@ -24,6 +25,17 @@
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
++#if CONFIG_IS_ENABLED(DM_USB_GADGET) && CONFIG_IS_ENABLED(CI_UDC)
++/*
++ * The ChipIdea controller has no devicetree node of its own (the OTG node is
++ * bound to the EHCI driver), so instantiate the UDC device explicitly.  It is
++ * probed on demand by udc_device_get_by_index().
++ */
++U_BOOT_DRVINFO(ci_udc) = {
++	.name = "ci-udc",
++};
++#endif
++
+ int dram_init(void)
+ {
+ 	gd->ram_size = imx_ddr_size();
+diff --git a/common/Kconfig b/common/Kconfig
+index 0f548195..128a818b 100644
+--- a/common/Kconfig
++++ b/common/Kconfig
+@@ -255,6 +255,16 @@ config SYS_CONSOLE_IS_IN_ENV
+ 	  environment variables can be updated after boot to change the
+ 	  input/output devices.
+ 
++config CONSOLE_USB
++	bool "Use the USB CDC-ACM port as the console"
++	depends on USB_FUNCTION_ACM
++	help
++	  Register the USB CDC-ACM stdio device before the UART devices so
++	  that it becomes the console when the console is not selected from
++	  the environment (SYS_CONSOLE_IS_IN_ENV disabled). This is useful
++	  on boards where the debug UART is not accessible and the only
++	  usable console is the USB peripheral port.
++
+ config SYS_CONSOLE_OVERWRITE_ROUTINE
+ 	bool "Allow board control over console overwriting"
+ 	help
+diff --git a/common/stdio.c b/common/stdio.c
+index e3354f09..3ee6feae 100644
+--- a/common/stdio.c
++++ b/common/stdio.c
+@@ -356,12 +356,21 @@ int stdio_add_devices(void)
+ 			splash_display();
+ 	}
+ 
++#if defined(CONFIG_CONSOLE_USB)
++	/*
++	 * Register the CDC-ACM stdio device before the serial devices.  When
++	 * the console is not selected from the environment, console_init_r()
++	 * picks the first registered input/output device, which is then the
++	 * USB CDC-ACM port.
++	 */
++	drv_usbacm_init();
++#endif
+ 	drv_system_init();
+ 	serial_stdio_init();
+ #ifdef CONFIG_USB_TTY
+ 	drv_usbtty_init();
+ #endif
+-#ifdef CONFIG_USB_FUNCTION_ACM
++#if defined(CONFIG_USB_FUNCTION_ACM) && !defined(CONFIG_CONSOLE_USB)
+ 	drv_usbacm_init ();
+ #endif
+ 	if (IS_ENABLED(CONFIG_NETCONSOLE))
+diff --git a/configs/mx6ull_14x14_evk_acm_defconfig b/configs/mx6ull_14x14_evk_acm_defconfig
+new file mode 100644
+index 00000000..5a448422
+--- /dev/null
++++ b/configs/mx6ull_14x14_evk_acm_defconfig
+@@ -0,0 +1,87 @@
++CONFIG_ARM=y
++CONFIG_ARCH_MX6=y
++CONFIG_TEXT_BASE=0x87800000
++CONFIG_SYS_MALLOC_LEN=0x1000000
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_SF_DEFAULT_SPEED=40000000
++CONFIG_ENV_SIZE=0x2000
++CONFIG_ENV_OFFSET=0xC0000
++CONFIG_MX6ULL=y
++CONFIG_TARGET_MX6ULL_14X14_EVK=y
++CONFIG_DM_GPIO=y
++CONFIG_DEFAULT_DEVICE_TREE="imx6ull-14x14-emaldo"
++CONFIG_SYS_MEMTEST_START=0x80000000
++CONFIG_SYS_MEMTEST_END=0x88000000
++CONFIG_SUPPORT_RAW_INITRD=y
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="run findfdt;mmc dev ${mmcdev};mmc dev ${mmcdev}; if mmc rescan; then if run loadbootscript; then run bootscript; else if run loadimage; then run mmcboot; else run netboot; fi; fi; else run netboot; fi"
++CONFIG_ARCH_MISC_INIT=y
++CONFIG_BOARD_EARLY_INIT_F=y
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_MAXARGS=32
++CONFIG_SYS_PBSIZE=532
++CONFIG_CMD_BOOTZ=y
++CONFIG_CMD_MEMTEST=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_I2C=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_DHCP=y
++CONFIG_CMD_PING=y
++CONFIG_CMD_CACHE=y
++CONFIG_CMD_RNG=y
++CONFIG_CMD_EXT2=y
++CONFIG_CMD_EXT4=y
++CONFIG_CMD_EXT4_WRITE=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_OF_CONTROL=y
++CONFIG_ENV_OVERWRITE=y
++CONFIG_ENV_IS_IN_MMC=y
++CONFIG_SYS_RELOC_GD_ENV_ADDR=y
++CONFIG_SYS_MMC_ENV_DEV=1
++CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG=y
++CONFIG_USE_ETHPRIME=y
++CONFIG_ETHPRIME="eth1"
++CONFIG_BOUNCE_BUFFER=y
++CONFIG_FSL_DCP_RNG=y
++CONFIG_DM_74X164=y
++CONFIG_DM_I2C=y
++CONFIG_SYS_I2C_MXC=y
++CONFIG_FSL_USDHC=y
++CONFIG_MTD=y
++CONFIG_DM_SPI_FLASH=y
++CONFIG_SPI_FLASH_STMICRO=y
++CONFIG_PHYLIB=y
++CONFIG_PHY_MICREL=y
++CONFIG_PHY_MICREL_KSZ8XXX=y
++CONFIG_DM_ETH_PHY=y
++CONFIG_FEC_MXC=y
++CONFIG_MII=y
++CONFIG_PINCTRL=y
++CONFIG_PINCTRL_IMX6=y
++CONFIG_DM_REGULATOR=y
++CONFIG_DM_REGULATOR_FIXED=y
++CONFIG_DM_REGULATOR_GPIO=y
++CONFIG_DM_RNG=y
++CONFIG_DM_SERIAL=y
++CONFIG_MXC_UART=y
++CONFIG_SPI=y
++CONFIG_DM_SPI=y
++CONFIG_FSL_QSPI=y
++CONFIG_SOFT_SPI=y
++CONFIG_IMX_THERMAL=y
++CONFIG_IMX_CONFIG="board/freescale/mx6ullevk/imximage-vendor-dcd.cfg"
++CONFIG_USB=y
++CONFIG_USB_GADGET=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_CI_UDC=y
++CONFIG_USB_GADGET_MANUFACTURER="Emaldo"
++CONFIG_USB_GADGET_VENDOR_NUM=0x0525
++CONFIG_USB_GADGET_PRODUCT_NUM=0xa4a7
++CONFIG_USB_GADGET_VBUS_DRAW=500
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_USB_FUNCTION_ACM=y
++CONFIG_USB_FUNCTION_MASS_STORAGE=y
++CONFIG_CMD_USB_MASS_STORAGE=y
++CONFIG_CONSOLE_USB=y
++# CONFIG_SYS_CONSOLE_IS_IN_ENV is not set
+diff --git a/drivers/usb/gadget/ci_udc.c b/drivers/usb/gadget/ci_udc.c
+index 750d4714..5961d80f 100644
+--- a/drivers/usb/gadget/ci_udc.c
++++ b/drivers/usb/gadget/ci_udc.c
+@@ -11,8 +11,10 @@
+ #include <command.h>
+ #include <config.h>
+ #include <cpu_func.h>
++#include <dm.h>
+ #include <net.h>
+ #include <malloc.h>
++#include <usb.h>
+ #include <wait_bit.h>
+ #include <asm/byteorder.h>
+ #include <asm/cache.h>
+@@ -95,8 +97,18 @@ static struct usb_request *
+ ci_ep_alloc_request(struct usb_ep *ep, unsigned int gfp_flags);
+ static void ci_ep_free_request(struct usb_ep *ep, struct usb_request *_req);
+ 
++#if CONFIG_IS_ENABLED(DM_USB_GADGET)
++static int ci_udc_udc_start(struct usb_gadget *gadget,
++			    struct usb_gadget_driver *driver);
++static int ci_udc_udc_stop(struct usb_gadget *gadget);
++#endif
++
+ static const struct usb_gadget_ops ci_udc_ops = {
+ 	.pullup = ci_pullup,
++#if CONFIG_IS_ENABLED(DM_USB_GADGET)
++	.udc_start = ci_udc_udc_start,
++	.udc_stop = ci_udc_udc_stop,
++#endif
+ };
+ 
+ static const struct usb_ep_ops ci_ep_ops = {
+@@ -909,9 +921,13 @@ void udc_irq(void)
+ 
+ int dm_usb_gadget_handle_interrupts(struct udevice *dev)
+ {
+-	struct ci_udc *udc = (struct ci_udc *)controller.ctrl->hcor;
++	struct ci_udc *udc;
+ 	u32 value;
+ 
++	if (!controller.ctrl)
++		return 0;
++
++	udc = (struct ci_udc *)controller.ctrl->hcor;
+ 	value = readl(&udc->usbsts);
+ 	if (value)
+ 		udc_irq();
+@@ -932,7 +948,12 @@ void udc_disconnect(void)
+ 
+ static int ci_pullup(struct usb_gadget *gadget, int is_on)
+ {
+-	struct ci_udc *udc = (struct ci_udc *)controller.ctrl->hcor;
++	struct ci_udc *udc;
++
++	if (!controller.ctrl)
++		return -ENODEV;
++
++	udc = (struct ci_udc *)controller.ctrl->hcor;
+ 	if (is_on) {
+ 		/* RESET */
+ 		writel(USBCMD_ITC(MICRO_8FRAME) | USBCMD_RST, &udc->usbcmd);
+@@ -1051,6 +1072,7 @@ static int ci_udc_probe(void)
+ 	return 0;
+ }
+ 
++#if !CONFIG_IS_ENABLED(DM_USB_GADGET)
+ int usb_gadget_register_driver(struct usb_gadget_driver *driver)
+ {
+ 	int ret;
+@@ -1104,6 +1126,91 @@ int usb_gadget_unregister_driver(struct usb_gadget_driver *driver)
+ 
+ 	return 0;
+ }
++#else /* CONFIG_IS_ENABLED(DM_USB_GADGET) */
++
++/*
++ * Device-model glue.  ci_udc has a single instance on i.MX (the ChipIdea
++ * controller), so the driver keeps using the global @controller state; the
++ * udevice only provides the uclass registration that f_acm and the other
++ * gadget functions require.
++ */
++
++static int ci_udc_udc_start(struct usb_gadget *gadget,
++			    struct usb_gadget_driver *driver)
++{
++	if (!controller.ctrl)
++		return -ENODEV;
++	if (controller.driver)
++		return -EBUSY;
++
++	controller.driver = driver;
++	return 0;
++}
++
++static int ci_udc_udc_stop(struct usb_gadget *gadget)
++{
++	controller.driver = NULL;
++	return 0;
++}
++
++static int ci_udc_dm_probe(struct udevice *dev)
++{
++	int ret;
++
++	if (controller.epts)
++		return 0;
++
++	/*
++	 * The ChipIdea controller is driven through the EHCI driver in gadget
++	 * mode: it sets up the PHY/clock and hands back the register block in
++	 * @controller.ctrl.  Force device mode here; the carrier has no usable
++	 * OTG ID / VBUS detection.
++	 */
++	ret = usb_setup_ehci_gadget(&controller.ctrl);
++	if (ret) {
++		printf("%s: failed to set up USB gadget controller (%d)\n",
++		       __func__, ret);
++		return ret;
++	}
++
++	ret = ci_udc_probe();
++	if (ret) {
++		printf("%s: UDC probe failed (%d)\n", __func__, ret);
++		usb_remove_ehci_gadget(&controller.ctrl);
++		return ret;
++	}
++
++	return usb_add_gadget_udc((struct device *)dev, &controller.gadget);
++}
++
++static int ci_udc_dm_remove(struct udevice *dev)
++{
++	usb_del_gadget_udc(&controller.gadget);
++
++	if (controller.ep0_req)
++		ci_ep_free_request(&controller.ep[0].ep,
++				   &controller.ep0_req->req);
++	if (controller.items_mem) {
++		free(controller.items_mem);
++		controller.items_mem = NULL;
++	}
++	if (controller.epts) {
++		free(controller.epts);
++		controller.epts = NULL;
++	}
++	if (controller.ctrl)
++		usb_remove_ehci_gadget(&controller.ctrl);
++
++	return 0;
++}
++
++U_BOOT_DRIVER(ci_udc) = {
++	.name	= "ci-udc",
++	.id	= UCLASS_USB_GADGET_GENERIC,
++	.probe	= ci_udc_dm_probe,
++	.remove	= ci_udc_dm_remove,
++};
++#endif /* CONFIG_IS_ENABLED(DM_USB_GADGET) */
+ 
+ bool dfu_usb_get_reset(void)
+ {
+diff --git a/drivers/usb/gadget/f_acm.c b/drivers/usb/gadget/f_acm.c
+index de42e018..c769112b 100644
+--- a/drivers/usb/gadget/f_acm.c
++++ b/drivers/usb/gadget/f_acm.c
+@@ -266,12 +266,27 @@ static void acm_unbind(struct usb_configuration *c, struct usb_function *f)
+ {
+ 	struct f_acm *f_acm = func_to_acm(f);
+ 
+-	if (default_acm_function == f_acm)
+-		default_acm_function = NULL;
+-
+ 	buf_free(&f_acm->rx_buf);
+ 	buf_free(&f_acm->tx_buf);
+ 
++	if (default_acm_function == f_acm) {
++		/*
++		 * The stdio device still refers to this instance.  Keep the
++		 * memory allocated (it would be leaked only once) but make it
++		 * completely inert, so that console output after the gadget
++		 * function has been switched away does not touch freed memory
++		 * or the disassembled gadget.
++		 */
++		default_acm_function = NULL;
++		f_acm->connected = false;
++		f_acm->tx_on = false;
++		f_acm->udc = NULL;
++		f_acm->ep_in = NULL;
++		f_acm->ep_out = NULL;
++		f_acm->ep_notify = NULL;
++		return;
++	}
++
+ 	free(f_acm);
+ }
+ 
+@@ -520,7 +535,8 @@ static bool acm_connected(struct stdio_dev *dev)
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 
+ 	/* give a chance to process udc irq */
+-	dm_usb_gadget_handle_interrupts(f_acm->udc);
++	if (f_acm->udc)
++		dm_usb_gadget_handle_interrupts(f_acm->udc);
+ 
+ 	return f_acm->connected;
+ }
+@@ -570,7 +586,8 @@ static int acm_stdio_tstc(struct stdio_dev *dev)
+ {
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 
+-	dm_usb_gadget_handle_interrupts(f_acm->udc);
++	if (f_acm->udc)
++		dm_usb_gadget_handle_interrupts(f_acm->udc);
+ 
+ 	return (f_acm->rx_buf.size > 0);
+ }
+@@ -580,6 +597,9 @@ static int acm_stdio_getc(struct stdio_dev *dev)
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 	char c;
+ 
++	if (!f_acm->udc)
++		return 0;
++
+ 	/* Wait for a character to arrive. */
+ 	while (!acm_stdio_tstc(dev))
+ 		schedule();
+@@ -593,6 +613,9 @@ static void acm_stdio_putc(struct stdio_dev *dev, const char c)
+ {
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 
++	if (!f_acm->udc)
++		return;
++
+ 	if (c == '\n')
+ 		buf_push(&f_acm->tx_buf, "\r", 1);
+ 
+@@ -608,6 +631,9 @@ static void acm_stdio_puts(struct stdio_dev *dev, const char *str)
+ {
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 
++	if (!f_acm->udc)
++		return;
++
+ 	while (*str) {
+ 		if (*str == '\n')
+ 			buf_push(&f_acm->tx_buf, "\r", 1);
+@@ -623,12 +649,22 @@ static void acm_stdio_puts(struct stdio_dev *dev, const char *str)
+ 
+ static int acm_stdio_start(struct stdio_dev *dev)
+ {
++	struct udevice *udc;
+ 	int ret;
+ 
+ 	if (dev->priv) { /* function already exist */
+ 		return 0;
+ 	}
+ 
++	/*
++	 * Probe the UDC first: g_dnl_register() binds the gadget driver through
++	 * the UDC uclass, which only knows about controllers that have already
++	 * been probed and added to the uclass device list.
++	 */
++	ret = udc_device_get_by_index(0, &udc);
++	if (ret)
++		return ret;
++
+ 	ret = g_dnl_register("usb_serial_acm");
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/usb/gadget/g_dnl.c b/drivers/usb/gadget/g_dnl.c
+index afb7b74f..12e5f77b 100644
+--- a/drivers/usb/gadget/g_dnl.c
++++ b/drivers/usb/gadget/g_dnl.c
+@@ -302,6 +302,17 @@ int g_dnl_register(const char *name)
+ 	int ret;
+ 
+ 	debug("%s: g_dnl_driver.name = %s\n", __func__, name);
++
++	/*
++	 * Only one gadget function can be bound to the UDC at a time.  If a
++	 * different function is already active (for example the usbacm
++	 * console), unbind it first so the caller can take the controller
++	 * over.  This is what lets the operator run "ums" from the USB
++	 * console.
++	 */
++	if (composite)
++		g_dnl_unregister();
++
+ 	g_dnl_driver.name = name;
+ 
+ 	ret = usb_composite_register(&g_dnl_driver);
+diff --git a/lib/rsa/rsa-sign.c b/lib/rsa/rsa-sign.c
+index d20bdb58..7c4598be 100644
+--- a/lib/rsa/rsa-sign.c
++++ b/lib/rsa/rsa-sign.c
+@@ -19,6 +19,14 @@
+ #include <openssl/err.h>
+ #include <openssl/ssl.h>
+ #include <openssl/evp.h>
++/*
++ * OpenSSL 4 removed the ENGINE API from libcrypto.  Only the optional
++ * PKCS#11 signing path uses it, so ask the header for inline stubs instead
++ * of failing to link the host tools.
++ */
++#if OPENSSL_VERSION_NUMBER >= 0x40000000L
++#define OPENSSL_ENGINE_STUBS
++#endif
+ #include <openssl/engine.h>
+ 
+ static int rsa_err(const char *msg)
+-- 
+2.55.0
+

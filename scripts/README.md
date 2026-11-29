@@ -1,17 +1,17 @@
 # Emaldo battery traffic capture
 
 Passive-record / transparent-forward capture of all traffic between the Emaldo
-Power Core 2.0 (`192.168.50.185`) and Emaldo's cloud, for the purpose of
+Power Core 2.0 (`192.0.2.10`) and Emaldo's cloud, for the purpose of
 building a local replacement server before Emaldo's cloud disappears.
 
 ## How it works
 
 - Docker container `emaldo-capture` (netshoot, `--network host --privileged`):
-  - `arp_relay.py` poisons ARP **only** between `192.168.50.185` and the router
-    `192.168.50.1` so both sides resolve each other via this PC. IP forwarding
+  - `arp_relay.py` poisons ARP **only** between `192.0.2.10` and the router
+    `192.0.2.1` so both sides resolve each other via this PC. IP forwarding
     is on and ICMP redirects are disabled, so the battery keeps full
     connectivity while every frame passes through (and is captured).
-  - `tcpdump -ni wlp192s0 'host 192.168.50.185'` → hourly pcaps in `captures/`
+  - `tcpdump -ni wlp192s0 'host 192.0.2.10'` → hourly pcaps in `captures/`
     (240 files retained ≈ 10 days).
 - Battery is otherwise untouched: no config changes, no connection breaks
   (HA integration and battery_optimizer keep working through the relay).
@@ -22,7 +22,7 @@ building a local replacement server before Emaldo's cloud disappears.
 cd src/homeassistant/emaldo-capture
 docker run -d --name emaldo-capture --network host --privileged \
   -v "$PWD/captures:/cap" -v "$PWD:/app" nicolaka/netshoot \
-  bash -c 'sysctl -w net.ipv4.ip_forward=1 >/dev/null; sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null; sysctl -w net.ipv4.conf.wlp192s0.send_redirects=0 >/dev/null; sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1; tcpdump -ni wlp192s0 -s0 -G 3600 -W 240 -w /cap/battery_%Y%m%d_%H%M.pcap "host 192.168.50.185" >/cap/tcpdump.log 2>&1 & python3 /app/arp_relay.py > /app/relay.log 2>&1 & sleep infinity'
+  bash -c 'sysctl -w net.ipv4.ip_forward=1 >/dev/null; sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null; sysctl -w net.ipv4.conf.wlp192s0.send_redirects=0 >/dev/null; sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1; tcpdump -ni wlp192s0 -s0 -G 3600 -W 240 -w /cap/battery_%Y%m%d_%H%M.pcap "host 192.0.2.10" >/cap/tcpdump.log 2>&1 & python3 /app/arp_relay.py > /app/relay.log 2>&1 & sleep infinity'
 ```
 
 Stop (sends corrective ARPs on SIGTERM → both hosts relearn immediately, then

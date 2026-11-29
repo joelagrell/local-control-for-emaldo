@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 // One page for both roles; the bridge embeds the very same file.
 static INDEX_HTML: &[u8] = include_bytes!("web/index.html");
+// The page loads its script as `/app.js`; without this route the document
+// renders and the script 404s (driver mode showed an empty page).
+static APP_JS: &str = include_str!("web/app.js");
 static MANIFEST: &[u8] = include_bytes!("../static/manifest.webmanifest");
 static SW_JS: &[u8] = include_bytes!("../static/sw.js");
 static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
@@ -157,6 +160,9 @@ impl WebServer {
         match (method.as_str(), path.as_str()) {
             ("GET", "/") | ("GET", "/index.html") => {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
+            }
+            ("GET", "/app.js") => {
+                let _ = respond(stream, 200, "application/javascript", APP_JS.as_bytes());
             }
             ("GET", "/manifest.webmanifest") | ("GET", "/manifest.json") => {
                 let _ = respond(stream, 200, "application/manifest+json", MANIFEST);
@@ -548,7 +554,7 @@ impl WebServer {
         use std::net::{TcpStream, ToSocketAddrs};
         let candidates = [
             "127.0.0.1:1883",
-            "192.168.50.1:1883",
+            "192.0.2.1:1883",
             "homeassistant.local:1883",
             "mqtt.local:1883",
             "mosquitto.local:1883",
@@ -569,7 +575,7 @@ impl WebServer {
                 }
             }
         }
-        serde_json::json!({ "found": false, "broker_url": "", "suggested": "mqtt://192.168.50.1:1883" })
+        serde_json::json!({ "found": false, "broker_url": "", "suggested": "mqtt://192.0.2.1:1883" })
     }
 
     fn handle_config_put(&self, stream: &mut impl Write, body: &[u8]) {

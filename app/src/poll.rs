@@ -82,7 +82,6 @@ impl Poller {
                 self.run_mcu(&rx);
                 continue;
             }
-
             if !cfg.hardware.bus_enabled {
                 // Live-battery mode: the vendor app owns the UART.
                 match rx.recv_timeout(Duration::from_secs(cfg.hardware.poll_interval_secs.max(1)))
@@ -106,27 +105,68 @@ impl Poller {
             } else {
                 cfg.hardware.inverter_ports.clone()
             };
+            // A node can exist and still be a ghost (the CH9344 kept both
+            // USB0-3 and USB4-7 after a re-plug), so each port is checked with
+            // a one-register read. The check KEEPS the handle it opened: a
+            // second open() of the same CH9344 node while the first fd is still
+            // alive wedges the port (driver saw timeouts on ports that answer
+            // to an external probe), so probing and using must share one fd.
             let mut opened: Vec<SerialPort> = Vec::new();
-            for (i, path) in port_list.iter().enumerate() {
+            let mut dead: Vec<String> = Vec::new();
+            for path in &port_list {
                 match SerialPort::open(path, cfg.hardware.serial_baud) {
-                    Ok(p) => opened.push(p),
-                    Err(e) if i == 0 => {
-                        self.telem.add_event(
-                            "warn",
-                            "hermes",
-                            format!("serial open {path}: {e} (retrying in 30s)"),
-                        );
+                    Ok(mut port) => {
+                        let alive = crate::modbus::read_registers(
+                            &mut port,
+                            3,
+                            cfg.hardware.inverter_slave_id,
+                            0x1012,
+                            1,
+                            Duration::from_millis(400),
+                        )
+                        .is_ok();
+                        if alive {
+                            opened.push(port);
+                        } else {
+                            // Say why: open failure and a silent read look the
+                            // same in the summary line.
+                            self.telem.add_event(
+                                "warn",
+                                "hermes",
+                                format!("probe {path}: opened, no Modbus answer"),
+                            );
+                            dead.push(path.clone());
+                        }
                     }
                     Err(e) => {
-                        self.telem.add_event(
-                            "warn",
-                            "hermes",
-                            format!("inverter port {path}: {e} (skipped)"),
-                        );
+                        self.telem.add_event("warn", "hermes", format!("probe {path}: {e}"));
+                        dead.push(path.clone());
+                        if opened.is_empty() {
+                            self.telem.add_event(
+                                "warn",
+                                "hermes",
+                                format!("serial open {path}: {e} (retrying in 30s)"),
+                            );
+                        }
                     }
                 }
             }
+            if !dead.is_empty() {
+                self.telem.add_event(
+                    "warn",
+                    "hermes",
+                    format!("silent serial nodes ignored: {}", dead.join(", ")),
+                );
+            }
             if opened.is_empty() {
+                // No inverter port answered. The MCU is a separate UART and
+                // must not wait on the bus: poll_loop would sleep out here
+                // and never reach its per-tick MCU call. run_mcu() owns the
+                // thread until the device goes away, then the bus is retried
+                // from the top of this loop.
+                if cfg.hardware.mcu_protocol {
+                    self.run_mcu(&rx);
+                }
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }

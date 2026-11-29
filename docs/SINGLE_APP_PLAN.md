@@ -14,7 +14,7 @@ One config file, one web UI, one MQTT publisher, one systemd unit, one telemetry
 model. As the driver learns to control more, bridge-only modules get deleted —
 no cross-crate interface work is needed to do that, which is the whole point.
 
-## Status (2026-11-26)
+## Status
 
 Done:
 
@@ -237,7 +237,7 @@ writes (0x5B/0x18/0x5F equivalents in the register map), schedule/override
 | M5 | one unit + `mode set` switch (mask/unmask monitor, pins on/off, backups, rollback line) | emulator: switch both ways, app reconnects, hosts/resolv state verified; live: supervised window, `mode set bridge` rollback rehearsed first |
 | M6 | live rollout: `/root/emaldo-local` runs the single binary in bridge mode; driver mode tested on the emulator only until control parity is reached; old binaries kept as `*.prev` until then | live: HA entities fresh via MQTT, no NAS in the path, RSS/CPU within budget, `sha256sum` of the deployed binary recorded |
 
-## Bugs found while measuring (2026-11-26, fixed on the way)
+## Bugs found while measuring
 
 - `mqtt::encode_connect` sent the protocol name **without** its 2-byte length
   prefix, so every broker closed the CONNECT (`mqtt: connack: eof` on the live
@@ -247,7 +247,7 @@ writes (0x5B/0x18/0x5F equivalents in the register map), schedule/override
   mock broker, and the fix was confirmed against mosquitto 2.1.4 (log: CONNECT
   accepted, 90 PUBLISHes) and on the battery (socket `ESTAB ... :1883`).
 - HA's MQTT entry points at the HAOS add-on (`core-mosquitto`), reachable from
-  the LAN at `192.168.50.68:1883` (`192.168.50.68:8883` is TLS and demands a
+  the LAN at `192.0.2.30:1883` (`192.0.2.30:8883` is TLS and demands a
   client certificate). Broker user/password are the ones HA itself uses; they now
   live in the `driver` table of the shared config (0600) — not in git.
 - Three live findings behind the bridge telemetry work, each with a test:

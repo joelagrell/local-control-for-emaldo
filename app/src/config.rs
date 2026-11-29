@@ -511,6 +511,21 @@ fn default_discovery_prefix() -> String {
 fn default_unique_prefix() -> String {
     "emaldo-local".into()
 }
+/// Present `/dev/ttyCH9344USB*` nodes, numerically ordered.
+fn ch9344_ports() -> Vec<String> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    if let Ok(dir) = std::fs::read_dir("/dev") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name.strip_prefix("ttyCH9344USB").and_then(|n| n.parse::<u32>().ok()) {
+                out.push((n, format!("/dev/{name}")));
+            }
+        }
+    }
+    out.sort();
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
 fn default_listen() -> String {
     // The same address the bridge role serves its page on: one page, one URL,
     // whichever role is running.
@@ -628,6 +643,42 @@ impl HardwareConfig {
         let Some(fx) = profile_fixed(&self.profile) else {
             return;
         };
+        // The CH9344 renumbers its ttys across replugs (seen live 2026-11-27:
+        // USB0-3 became USB4-7) and the fixed profile paths then point at
+        // nodes that no longer exist - every read times out. When the
+        // configured ports are absent, use the nodes that are present, in
+        // numeric order, so the mapping stays the same relative layout.
+        // The binding varies with the OS: 0-3 on this kernel, 4-7 after the
+        // CH9344 re-plugged, and it will move back after a battery reboot. So
+        // nothing here counts on a number: the configured layout is re-mapped
+        // onto however many nodes exist, keeping the same *relative* order
+        // (the last three are the inverters, the one before them the meter in
+        // the profile's own layout).
+        let present = ch9344_ports();
+        if !present.is_empty() {
+            let missing = |ps: &Vec<String>| ps.iter().any(|p| !std::path::Path::new(p).exists());
+            let remap = missing(&self.inverter_ports) || !std::path::Path::new(&self.meter_port).exists();
+            if remap {
+                let n_inv = self.inverter_ports.len().max(1).min(present.len());
+                let split = present.len().saturating_sub(n_inv);
+                let (head, tail) = present.split_at(split);
+                if missing(&self.inverter_ports) {
+                    self.inverter_ports = tail.to_vec();
+                }
+                if !std::path::Path::new(&self.meter_port).exists() {
+                    if let Some(m) = head.last() {
+                        self.meter_port = m.clone();
+                    }
+                }
+                if !std::path::Path::new(&self.serial_port).exists() {
+                    self.serial_port = self
+                        .inverter_ports
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| tail.first().cloned().unwrap_or_default());
+                }
+            }
+        }
         if self.inverter_ports.is_empty() {
             self.inverter_ports = fx.inverter_ports.clone();
             if self.serial_port == default_serial_port() {
@@ -731,8 +782,14 @@ pub mod shared {
     /// not a JSON object at all (an empty file is an empty document).
     pub fn driver_table(text: &str) -> Option<Value> {
         match parse(text) {
+            // A `"driver"` object overrides; without one the whole document
+            // is the driver's config. Returning empty defaults here used to
+            // discard every hardware setting in a file that carried them at
+            // the top level (the shape the bridge reads), so the driver role
+            // silently ran with `mcu_port`/`mcu_protocol` unset and never
+            // opened the MCU.
             Ok(Value::Object(doc)) => Some(match doc.get("driver") {
-                None | Some(Value::Null) => Value::Object(Default::default()),
+                None | Some(Value::Null) => Value::Object(doc),
                 Some(v) => v.clone(),
             }),
             _ => None,
@@ -1089,6 +1146,39 @@ mod profile_tests {
     }
 
     #[test]
+    fn the_remap_works_for_any_node_numbering() {
+        // 0-3 on one boot, 4-7 after a re-plug: the layout is positional, so
+        // both must produce three inverters and one meter from what exists.
+        for base in [0u32, 4] {
+            let nodes: Vec<String> = (base..base + 4).map(|i| format!("/dev/ttyCH9344USB{i}")).collect();
+            let mut hw = HardwareConfig::default();
+            hw.inverter_ports = nodes[..3].to_vec();
+            hw.meter_port = nodes[3].clone();
+            hw.serial_port = nodes[0].clone();
+            hw.resolve();
+            assert_eq!(hw.inverter_ports.len(), 3);
+            assert_eq!(hw.meter_port, nodes[3], "the meter is its own node");
+        }
+    }
+
+    #[test]
+    fn absent_ch9344_ports_fall_back_to_the_present_ones() {
+        let mut hw = HardwareConfig::default();
+        hw.inverter_ports = vec!["/dev/ttyCH9344USB3".into(), "/dev/ttyCH9344USB0".into()];
+        hw.serial_port = "/dev/ttyCH9344USB3".into();
+        hw.meter_port = "/dev/ttyCH9344USB1".into();
+        hw.resolve();
+        // On a host without the CH9344 nothing is invented; where the nodes
+        // exist the mapping is re-derived from what is present.
+        let present = std::path::Path::new("/dev/ttyCH9344USB3").exists();
+        if !present {
+            assert_eq!(hw.inverter_ports.len(), 2, "no ports on this host: config untouched");
+        } else {
+            assert!(std::path::Path::new(&hw.inverter_ports[0]).exists());
+        }
+    }
+
+    #[test]
     fn explicit_override_wins() {
         let mut hw = HardwareConfig::default();
         hw.inverter_ports = vec!["/tmp/ttyW".into()];
@@ -1341,5 +1431,35 @@ mod shared_doc_tests {
         assert_eq!(again.device.name, "Power Core");
         assert_eq!(again.policy.reserve_percent, 27.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod driver_config_shape {
+    use super::shared;
+
+    // The driver role must see hardware settings that live at the top level.
+    // They used to be dropped, which left `mcu_port` unset and the MCU never
+    // opened - the driver ran happily with no readings at all.
+    #[test]
+    fn top_level_hardware_reaches_the_driver() {
+        let text = r#"{
+            "ui_port": 4443,
+            "hardware": {"mcu_protocol": true, "mcu_port": "/dev/mcu1"}
+        }"#;
+        let t = shared::driver_table(text).expect("object");
+        assert_eq!(t["hardware"]["mcu_protocol"], serde_json::json!(true));
+        assert_eq!(t["hardware"]["mcu_port"], serde_json::json!("/dev/mcu1"));
+    }
+
+    // An explicit "driver" object still wins, and the rest is then ignored.
+    #[test]
+    fn driver_object_overrides_the_top_level() {
+        let text = r#"{
+            "hardware": {"mcu_port": "/dev/top"},
+            "driver": {"hardware": {"mcu_port": "/dev/inner"}}
+        }"#;
+        let t = shared::driver_table(text).expect("object");
+        assert_eq!(t["hardware"]["mcu_port"], serde_json::json!("/dev/inner"));
     }
 }

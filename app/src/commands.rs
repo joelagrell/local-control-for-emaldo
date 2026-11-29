@@ -18,7 +18,24 @@ pub struct CmdCtx {
     pub walk: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
 }
 
+/// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
+/// command handlers read a named field. Wrap a scalar into the field that
+/// command expects so both callers work unchanged.
+fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
+    if args.is_object() {
+        return args.clone();
+    }
+    let key = match cmd {
+        "set_reserve" => "percent",
+        "set_charge_limit" | "set_discharge_limit" | "set_grid_limit" => "watts",
+        "set_mode" => "mode",
+        _ => return args.clone(),
+    };
+    serde_json::json!({ key: args })
+}
+
 pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<String, String> {
+    let args = &scalar_arg(cmd, args);
     ctx.telem
         .add_event("info", "cmd", format!("{cmd} {}", truncate(&args.to_string(), 120)));
     match cmd {
@@ -144,5 +161,26 @@ fn truncate(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", &s[..n])
+    }
+}
+
+#[cfg(test)]
+mod scalar_payload {
+    use super::scalar_arg;
+
+    // HA writes a bare value on cmd_t; the handlers read a named field.
+    #[test]
+    fn bare_numbers_map_to_their_field() {
+        assert_eq!(scalar_arg("set_reserve", &serde_json::json!(20)), serde_json::json!({"percent": 20}));
+        assert_eq!(scalar_arg("set_charge_limit", &serde_json::json!(1500)), serde_json::json!({"watts": 1500}));
+        assert_eq!(scalar_arg("set_mode", &serde_json::json!("auto")), serde_json::json!({"mode": "auto"}));
+    }
+
+    // An object is passed through untouched, so the REST/JSON callers and
+    // set_override keep their existing shape.
+    #[test]
+    fn objects_pass_through() {
+        let o = serde_json::json!({"percent": 15});
+        assert_eq!(scalar_arg("set_reserve", &o), o);
     }
 }

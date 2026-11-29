@@ -194,6 +194,34 @@ pub fn publish_discovery(
             ],
         }));
     }
+    // ---- Controls (HA writes to cmd_t, the bridge dispatches) -------------
+    // Each takes the JSON object the command wants, e.g. {"percent": 20} or
+    // {"mode": "auto"}; HA sends the templated payload from the dashboard.
+    add("number", "reserve_percent", "Reserve SOC", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_reserve"),
+        "stat_t": format!("{base}/policy/reserve_percent"),
+        "unit_of_meas": "%", "min": 0, "max": 100, "step": 1,
+        "mode": "box", "entity_category": "config"}));
+    add("number", "charge_limit", "Max charge power", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_charge_limit"),
+        "stat_t": format!("{base}/policy/charge_limit_w"),
+        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "mode": "box", "entity_category": "config"}));
+    add("number", "discharge_limit", "Max discharge power", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_discharge_limit"),
+        "stat_t": format!("{base}/policy/discharge_limit_w"),
+        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "mode": "box", "entity_category": "config"}));
+    add("number", "grid_limit", "Grid limit", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_grid_limit"),
+        "stat_t": format!("{base}/policy/grid_limit_w"),
+        "unit_of_meas": "W", "min": 0, "max": 20000, "step": 100,
+        "mode": "box", "entity_category": "config"}));
+    add("select", "work_mode", "Work mode", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_mode"),
+        "stat_t": format!("{base}/policy/mode"),
+        "options": ["auto", "idle", "charge", "discharge", "optimize"],
+        "entity_category": "config"}));
     add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
         "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));
     add("sensor", "battery_power", "Battery power", serde_json::json!({
@@ -283,12 +311,12 @@ mod tests {
     #[test]
     fn unique_id_honours_the_configured_namespace() {
         assert_eq!(
-            uniq_id("emaldo-local", "HMvSUfAafuYCokvv", "battery_soc"),
-            "emaldo-local:HMvSUfAafuYCokvv:battery_soc"
+            uniq_id("emaldo-local", "HMvTESTDEVICE1", "battery_soc"),
+            "emaldo-local:HMvTESTDEVICE1:battery_soc"
         );
         assert_eq!(
-            uniq_id("emaldo-local2", "HMvSUfAafuYCokvv", "battery_soc"),
-            "emaldo-local2:HMvSUfAafuYCokvv:battery_soc"
+            uniq_id("emaldo-local2", "HMvTESTDEVICE1", "battery_soc"),
+            "emaldo-local2:HMvTESTDEVICE1:battery_soc"
         );
     }
     fn state_with_policy() -> State {

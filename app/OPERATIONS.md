@@ -90,8 +90,8 @@ its own config file - the binary reads `CONFIG`, default `/root/config.toml`
 
 ```toml
 # >>> emaldo-local (managed) >>>
-base_url = "https://192.168.50.185:443"
-data_url = "https://192.168.50.185:443"
+base_url = "https://192.0.2.10:443"
+data_url = "https://192.0.2.10:443"
 # <<< emaldo-local (managed) <<<
 ```
 
@@ -203,14 +203,14 @@ client verifies certificates with the default (certifi) bundle:
    `custom_components/emaldo/emaldo_lib/const.py` the way the hosted cutover
    already did (`inject_patch.py` into a HAOS backup).
 2. Make TLS work for the new host string. Two ways:
-   - **Bridge CA.** `api_host = 192.168.50.185`. The bridge leaf already carries
+   - **Bridge CA.** `api_host = 192.0.2.10`. The bridge leaf already carries
      that IP as a SAN; download `https://<battery-ip>:4443/ca.pem` and make the
      client use it - `self._http.verify = "/config/emaldo_local_ca.pem"` in
      `emaldo_lib/client.py` (requests ignores the system store, so a plain CA
      upload does not help). No expiry problem, no internet dependency.
    - **Public name.** Keep a publicly trusted name (today
      `emaldo.lund.fiduswriter.org`, LE cert held by the NAS) and make it resolve
-     to `192.168.50.185` on HA's resolver - which means the bridge's DNS answers
+     to `192.0.2.10` on HA's resolver - which means the bridge's DNS answers
      for it on HA's side. HA then needs the NAS's leaf and key copied to the
      bridge, and re-copying every 90 days; the bridge has no ACME client.
 3. Check after the change: entities update, prices/solar arrive, a schedule write

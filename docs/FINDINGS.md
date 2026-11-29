@@ -1,4 +1,4 @@
-# FINDINGS (2026-11-17)
+# FINDINGS
 
 Everything here was derived by black-box reverse engineering on a single
 Power Core 2.0 (BMT module, model `PC1-BAK15-HS10`, fw iot `v2.35.3`) while
@@ -91,7 +91,7 @@ and `docs/API.md` for the REST API.
 
 * BLE: fixed AES key/IV (`bleredir.py`), service `156df971-…`, write char
   `156df971…`/notify `1c7d885f…`; commands are JSON `{"cmd":…}`; full table
-  in API.md. BLE MAC from `bluetoothctl scan` (starts at D8:74:EF for our batch?).
+  in API.md. BLE MAC from `bluetoothctl scan`.
 * The DNAT hairpin trick (`arp_relay.py`/`run_stack.sh`) intercepts the
   module's UDP to the real relay without touching its HTTP config.
 * The fake API is reachable from the module as `emaldo.lund.fiduswriter.org`

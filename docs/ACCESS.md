@@ -71,7 +71,7 @@ Once you have that shell, **do section 4 first** (install your own
 
 | item | value |
 |---|---|
-| Module LAN address | `192.168.50.185` |
+| Module LAN address | `192.0.2.10` |
 | sshd port | `59282` (set by `Port 59282` in `sshd_config`) |
 | Login user | `root`, **key auth only** (`PermitRootLogin yes`, `PubkeyAuthentication yes`) |
 
@@ -91,7 +91,7 @@ and your key path):
 
 ```sshconfig
 Host emaldo-battery
-    HostName 192.168.50.185
+    HostName 192.0.2.10
     Port 59282
     User root
     IdentityFile ~/.ssh/emaldo_battery
@@ -160,7 +160,7 @@ the vendor — and only the third is inbound access to you:
    `monitor-dog`) opens TLS to vendor IPs (e.g. `83.254.141.244:443`) and to
    `api.emaldo.com`, `dp.emaldo.com`, `e2e2.emaldo.com`,
    `files.digi.iot.emaldo.com`, resolved through the home router DNS at
-   `192.168.50.1`. That is telemetry + schedules + OTA outbound.
+   `192.0.2.1`. That is telemetry + schedules + OTA outbound.
 2. **The LTE modem is a backup uplink.** USB device `1-1.3` (SIMCom A76XX,
    `1e0e:9011`, `ttyUSB0/1/2`, `ppp0`) lets the app reach the cloud even if
    the LAN is blocked. Leave it up and any DNS/route block is only half done.
@@ -188,7 +188,7 @@ installed; the detailed behaviour lives in
 
 1. snapshot `/root/db` → `backups/db-<unix>.tar.gz`;
 2. pin the vendor names in `/etc/hosts` (managed block, currently pointing at
-   the box's own address `192.168.50.185`);
+   the box's own address `192.0.2.10`);
 3. close cellular: unbind USB `1-1.3`, stop `pppd`, bring `ppp0` down;
 4. add `prohibit` routes for the vendor IPs **and** the public DoH/DoT
    resolvers, so a DNS-over-HTTPS path cannot bypass `/etc/hosts`;

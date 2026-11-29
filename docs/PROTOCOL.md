@@ -338,8 +338,8 @@ What does move it is the app's own config file. The binary carries
 `reg_token`, `enable_log_modules`. Pointing the endpoint keys at the takeover box
 
 ```toml
-base_url = "https://192.168.50.185:443"
-data_url = "https://192.168.50.185:443"
+base_url = "https://192.0.2.10:443"
+data_url = "https://192.0.2.10:443"
 ```
 
 puts the whole REST leg there (verified on the bench: 361 `/bmt/*` requests from

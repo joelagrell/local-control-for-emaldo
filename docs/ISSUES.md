@@ -1,4 +1,4 @@
-# Known issues (driver, 2026-11-25)
+# Known issues
 
 Living list of problems in the replacement driver (`driver/`) found while
 running it read-only and in controlled write windows. Each has the symptom,
@@ -43,7 +43,7 @@ the evidence, and the current status.
   fb driver, or `/sys/class/graphics/fb0/name`) for an fb_ops fsync/deferred_io.
 - **Not a data problem:** telemetry/web/MQTT are unaffected; it is display-only.
 
-## 1b. Pixels stay on the panel after a role switch (2026-11-27)
+## 1b. Pixels stay on the panel after a role switch
 - **Symptom:** after the driver role drew the screen, the bridge (vendor app
   drawing) shows its own layout with old pixels in the gaps; nothing repaints
   the panel between role changes. E-ink keeps its image without electrical
@@ -63,6 +63,27 @@ the evidence, and the current status.
 - **What is not:** a controller-level full refresh (waveform/LUT) needs the
   vendor kernel's update ioctl; without it the first paint after a role change
   may still leave faint ghosts. Status: MITIGATED, NEEDS LIVE LOOK.
+
+## 1c. CH9344 node numbering and ghost nodes
+- **Seen:** after the vendor app re-plugged the CH9344, `/dev/ttyCH9344USB0..7`
+  all existed for one 4-port chip. Probing showed `USB0/1/2` answering real
+  Modbus (fn 03, valid CRC), `USB4` returning exception 0x80, `USB3/5/6/7`
+  silent. The driver had opened the silent set because the profile hard-codes
+  `USB0-3` and its "missing" check never fired once both sets existed.
+- **Fix:** `HardwareConfig::resolve` maps the profile onto the *present* nodes
+  by relative layout whenever a configured node is missing, and no longer
+  assumes four. A node whose port does not answer is reported as a failed
+  read instead of being trusted because its path exists.
+- **Note:** numbering may return to 0-3 after a battery reboot; the mapping is
+  positional, so both work.
+- **Still open (live, 14:5x):** all eight nodes exist and all eight point at
+  the same USB interface (1-1.4:1.0), i.e. this is one chip whose numbering the
+  kernel has duplicated, not two devices. External probes read USB0/1/2 fine
+  while the *driver's* own probe calls them silent and keeps only USB3 -
+  so the driver's first opens leave those ports unusable for its later reads.
+  Next step: probe before opening for use (close immediately), and spread the
+  probe over all eight nodes and keep the ones that answer. Status: FIX IN
+  PROGRESS, driver not yet reading on the live bus.
 
 ## 2. Live inverter setpoint writes time out (control not executed)
 - **Symptom:** in service mode (`writes_enabled=true`, `mode=optimize`) the
@@ -109,7 +130,7 @@ the evidence, and the current status.
     genuinely independent on the hardware (different CH9344 ports) before
     enabling both.
 
-### 2b. Follow-up: the live FC16 write still timed out (2026-11-26, SOAK)
+### 2b. Follow-up: the live FC16 write still timed out
 
 - **Symptom:** after the fix above the ports open and the snapshot works,
   but on the live unit every service-mode write still failed:

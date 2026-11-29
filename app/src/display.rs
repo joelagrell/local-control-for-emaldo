@@ -52,9 +52,10 @@ enum FlushMode {
     File,
 }
 
-// ink polarity: true => 0x00 white, max black. Flip if the panel shows
-// inverted output after on-device testing.
-const INK_POLARITY_NORMAL: bool = true;
+// Ink polarity, set from the panel itself: with the buffer holding 0x00 for
+// paper the display showed WHITE text on a black field, so this panel inverts
+// whatever we write. Paper must therefore be max and ink 0x00.
+const INK_POLARITY_NORMAL: bool = false;
 
 #[repr(C)]
 #[derive(Default)]
@@ -270,52 +271,69 @@ impl Renderer {
     }
 
     fn render(&self, cv: &mut Canvas, st: &crate::telemetry::State) {
-        // erase
+        // Full-frame repaint: e-ink keeps whatever is not rewritten, so every
+        // element is drawn each time and the canvas is cleared first.
         for y in 0..cv.yres as i32 {
             for x in 0..cv.xres as i32 {
                 cv.set_ink(x, y, false);
             }
         }
-        let cfg = self.cfg.get();
-        let scale2 = cv.xres >= 200 && cv.yres >= 120;
-        let mut y = 4;
+        let w = cv.xres as i32;
+        let h = cv.yres as i32;
+        let m = 26; // margin: the first ~24 px of the panel are not addressable
 
-        let name = if cfg.device.name.is_empty() {
-            "emaldo-driver"
-        } else {
-            &cfg.device.name
-        };
-        cv.text(4, y, name, true, false);
-        y += 12;
+        // Centre: state of charge, large, with the pack glyph under it.
+        let pct = format!("{:.0}", st.battery.soc_percent);
+        // Digits advance 16 px at scale 2 (8 px cell x2); the sign is drawn at
+        // scale 1 and needs a small gap, so the two are laid out together and
+        // the group is centred rather than each part separately.
+        let pct_w = pct.len() as i32 * 16;
+        let sign_gap = 4;
+        let sign_w = 4; // the % glyph is 4 px wide at scale 1
+        let group_w = pct_w + sign_gap + sign_w;
+        let cx = (w - group_w) / 2;
+        let cy = h / 2 - 34;
+        cv.text(cx, cy, &pct, true, true);
+        cv.text(cx + pct_w + sign_gap, cy + 10, "%", true, false);
+        cv.battery_glyph((w - 22) / 2, h / 2 + 16, st.battery.soc_percent);
 
-        cv.battery_glyph(4, y + 2, st.battery.soc_percent);
-        cv.text(34, y, &format!("{:.0}%", st.battery.soc_percent), true, scale2);
-        y += 16;
+        // Left column: production side.
+        let rows = [
+            ("Solar", st.pv.power_w),
+            ("Grid", st.grid.net_w),
+            ("Battery", st.battery.power_w),
+        ];
+        let mut y = h / 4;
+        for (label, watts) in rows {
+            cv.text(m, y, &format!("{:.1} kW", (watts / 1000.0).abs()), true, true);
+            cv.text(m, y + 20, label, true, false);
+            y += 64;
+        }
 
-        let arrow = if st.battery.power_w < 0.0 { "<-" } else { "->" };
-        cv.text(4, y, &format!("BAT {arrow} {:.0}W", st.battery.power_w.abs()), true, false);
-        y += 11;
-        cv.text(4, y, &format!("GRID {:.0}W", st.grid.net_w), true, false);
-        y += 11;
-        cv.text(4, y, &format!("PV   {:.0}W", st.pv.power_w), true, false);
-        y += 11;
-        if let Some(inv) = st.inverters.first() {
-            let state = if inv.running { "ON" } else { "OFF" };
-            cv.text(4, y, &format!("INV {state} {:.1}Hz", inv.frequency_hz), true, false);
-            y += 11;
+        // Right column: consumption side. "Vehicle" and "KeepOn" have no
+        // source on this unit yet; kept so the layout reads the same as the
+        // vendor panel rather than looking broken.
+        let right = [("Vehicle", 0.0f64), ("KeepOn", 0.0), ("Addition", st.grid.net_w)];
+        let mut y = h / 4;
+        for (label, watts) in right {
+            let txt = format!("{:.1} kW", (watts / 1000.0).abs());
+            let tw = txt.len() as i32 * 16; // 8 px cell at scale 2
+            cv.text(w - m - tw, y, &txt, true, true);
+            let lw = label.len() as i32 * 6;
+            cv.text(w - m - lw, y + 20, label, true, false);
+            y += 64;
         }
-        if let Some(f) = st.faults.first() {
-            cv.text(4, y, &format!("FAULT {f}"), true, false);
-            y += 11;
-        }
-        if st.mcu.present && !st.mcu.mcu_status.is_empty() {
-            cv.text(4, y, &format!("MCU {}", st.mcu.mcu_status), true, false);
-            y += 11;
-        }
+
+        // Top: connectivity / fault strip, and the clock bottom-left, as on
+        // the vendor panel where the status row sits above the centre block.
+        let status = if st.faults.is_empty() { "OK" } else { st.faults[0].as_str() };
+        let sw = status.len() as i32 * 6;
+        cv.text((w - sw) / 2, 6, status, true, false);
+
         let secs = st.updated_at % 86400;
         cv.text(
-            4,
-            y,
+            m,
+            h - 16,
             &format!("{:02}:{:02}", secs / 3600, (secs / 60) % 60),
             true,
             false,
@@ -434,18 +452,24 @@ impl<'a> Canvas<'a> {
                     let on = bits & (1 << (7 - col)) != 0;
                     for sy in 0..scale {
                         for sx in 0..scale {
-                            if on || scale == 1 {
-                                self.set_ink(
-                                    cx + col as i32 * scale + sx,
-                                    cy + row as i32 * scale + sy,
-                                    on,
-                                );
-                            }
+                            // Every pixel of the cell is written, set or not:
+                            // a scaled glyph must clear its own background,
+                            // otherwise the gaps between strokes keep whatever
+                            // was underneath and the character reads as a blob.
+                            self.set_ink(
+                                cx + col as i32 * scale + sx,
+                                cy + row as i32 * scale + sy,
+                                on,
+                            );
                         }
                     }
                 }
             }
-            cx += 6 * scale;
+            // Advance by the drawn width (8 columns, scaled) rather than the
+            // 6 px logical pitch: at scale 1 the two are the same cell with
+            // spacing, at scale 2 advancing 12 into a 16 px glyph overlapped
+            // the next character.
+            cx += if scale == 1 { 6 } else { 8 * scale };
         }
     }
 

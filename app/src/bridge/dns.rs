@@ -494,10 +494,10 @@ mod tests {
     /// come home inside the DHCP version. Re-pinning must not stack copies.
     #[test]
     fn repinning_a_file_the_vendor_round_tripped_stays_flat() {
-        let home = "# >>> emaldo-local (managed) >>>\nnameserver 127.0.0.1\n# <<< emaldo-local (managed) <<<\nnameserver 192.168.50.1\n# upstream kept by emaldo-local: 192.168.50.1\n";
-        let round_tripped = format!("{home}nameserver 192.168.50.1\n{home}");
+        let home = "# >>> emaldo-local (managed) >>>\nnameserver 127.0.0.1\n# <<< emaldo-local (managed) <<<\nnameserver 192.0.2.1\n# upstream kept by emaldo-local: 192.0.2.1\n";
+        let round_tripped = format!("{home}nameserver 192.0.2.1\n{home}");
         let rebuilt = format!(
-            "{RESOLV_BEGIN}\nnameserver 127.0.0.1\n{RESOLV_END}\n{}# upstream kept by emaldo-local: 192.168.50.1\n",
+            "{RESOLV_BEGIN}\nnameserver 127.0.0.1\n{RESOLV_END}\n{}# upstream kept by emaldo-local: 192.0.2.1\n",
             dedupe_nameservers(&strip_block(&round_tripped))
         );
         assert_eq!(
@@ -505,7 +505,7 @@ mod tests {
             1,
             "one managed block, whatever the vendor did: {rebuilt}"
         );
-        assert_eq!(resolv_nameservers(&rebuilt), vec!["127.0.0.1", "192.168.50.1"]);
+        assert_eq!(resolv_nameservers(&rebuilt), vec!["127.0.0.1", "192.0.2.1"]);
         assert_eq!(
             rebuilt.matches("# upstream kept by emaldo-local").count(),
             1,

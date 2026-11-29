@@ -13,7 +13,7 @@ opens `/dev/ttymxc2` (the MCU UART); the emulator provides a pty stub. The
 The rest of this file is the measured trail behind that answer, kept so
 nobody re-derives it.
 
-## RESOLVED (2026-11-24 ~19:00): the gate is config identity, not baseinfo
+## The gate is config identity, not baseinfo
 
 The state machine is open. Two answers, both from the decompiled decision loops
 (and confirmed live):
@@ -76,7 +76,7 @@ now lives on **`10.0.2.15:443`**, the API stays on `10.0.2.3:443`.
   (see "Gate 0" below - the earlier claim of an "established but silent"
   connection was a misread `ss` state).
 
-## Gate 0 (measured 2026-11-24): the app cannot reach the sandbox at all
+## Gate 0: the app cannot reach the sandbox at all
 
 The firmware's HTTP/2 client sets `SO_BINDTODEVICE eth0`. `ss` inside the guest
 shows its sockets as `10.0.2.15%eth0`, and every `:443` socket it owns is in

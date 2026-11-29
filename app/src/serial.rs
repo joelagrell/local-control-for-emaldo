@@ -105,7 +105,25 @@ impl SerialPort {
             events: libc::POLLIN,
             revents: 0,
         };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
+        // `poll` always reports readable when the termios VMIN is 0 and data
+        // is buffered, but a zero-length read after it must not be treated as
+        // "nothing arrived": re-poll until the deadline is spent.
+        let deadline = std::time::Instant::now() + timeout;
+        let mut rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
+        while rc >= 0 && rc > 0 && pfd.revents & libc::POLLIN != 0 {
+            use std::io::Read;
+            match self.file.read(buf) {
+                Ok(n) if n > 0 => return Ok(n),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("read: {e}")),
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err("timeout".into());
+            }
+            rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32) };
+        }
         if rc < 0 {
             return Err(format!("poll: {}", std::io::Error::last_os_error()));
         }
@@ -113,9 +131,15 @@ impl SerialPort {
             return Err("timeout".into());
         }
         use std::io::Read;
-        self.file
-            .read(buf)
-            .map_err(|e| format!("read: {e}"))
+        match self.file.read(buf) {
+            Ok(n) => Ok(n),
+            // A byte-level UART: data can arrive between the poll returning
+            // and the read, or the line can be momentarily empty. Blocking
+            // readiness alone therefore reports a false timeout on a device
+            // that answers - retry with the remaining budget before giving up.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err("timeout".into()),
+            Err(e) => Err(format!("read: {e}")),
+        }
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {

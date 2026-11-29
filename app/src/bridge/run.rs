@@ -39,6 +39,12 @@ usage: emaldo-local [command] [options]
 
 commands:
   run                 start the bridge (default)
+  bridge [options]    same as `run`: stand in front of the vendor cloud path
+  driver              own the hardware directly: poll the MCU, serve the web UI
+                      and publish telemetry. Use when the vendor app is not
+                      running; it binds the web port, so not beside `run`.
+  auto                no command word: pick `driver` when the vendor app is not
+                      running, otherwise `bridge`
   mode STATUS         show the install mode (hosts pins, units, app)
   mode local          local mode: pin the vendor domains to this box
   mode vendor         vendor mode: drop the pins, bridge passes the cloud leg through
@@ -99,7 +105,7 @@ pub fn cli(argv: &[String]) -> std::process::ExitCode {
     let mut command = "run".to_string();
     let mut command_set = false;
     // Everything after the command belongs to it: `mode local`, `certs
-    // --no-trust`, `config lan_cidrs=192.168.50.0/24`. Global options are
+    // --no-trust`, `config lan_cidrs=192.0.2.0/24`. Global options are
     // accepted on either side of the command so service lines and hand-run
     // invocations both work.
     let mut sub: Vec<String> = Vec::new();
@@ -823,10 +829,10 @@ mod config_cli_tests {
     #[test]
     fn flat_keys_still_work_and_lists_stay_lists() {
         let mut v = tree();
-        config_apply(&mut v, "lan_cidrs", "192.168.50.0/24,10.0.0.0/8").unwrap();
+        config_apply(&mut v, "lan_cidrs", "192.0.2.0/24,10.0.0.0/8").unwrap();
         assert_eq!(
             v["lan_cidrs"],
-            serde_json::json!(["192.168.50.0/24", "10.0.0.0/8"])
+            serde_json::json!(["192.0.2.0/24", "10.0.0.0/8"])
         );
         config_apply(&mut v, "pin_dns", "false").unwrap();
         assert_eq!(v["pin_dns"], serde_json::json!(false));
