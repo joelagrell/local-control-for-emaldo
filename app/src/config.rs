@@ -154,21 +154,43 @@ pub struct HardwareConfig {
     /// earlier renderer only go away when something clears them.
     #[serde(default)]
     pub display_clear_on_start: bool,
-    /// Content updates between forced full-inversion refreshes (0 = off).
-    /// Electrophoretic panels accumulate particle charge on the small
-    /// partial updates our diff-based refresh uses — that is the ghosting
-    /// seen after a few minutes. The closed vendor EPD module picks the
-    /// waveform by comparing the incoming frame with the previous one, so
-    /// handing it a full black frame and then the (mostly white) content
-    /// forces full-update waveforms: a black-white-black flash that
-    /// re-erases residual charge and alternates the drive polarity the
-    /// way VCOM balancing wants.
+    /// Legacy knob, now off by default (0 = off). The forced full-inversion
+    /// black flash it used to enable was the *cause* of the black-bar
+    /// desync: the vendor fbtft driver submits a full-display update per
+    /// fsync and gives up on the BUSY line after a hardcoded 2 s, while
+    /// UC8276 full-refresh waveforms run 2–4 s — the controller ignores
+    /// commands while busy, so the framebuffer and the panel desynced
+    /// (365 `busy signal timeout` dmesg lines while it was on, zero during
+    /// diff-only operation). Kept for config compatibility only; the flash
+    /// path has been removed from the display code.
     #[serde(default = "default_display_flash_every")]
     pub display_flash_every: u32,
+    /// Panel transport: "fb" (default) drives /dev/fb0 through the kernel's
+    /// vendor fb_uc8276 driver (mmap + fsync); "spidev" takes over spi3.0
+    /// with our userspace UC8276 driver (app/src/panel.rs) — unbinds the
+    /// built-in fb driver, binds spidev, and drives reset/dc/busy GPIOs
+    /// directly, gating every submission on the BUSY line. Driver role
+    /// only: the bridge role must leave the panel to the vendor app.
+    #[serde(default = "default_display_backend")]
+    pub display_backend: String,
+    /// Seconds between intentional full-refresh (de-ghosting) updates,
+    /// 0 = never. Full updates replay the panel's full waveform (longer
+    /// than a diff; on the fb backend they use the vendor driver's own
+    /// full-refresh mode byte).
+    #[serde(default = "default_display_full_every")]
+    pub display_full_every: u64,
+}
+
+fn default_display_backend() -> String {
+    "fb".to_string()
+}
+
+fn default_display_full_every() -> u64 {
+    900
 }
 
 fn default_display_flash_every() -> u32 {
-    5
+    0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -759,7 +781,9 @@ impl Default for HardwareConfig {
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
             display_clear_on_start: true,
-            display_flash_every: 5,
+            display_flash_every: 0,
+            display_backend: default_display_backend(),
+            display_full_every: default_display_full_every(),
         };
         hw.resolve();
         hw

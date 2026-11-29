@@ -32,6 +32,7 @@ mod mcu_proto;
 mod modbus;
 mod mqtt;
 mod optimizer;
+mod panel;
 mod poll;
 mod prices;
 mod solar;
@@ -169,6 +170,9 @@ fn main() {
     // Dispatch before any TLS provider is installed: each role installs the
     // crypto provider it is built and tested with.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("panel-probe") {
+        std::process::exit(panel::probe());
+    }
     let role = match role_of(&argv) {
         Role::Auto => detect_role(&argv),
         r => r,

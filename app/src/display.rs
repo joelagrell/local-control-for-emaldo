@@ -1,45 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// E-ink panel driver (/dev/fb0). Port of internal/display/display.go.
+// E-ink panel (400x300 1bpp, UC8276). Two transports (config
+// `display_backend`): "fb" drives /dev/fb0 through the kernel's vendor
+// fb_uc8276 driver — mmap writes, defio picks them up ~1 s later (fsync
+// is not special); "spidev" runs our userspace UC8276 driver
+// (app/src/panel.rs) directly on spi3.0, which is the deployed mode on
+// the battery unit. Full RE record: docs/PANEL_UC8276.md.
 //
-// e-ink specifics (the panel is electrophoretic — vendor strings
-// "eink"/"ePD"):
-//   - grayscale only; "colors" map to black/white, SOC is text + a battery
-//     outline glyph, not color.
-//   - flush = msync(MS_SYNC) of the mapping. That is what the vendor app
-//     does (RE of internal/display/abi, see docs/ISSUES.md #1): it opens
-//     /dev/fb0 O_RDWR, mmaps it, memmoves packed pixels in, and its only
-//     "refresh" call is mappedFramebuffer.Sync -> os.File.Sync (fsync of
-//     the fb fd). On a char device that reaches the fb driver's fsync hook
-//     (if it has one) which schedules the deferred screen update; msync on
-//     the same mapping is the equivalent from our side.
-//   - the vendor app issues no fb ioctls at all (FBIOGET_* are only ever
-//     used by fbcon, not by app.bin); FBIOPUT_VSCREENINFO was a no-op
-//     guess. On a char device we msync; a regular file (emulator) has no
-//     fsync path that does anything, so we skip it there.
-//   - full refreshes flash: we draw into a shadow buffer, write only
-//     changed bytes, refresh at most every REFRESH_INTERVAL and only when
-//     the visible content changed.
-//
-// The emulator backs /dev/fb0 with a regular file (15001 bytes, 400x300,
-// 1 bpp, row stride 50), so when FBIOGET_* fail we fall back to exactly
-// that geometry and to the file backend (no msync).
+//   - The fb path cannot do full-refresh de-ghosting safely: fb_uc8276
+//     waits BUSY (raw LOW = busy) to return idle for ~2.7 s max, but full
+//     waveforms take ~4.5 s, so the driver gives up mid-waveform and the
+//     next update lands while the controller is busy and is dropped
+//     (black-bar desync; 392 "busy signal timeout" lines on this unit).
+//     The spidev backend has no such cliff: it gates on BUSY and waits
+//     the waveform out, and `display_full_every` schedules de-ghosting
+//     full refreshes.
+//   - The emulator backs the framebuffer with a regular file (15001 bytes,
+//     400x300, 1 bpp, row stride 50), so when FBIOGET_* fail we fall back
+//     to exactly that geometry and to the file backend (no refresh).
 
 use crate::config::Store as ConfigStore;
 use crate::font;
+use crate::panel::{self, Panel};
 use crate::telemetry::Store as TelemStore;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
-// No custom ioctl here on purpose. The panel is the NXP mxc_epdc controller
-// (`fb_uc8276`), whose update path only the closed vendor kernel module knows;
-// `FBIO_LCD_CHANGE_CONTROL` and the legacy 0x46xx numbers all return ENOTTY on
-// this unit (probed 2026-11-27, docs/ISSUES.md #1), and `/dev/mem` is blocked,
-// so the number cannot be recovered from the running kernel. The vendor app's
-// own update trigger is the fsync this module already does.
+// No custom ioctl here on purpose. The panel is driven by the vendor-patched
+// fbtft driver `fb_uc8276` (built into the kernel, `graphics fb0: fb_uc8276
+// frame buffer, 400x300 ... spi3.0 at 10 MHz`), not an NXP mxc_epdc
+// controller — earlier notes saying otherwise were wrong (corrected
+// 2026-11-29, docs/ISSUES.md #1). fbtft exposes only standard fb ops; on a
+// char device the update trigger is the fsync this module already does.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// How the e-ink panel is told to pick up new pixels.
@@ -52,10 +47,14 @@ enum FlushMode {
     File,
 }
 
-// Ink polarity, set from the panel itself: with the buffer holding 0x00 for
-// paper the display showed WHITE text on a black field, so this panel inverts
-// whatever we write. Paper must therefore be max and ink 0x00.
-const INK_POLARITY_NORMAL: bool = false;
+// Ink polarity is STANDARD on this panel: set bit = dark, cleared bit =
+// light. Proof (2026-11-29): `dd if=/dev/fb0` dumped the kernel's last
+// frame, converted to PNG, and the user compared it with the physical
+// panel — the 0xff regions in the buffer were exactly the black bars on
+// glass. The earlier "panel inverts" conclusion was an artifact of
+// desynced (dropped) updates after the busy-timeout failures, not a
+// property of the panel.
+const INK_POLARITY_NORMAL: bool = true;
 
 #[repr(C)]
 #[derive(Default)]
@@ -129,6 +128,17 @@ impl Renderer {
 
     fn run(&self) {
         let cfg = self.cfg.get();
+        if cfg.hardware.display_backend == "spidev" {
+            self.run_spidev(&cfg);
+            return;
+        }
+        if cfg.hardware.display_full_every > 0 {
+            self.telem.add_event(
+                "info",
+                "display",
+                "display_full_every ignored on fb backend: measured full waveform (mode byte 0x01) holds BUSY >4 s but fb_uc8276's wait caps at 3 s, so a full refresh through fb0 always desyncs the panel; use display_backend=spidev for de-ghosting refreshes",
+            );
+        }
         let path = cfg.hardware.framebuffer.clone();
         let file = match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
             Ok(f) => f,
@@ -233,18 +243,27 @@ impl Renderer {
         // is a per-pixel value, not a byte pattern).
         let paper_byte = if white != 0 { 0xFFu8 } else { 0x00u8 };
         if cfg.hardware.display_clear_on_start {
-            // Full-inversion boot flash: whole panel black; the first
-            // content frame below is then a full-screen inversion to paper.
-            epd_flash(fb0, black, Some(fd), mode);
+            // Two plain paper passes (the pre-flash baseline). Both are
+            // same-colour full-frame writes; no black fill: those full-screen
+            // inversions are what desynced panel and framebuffer (the fbtft
+            // busy wait gives up at 2 s while UC8276 full waveforms run
+            // 2–4 s, and the controller ignores commands while busy).
             cv.shadow.fill(paper_byte);
+            flush_diff(fb0, cv.shadow, Some(fd), mode);
+            // A second pass once the panel has taken the clear: the first
+            // update after a role change can land while the controller is
+            // still finishing its previous frame.
+            std::thread::sleep(Duration::from_millis(1500));
+            for b in fb0.iter_mut() {
+                *b = paper_byte;
+            }
+            refresh(fb0, Some(fd), mode);
         } else {
             // Adopt what is on screen: only our own future changes get written.
             cv.shadow.copy_from_slice(fb0);
         }
 
         let mut last_fp = String::new();
-        let flash_every = cfg.hardware.display_flash_every;
-        let mut since_flash = 0u32;
         loop {
             let st = self.telem.current();
             let fp = format!(
@@ -259,16 +278,112 @@ impl Renderer {
             );
             if fp != last_fp {
                 last_fp = fp;
-                if flash_every > 0 && since_flash >= flash_every {
-                    since_flash = 0;
-                    epd_flash(fb0, black, Some(fd), mode);
-                    // fb0 now holds ink everywhere; reset the shadow to paper
-                    // so the content frame is a full-screen inversion.
-                    cv.shadow.fill(paper_byte);
-                }
                 self.render(&mut cv, &st);
                 flush_diff(fb0, cv.shadow, Some(fd), mode);
-                since_flash += 1;
+            }
+            std::thread::sleep(REFRESH_INTERVAL);
+        }
+    }
+
+    /// Userspace UC8276 backend (display_backend="spidev"): owns spi3.0 and
+    /// the reset/dc/busy GPIOs, renders into a local frame buffer, and hands
+    /// every frame to Panel::update, which gates on the BUSY line — the one
+    /// guarantee the fb0 path cannot make (see app/src/panel.rs).
+    fn run_spidev(&self, cfg: &crate::config::Config) {
+        let full_every = cfg.hardware.display_full_every;
+        let mut panel = match Panel::open() {
+            Ok(p) => p,
+            Err(e) => {
+                self.telem.add_event(
+                    "warn",
+                    "display",
+                    format!("spidev panel bring-up failed: {e}"),
+                );
+                return;
+            }
+        };
+        self.telem.add_event(
+            "info",
+            "display",
+            "e-ink spidev 400x300 1bpp (userspace UC8276, busy-gated submissions)",
+        );
+
+        // 400x300 @ 1bpp, standard polarity: cleared bit = paper (0x00),
+        // set bit = ink. Identical geometry and encoding to the fb0 path.
+        let mut frame = vec![0u8; panel::FRAME];
+        let maxv: u8 = 0x80;
+        let (white, black) = if INK_POLARITY_NORMAL {
+            (0u8, maxv)
+        } else {
+            (maxv, 0u8)
+        };
+
+        // First update is always a full one: it runs the re-init sequence
+        // and puts a known baseline on the glass. With clear_on_start the
+        // baseline is blank paper; without it we adopt by rendering the
+        // current state — there is no fb0 to read on this backend, so the
+        // panel simply becomes what we draw.
+        if cfg.hardware.display_clear_on_start {
+            match panel.update(&frame, true) {
+                Ok(true) => self.telem.add_event("info", "display", "boot paper clear done"),
+                Ok(false) => {
+                    self.telem
+                        .add_event("warn", "display", "boot paper clear: waveform did not complete")
+                }
+                Err(e) => {
+                    self.telem
+                        .add_event("warn", "display", format!("boot paper clear failed: {e}"))
+                }
+            }
+        }
+        let mut last_fp = String::new();
+        let mut last_full = Instant::now();
+        loop {
+            let st = self.telem.current();
+            let fp = format!(
+                "{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{}",
+                st.battery.soc_percent,
+                st.battery.power_w,
+                st.grid.net_w,
+                st.pv.power_w,
+                !st.faults.is_empty(),
+                st.inverters.len(),
+                st.updated_at / 60 // minute granularity for the clock
+            );
+            if fp != last_fp {
+                last_fp = fp.clone();
+                {
+                    let mut cv = Canvas {
+                        shadow: &mut frame,
+                        xres: panel::XRES,
+                        yres: panel::YRES,
+                        bpp: 1,
+                        line_len: panel::STRIDE,
+                        white,
+                        black,
+                    };
+                    self.render(&mut cv, &st);
+                }
+                let full = full_every > 0 && last_full.elapsed() >= Duration::from_secs(full_every);
+                match panel.update(&frame, full) {
+                    Ok(true) => {
+                        if full {
+                            last_full = Instant::now();
+                        }
+                    }
+                    Ok(false) => {
+                        // Waveform did not complete: panel state is uncertain.
+                        // Force a resubmit of the same frame next cycle.
+                        self.telem
+                            .add_event("warn", "display", "panel waveform did not complete (busy)");
+                        last_fp.clear();
+                    }
+                    Err(e) => {
+                        self.telem
+                            .add_event("warn", "display", format!("panel update failed: {e}"));
+                        last_fp.clear();
+                    }
+                }
             }
             std::thread::sleep(REFRESH_INTERVAL);
         }
@@ -345,36 +460,6 @@ impl Renderer {
     }
 }
 
-/// Forced full-inversion cycle: drive the whole panel black, and let the
-/// caller's next repaint (paper background + ink content) be a full-frame
-/// write in the opposite direction — so the controller sees the entire
-/// sheet change in both directions and must run full-update waveforms.
-/// That re-erases accumulated particle charge (ghosting) and alternates
-/// the drive polarity across the sheet (VCOM balance, the banding).
-///
-/// Deliberately one phase, not three: full-screen waveforms take on the
-/// order of a second and the closed vendor module merges submissions
-/// while the panel is busy. The live panel dropped the trailing white
-/// phase of the old black-white sequence (800 ms apart), stayed dark,
-/// and every content update after it was dark-on-dark — visible only as
-/// black bars. One long black phase followed by the full content frame
-/// cannot land in the wrong half-cycle.
-fn epd_flash(
-    fb0: &mut [u8],
-    black: u8,
-    fd: Option<std::os::unix::io::RawFd>,
-    mode: FlushMode,
-) {
-    for b in fb0.iter_mut() {
-        *b = black;
-    }
-    refresh(fb0, fd, mode);
-    if mode == FlushMode::Msync {
-        // Outlast the full-screen waveform before submitting the content.
-        std::thread::sleep(Duration::from_millis(1500));
-    }
-}
-
 /// Writes only changed shadow bytes to the panel and, on a live fb char
 /// device, asks the kernel to push them to the controller with
 /// msync(MS_SYNC) — the same thing the vendor app's framebuffer Sync does
@@ -412,12 +497,13 @@ fn flush_diff(
 fn refresh(fb0: &[u8], fd: Option<std::os::unix::io::RawFd>, mode: FlushMode) {
     match mode {
         FlushMode::Msync => unsafe {
-            libc::msync(
-                fb0.as_ptr() as *mut libc::c_void,
-                fb0.len(),
-                libc::MS_SYNC,
-            );
-            // The vendor's own trigger, verbatim: fsync of the fb fd.
+            // One submission per frame, the vendor's trigger verbatim: fsync
+            // of the fb fd. Do NOT add msync on top — each fsync/msync reaches
+            // the driver's update hook, and each update is a full waveform;
+            // two submissions per repaint double the busy-window collisions.
+            // The mmap is MAP_SHARED onto the driver's own buffer; writes are
+            // visible to the kernel without a sync of the mapping.
+            let _ = fb0;
             if let Some(fd) = fd {
                 let _ = libc::fsync(fd);
             }
@@ -456,8 +542,9 @@ impl<'a> Canvas<'a> {
             1 => {
                 // Honour the panel polarity: which bit means ink comes from
                 // `white`/`black`, not from a hard assumption. On this panel
-                // paper is the set bit; writing ink as the set bit (the old
-                // behaviour) produced light text on a dark field.
+                // ink is the set bit (standard polarity, see
+                // INK_POLARITY_NORMAL); clearing it for ink produced dark
+                // text on a dark field once the desync was understood.
                 let mask = 0x80u8 >> (bit % 8);
                 if val != 0 {
                     self.shadow[o] |= mask;
@@ -542,23 +629,23 @@ mod tests {
 
     #[test]
     fn ink_honours_the_1bpp_panel_polarity() {
-        // On the live panel paper is the SET bit (white = maxv at 1 bpp).
-        // Ink must therefore clear the bit; the old path ignored the
-        // constants and painted light text on a dark field.
-        let mut buf = vec![0u8; 50];
+        // On the live panel ink is the SET bit (standard polarity: set bit =
+        // dark, verified by dumping fb0 to a PNG and comparing with the
+        // panel). Paper clears the bit.
+        let mut buf = vec![0xFFu8; 50];
         let mut cv = Canvas {
             shadow: &mut buf,
             xres: 400,
             yres: 1,
             bpp: 1,
             line_len: 50,
-            white: 0xFF >> 7,
-            black: 0,
+            white: 0,
+            black: 0xFF >> 7,
         };
         cv.set_ink(0, 0, true); // ink
-        assert_eq!(cv.shadow[0] & 0x80, 0, "ink must clear the bit on this panel");
+        assert_ne!(cv.shadow[0] & 0x80, 0, "ink must set the bit on this panel");
         cv.set_ink(1, 0, false); // paper
-        assert_eq!(cv.shadow[0] & 0x40, 0x40, "paper must set the bit on this panel");
+        assert_eq!(cv.shadow[0] & 0x40, 0, "paper must clear the bit on this panel");
     }
 
     #[test]
