@@ -1,0 +1,129 @@
+# Running the driver: what to stop, and what it can do
+
+The driver and the vendor stack cannot share the hardware. This records the
+conflict, the exact sequence for handing the machine over, and an honest
+comparison of what each side can do.
+
+## The rule: one owner at a time
+
+`/dev/mcu1` is a single char device, and `can0` is polled by whoever holds the
+bus. Two claimants run the module the same way, so they cannot coexist:
+
+| Claimant | Units | Owns |
+|---|---|---|
+| vendor stack | `monitor.service`, `monitor-dog.service` (`/root/bin/app`) | MCU, CAN, display, cloud |
+| our driver | `emaldo-local-driver.service` | MCU, CAN, display, MQTT |
+| our bridge | `emaldo-local.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** |
+
+`emaldo-local-driver.service` declares `Conflicts=emaldo-local.service
+monitor.service`, so starting it stops the other two automatically. That is
+intended, but do not rely on it: `monitor-dog` has `Restart=always`, so if it is
+still active it resurrects `/root/bin/app` within 10 s and the two processes
+then fight over the device.
+
+**Stop the supervisor first, then the app. Never the other way round.**
+
+## Switching to the driver
+
+    systemctl stop  monitor-dog      # must be first: Restart=always
+    systemctl stop  monitor          # stops the vendor app
+    systemctl stop  emaldo-local     # stops the bridge (ports 443, 1050/1051)
+    pkill -x app                     # any orphan the supervisor left behind
+    systemctl start emaldo-local-driver
+
+Verify:
+
+    systemctl is-active emaldo-local-driver          # active
+    pgrep -x app                                    # nothing
+    pgrep -f "emaldo-local run"                     # nothing: bridge is down
+    timeout 4 candump can0 | wc -l                  # >0 once can_poll is on
+
+## Switching back to the vendor stack
+
+    systemctl stop  emaldo-local-driver
+    systemctl reset-failed monitor
+    systemctl start monitor
+    systemctl start monitor-dog
+    systemctl start emaldo-local     # bridge, if HA uses the REST/e2e path
+
+`monitor-dog` is a chain loader: it re-reads `monitor` each cycle, so starting
+`monitor` before `monitor-dog` avoids a race where the dog sees a dead chain.
+
+## What must be stopped, in order
+
+| Order | Unit | Why |
+|---|---|---|
+| 1 | `monitor-dog.service` | `Restart=always` resurrects the app within 10 s |
+| 2 | `monitor.service` | supervises `/root/bin/app`, the MCU owner |
+| 3 | `emaldo-local.service` | the bridge holds 443/1050/1051 and the web port 4443 |
+
+The driver binds 4443 as well. If the bridge is left running the driver exits
+with `web: bind 0.0.0.0:4443: Address already in use`, which looks like a crash
+but is a port conflict.
+
+## Boot behaviour
+
+Enabled at boot: `emaldo-access`, `emaldo-local`, `monitor`, `monitor-dog`.
+`emaldo-local-driver` is **not** enabled, so a reboot returns to the vendor
+stack. That is the safe default: the vendor app controls the inverter unless a
+person explicitly hands over.
+
+## Configuration the driver needs
+
+`hardware.*` and `mqtt.*` are read from the **`driver` sub-object** of
+`/root/emaldo-local/config.json`, not the top level. `driver_table()` in
+`app/src/config.rs` falls back to the whole document when no `driver` key
+exists, but on this unit the object exists, so the values must be nested:
+
+    "driver": {
+      "hardware": { "can_poll": true, "can_listen": true, "mcu_protocol": true, ... },
+      "mqtt":     { "broker_url": "mqtt://<broker>:1883", ... }
+    }
+
+A top-level `hardware` block is ignored by the driver role and is the reason
+several earlier attempts at enabling MCU polling did nothing.
+
+## Capability: driver versus vendor app + bridge
+
+"Vendor + bridge" is the shop configuration: the vendor app owns the hardware
+and our bridge stands in front of its cloud path, serving the REST/e2e API the
+Home Assistant integration expects.
+
+| Capability | Our driver | Vendor app + bridge |
+|---|---|---|
+| Battery SOC per pack | **yes** (CAN, capacity-weighted average) | yes (own display only) |
+| Pack current, 16 cell voltages, 6 temperatures | **yes** | display shows a summary |
+| Health, cycle count | **yes** | internal only |
+| Grid / PV / load power | **no** — inverter telemetry is not on CAN; the MCU link is silent on this unit | vendor display shows them |
+| E-ink display | partial: layout renders, but the panel shows light-on-grey and has a striping artefact | correct, vendor-rendered |
+| MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
+| HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
+| `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |
+| Work mode / reserve / charge / discharge / grid limits | command handlers exist and are exposed over MQTT; unproven against hardware | via vendor protocol |
+| Vendor cloud | blocked | blocked (bridge pins it to the unit) |
+| Survives reboot without a person | no — not enabled at boot | yes |
+| Custom schedulers, price/solar forecast | bridge side only | bridge side only |
+
+### Reading of that table
+
+The driver is the better **observer**: it reads the battery directly over CAN,
+publishes to MQTT, and needs no vendor involvement. It is not yet a replacement
+**controller**: grid and PV power are missing, the REST/e2e API that Home
+Assistant's integration speaks is absent, and the optimizer's `set_override`
+cannot reach it.
+
+What we have not proven: that any write command (`set_mode`, `set_charge_limit`)
+actually changes inverter behaviour. The handlers exist and validate their
+arguments, but nothing has confirmed the effect on the hardware.
+
+## Known faults
+
+- **Panel rendering.** Light text on a grey field, plus vertical striping. The
+  UC8276 controller is evidently in a different mode than the one the vendor
+  app selects. `INK_POLARITY_NORMAL` has been tried in both states without
+  fixing it, and `/dev/fb0` is write-only on this unit (reads return 0 bytes),
+  so the buffer cannot be inspected to diagnose it locally.
+- **`monitor` fails** if stopped directly rather than through `monitor-dog`;
+  `systemctl reset-failed monitor` before starting it again.
+- **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the
+  direct SSH path is unaffected.
