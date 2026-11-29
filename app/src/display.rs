@@ -291,7 +291,7 @@ impl Renderer {
         // the group is centred rather than each part separately.
         let pct_w = pct.len() as i32 * 16;
         let sign_gap = 4;
-        let sign_w = 4; // the % glyph is 4 px wide at scale 1
+        let sign_w = 7; // the % glyph spans columns 0..6 at scale 1
         let group_w = pct_w + sign_gap + sign_w;
         let cx = (w - group_w) / 2;
         let cy = h / 2 - 34;
@@ -321,7 +321,7 @@ impl Renderer {
             let txt = format!("{:.1} kW", (watts / 1000.0).abs());
             let tw = txt.len() as i32 * 16; // 8 px cell at scale 2
             cv.text(w - m - tw, y, &txt, true, true);
-            let lw = label.len() as i32 * 6;
+            let lw = label.len() as i32 * 8; // one 8 px cell per scale-1 char
             cv.text(w - m - lw, y + 20, label, true, false);
             y += 64;
         }
@@ -329,7 +329,7 @@ impl Renderer {
         // Top: connectivity / fault strip, and the clock bottom-left, as on
         // the vendor panel where the status row sits above the centre block.
         let status = if st.faults.is_empty() { "OK" } else { st.faults[0].as_str() };
-        let sw = status.len() as i32 * 6;
+        let sw = status.len() as i32 * 8;
         cv.text((w - sw) / 2, 6, status, true, false);
 
         let secs = st.updated_at % 86400;
@@ -455,8 +455,12 @@ impl<'a> Canvas<'a> {
         let val = if ink { self.black } else { self.white };
         match bpp {
             1 => {
+                // Honour the panel polarity: which bit means ink comes from
+                // `white`/`black`, not from a hard assumption. On this panel
+                // paper is the set bit; writing ink as the set bit (the old
+                // behaviour) produced light text on a dark field.
                 let mask = 0x80u8 >> (bit % 8);
-                if ink {
+                if val != 0 {
                     self.shadow[o] |= mask;
                 } else {
                     self.shadow[o] &= !mask;
@@ -500,11 +504,11 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            // Advance by the drawn width (8 columns, scaled) rather than the
-            // 6 px logical pitch: at scale 1 the two are the same cell with
-            // spacing, at scale 2 advancing 12 into a 16 px glyph overlapped
-            // the next character.
-            cx += if scale == 1 { 6 } else { 8 * scale };
+            // Advance a full cell. Glyphs occupy columns 0..6 with column 7
+            // as the inter-character gap; the old 6 px pitch made the next
+            // character's cell clear the previous glyph's rightmost columns,
+            // cutting 1-2 px off capitals' right edges.
+            cx += 8 * scale;
         }
     }
 
@@ -536,6 +540,27 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ink_honours_the_1bpp_panel_polarity() {
+        // On the live panel paper is the SET bit (white = maxv at 1 bpp).
+        // Ink must therefore clear the bit; the old path ignored the
+        // constants and painted light text on a dark field.
+        let mut buf = vec![0u8; 50];
+        let mut cv = Canvas {
+            shadow: &mut buf,
+            xres: 400,
+            yres: 1,
+            bpp: 1,
+            line_len: 50,
+            white: 0xFF >> 7,
+            black: 0,
+        };
+        cv.set_ink(0, 0, true); // ink
+        assert_eq!(cv.shadow[0] & 0x80, 0, "ink must clear the bit on this panel");
+        cv.set_ink(1, 0, false); // paper
+        assert_eq!(cv.shadow[0] & 0x40, 0x40, "paper must set the bit on this panel");
+    }
 
     #[test]
     fn canvas_1bpp() {
