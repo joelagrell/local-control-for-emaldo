@@ -2,6 +2,55 @@
 
 Dated entries, newest first.
 
+## 2026-11-29 — display: userspace UC8276 spidev backend (busy-gated); the fb0 path cannot do full refreshes
+
+The same-session follow-up to the entry below, with the full RE record now
+in **docs/PANEL_UC8276.md**. Corrections to what we believed hours earlier:
+BUSY (gpio-31) is raw **LOW = busy, HIGH = idle**; `fb_uc8276` waits for it
+to return HIGH with a **~2.7 s** cap (not 2 s, and not an assert-wait); the
+update trigger is fb_deferred_io faults + ~1 s worker, not fsync/msync; the
+frame payload skips byte 0 (vendor quirk); full waveforms measure ~4.5 s.
+That cap-vs-waveform gap is exactly why a full refresh can never be driven
+safely through /dev/fb0 (392 timeouts on this unit).
+
+New `app/src/panel.rs`: a userspace UC8276 driver over spidev3.0 + sysfs
+GPIOs (idempotent unbind of fb_uc8276 at start-up), replaying the vendor's
+exact command streams — diff updates with the vendor's own LUT set (tables
+dumped from live kernel .data), full refreshes with the vendor's own
+recovery sequence (HW reset + init commands + full LUTs). It gates every
+submission on BUSY (never submit while LOW; after activation wait for
+LOW-then-HIGH), maintains `/run/screen_state` for the vendor app, and
+recovers from busy-at-submission with reset+re-init. Two vendor-kernel
+spidev traps had to be found the hard way: `SPI_IOC_WR_MODE` was patched
+out of the ioctl switch (EINVAL — rely on the DT line settings) and writes
+are capped at 420 bytes (EMSGSIZE — chunked). `panel-probe` added as a
+standalone BUSY-logging diagnostic. Config: `display_backend` ("fb"
+default, "spidev" on the unit) and `display_full_every` (default 900 s;
+ignored with a log note on the fb backend). Deployed to the battery unit
+with `display_backend=spidev`: boot paper clear + diff updates + 60 s
+full-refresh test cycles all clean, `dmesg` free of busy timeouts.
+Docs: ISSUES.md #1 rewritten, PANEL_UC8276.md added.
+
+## 2026-11-29 — display: polarity reverted, black-flash removed (root cause: fbtft busy-timeout desync)
+
+The 82a4c50/b7bb2c5 flash theory was wrong on both counts. Ground truth,
+established by dumping `/dev/fb0` (`dd`, the device *is* readable) to a
+PNG and comparing with the panel: **standard polarity — set bit = dark**;
+the "panel inverts" observation was an artifact of dropped updates. The
+panel is fbtft `fb_uc8276` built into the kernel (spi3.0, 10 MHz), not an
+NXP mxc_epdc controller. Per fsync fbtft computes a dirty-row range;
+mmap writes leave it degenerate (`start_line=299 end_line=0` in the log)
+so it always ships the whole frame, and it waits on BUSY (gpio-31, the
+`rd` line) with a vendor-patched **hard 2 s cap** — while UC8276
+full-inversion waveforms run 2–4 s. Every black flash therefore timed
+out (365 `busy signal timeout` lines), the driver proceeded anyway, and
+the busy controller ignored the follow-up commands → framebuffer/panel
+desync → persistent black bars. `INK_POLARITY_NORMAL = true` (paper =
+cleared bit), `epd_flash` deleted, boot clear back to two plain paper
+passes, `display_flash_every` default 0. Deployed; the boot clear's own
+big diff accounts for the last few timeout lines — diff-only operation
+afterwards produced none.
+
 ## 2026-11-29 — e-ink ghosting: forced full-inversion refresh cycle
 
 The diff-based refreshes are all *partial* updates; the closed vendor

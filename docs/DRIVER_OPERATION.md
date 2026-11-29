@@ -95,7 +95,7 @@ Home Assistant integration expects.
 | Pack current, 16 cell voltages, 6 temperatures | **yes** | display shows a summary |
 | Health, cycle count | **yes** | internal only |
 | Grid / PV / load power | grid: **yes** (b-sensor on `/dev/ttyCH9344USB1`, `meter_enabled`); PV/battery from the inverter `0x0FA0` block (FC03, live-verified; field mapping still provisional); load derived | vendor display shows them |
-| E-ink display | partial: layout renders, but the panel shows light-on-grey and has a striping artefact | correct, vendor-rendered |
+| E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md) | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |

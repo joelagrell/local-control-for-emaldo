@@ -6,38 +6,43 @@ the evidence, and the current status.
 
 ## 1. Battery e-ink display turns off when only our renderer drives it
 - **Symptom:** when the driver owns `/dev/fb0` (vendor app not redrawing it),
-  the physical e-ink panel on the battery goes blank/off.
-- **Likely cause:** on the live unit `/dev/fb0` is a real **char device**
-  (e-ink controller). The vendor app draws the 15001-byte 1bpp framebuffer
-  *and* performs the panel refresh via its own path; our `display.rs` renderer
-  writes pixels but the panel is not being refreshed/kept awake, so it sleeps.
-  (On the emulator `/dev/fb0` is a regular file, which is why this never shows
-  up on the bench.)
-- **RE result (2026-11-25, app.bin):** there is **no custom e-ink ioctl and
-  no MCU/SPI poke**. The vendor update path is
-  `internal/display/abi`:
-  `renderer.flushFrame` → `writeScreenData` (memmove packed pixels into the
-  mmap) → `renderer.sync`; `renderer.sync` calls interface slot `+0x14`,
-  which is the framebuffer `Sync` method = `mappedFramebuffer.Sync` =
-  `os.(*File).Sync`. `openFramebuffer` is just `os.OpenFile("/dev/fb0")` +
-  `syscall.Mmap(MAP_SHARED)`; `Close` only munmaps/closes. `libc`/unix
-  ioctl appears in the binary only for generic `unix.ioctl*`; `app.bin` has
-  no `FBIO*` constant. So the refresh is the **fsync of the fb fd / msync of
-  the mapping**, which on the char device reaches the kernel fb driver's
-  `fb_ops` fsync hook (which schedules the deferred screen copy). Our old
-  `FBIOPUT_VSCREENINFO` "flush" was a no-op guess.
-- **Fix:** `driver/src/display.rs` now `msync(MS_SYNC)`s the dirty mapping
-  after each diff write when FBIOGET_* succeed (char device); on the
-  emulator regular file it is a no-op (mode logged as `refresh=file`).
-- **Status:** FIXED IN CODE, NEEDS LIVE CHECK. If the panel still stays
-  dark, the remaining unknown is the kernel fb driver (not in app.bin);
-  confirm with the read-only experiment below.
-- **Live experiment (if still dark):** with the vendor app running
-  (`app.backup &`), `strace -f -e trace=ioctl,sync,fsync,fdatasync,msync,openat -p $(pidof app)` and
-  let one screen update happen — expect only `openat(/dev/fb0)`, `mmap`,
-  `write`s and `fsync(fb0)`. If a custom ioctl does appear there, its number
-  is the missing refresh; a one-shot poke is
-  `python3 -c 'import fcntl,os; fd=os.open("/dev/fb0",os.O_RDWR); fcntl.ioctl(fd, 0x46XX)'`.
+  the physical e-ink panel on the battery goes blank/off, and long runs show
+  black bars / stuck regions ("desync" between framebuffer and glass).
+- **Status:** ROOT-CAUSED AND FIXED (2026-11-29). The kernel side is the
+  vendor-patched built-in `fb_uc8276` (fbtft) driver on spi3.0, and the full
+  reverse-engineering record — command streams, waveform LUT tables, BUSY
+  line semantics, the patched spidev's quirks — is in **docs/PANEL_UC8276.md**.
+- **The mechanism (all confirmed live on the unit):**
+  - The update trigger is fb_deferred_io: any write to the mmap marks pages
+    dirty and schedules the worker ~1 s later (fps=1). fsync/msync are not
+    special; they do not change the trigger.
+  - The driver reads the **first framebuffer byte as a mode byte** selecting
+    the waveform LUT set (0x00 diff, 0x01/0x02 full-class, 0x10 alt, 0xFF
+    border-only, 0x20 full re-init recovery), sends `0x13 + frame + five
+    56-byte LUT registers + 0x17 0xA5`, and waits for BUSY (raw LOW = busy,
+    HIGH = idle) to return to idle with a ~2.7 s cap. Diff waveforms fit in
+    the cap (~0.7-2.4 s); full waveforms take ~4.5 s and **always** blow it
+    ("get busy signal timeout", 392 occurrences on this unit — the black-bar
+    failure mode: the next update lands while the controller is still busy
+    and is dropped).
+  - Ink polarity is standard (set bit = dark). The earlier "panel inverts"
+    note was an artifact of the dropped updates, confirmed 2026-11-29 by
+    dumping fb0 and comparing with glass.
+  - The panel state machine is signalled through `/run/screen_state`
+    ('0' ok, '1' busy failure) that the kernel driver updates on every
+    refresh; the vendor app reads it.
+- **Fix:** the driver now has a userspace UC8276 backend
+  (`display_backend: "spidev"`, `app/src/panel.rs`) that owns spi3.0 (it
+  unbinds fb_uc8276 at start-up, binds spidev) and drives reset/dc/busy
+  GPIOs directly, so every submission is gated on the BUSY line: never
+  submit while busy, wait assert→release after activation. Diff updates
+  replay the vendor's own LUT set verbatim (tables dumped from the live
+  kernel); periodic de-ghosting refreshes (`display_full_every`, default
+  900 s) replay the vendor's recovery sequence (HW reset + init commands +
+  full LUTs), which is the one sequence that reliably clears ghosting.
+  Boot always ends on an intentional full paper refresh. The fb0 backend
+  remains for bench/emulator use but cannot de-ghost safely (the ~2.7 s
+  cap vs ~4.5 s waveform).
   Also `cat /proc/$(pidof emaldo-driver)/maps | grep fb0` + `ls -l /dev/fb0`
   confirms we hold it. Check the kernel module (`modinfo -F filename` of the
   fb driver, or `/sys/class/graphics/fb0/name`) for an fb_ops fsync/deferred_io.
@@ -48,21 +53,17 @@ the evidence, and the current status.
   drawing) shows its own layout with old pixels in the gaps; nothing repaints
   the panel between role changes. E-ink keeps its image without electrical
   refresh, so leftover content stays for hours.
-- **Probed on the live unit:** the panel is the NXP mxc_epdc controller
-  (`/proc/kallsyms` has `mxc_epdc_fb_*`, `fb_uc8276`, `pan_display`).
-  `FBIO_LCD_CHANGE_CONTROL` (0x400446AF), legacy 0x46AF/0x4612 and friends all
-  return **ENOTTY**; `/dev/mem` reads are blocked, so the closed module's ioctl
-  set cannot be recovered from the running kernel. `FBIOPUT_VSCREENINFO`
-  succeeds but changes nothing visible.
-- **What is fixed in code:** the boot clear now wipes the *whole* mapping (it
-  only repainted the visible rectangle before), does a second pass after
-  1.5 s, and the driver role clears by default
-  (`hardware.display_clear_on_start`, driver default true). The bridge adopts
-  the current screen instead of erasing the vendor app's drawing; set the flag
-  there to clean up after a driver run.
-- **What is not:** a controller-level full refresh (waveform/LUT) needs the
-  vendor kernel's update ioctl; without it the first paint after a role change
-  may still leave faint ghosts. Status: MITIGATED, NEEDS LIVE LOOK.
+- **Corrections (2026-11-29):** the earlier "NXP mxc_epdc" note was wrong —
+  `/proc/kallsyms` has no `mxc_epdc_fb_*` at all; the driver is fbtft
+  `fb_uc8276` built in, and it exposes no custom ioctl (every such guess
+  is ENOTTY because there is nothing to call). `/dev/mem` **is** readable
+  on this kernel (CONFIG_STRICT_DEVMEM unset) — that is how the driver and
+  its LUT tables were recovered; see docs/PANEL_UC8276.md.
+- **What is fixed in code:** the boot clear now wipes the *whole* mapping,
+  and on the spidev backend (`display_backend`, default on the unit) the
+  boot clear is a real controller-level full refresh — reset + init + the
+  vendor's full waveform LUT set — plus a periodic
+  `display_full_every` de-ghosting refresh. Status: FIXED (2026-11-29).
 
 ## 1c. CH9344 node numbering and ghost nodes
 - **Seen:** after the vendor app re-plugged the CH9344, `/dev/ttyCH9344USB0..7`
