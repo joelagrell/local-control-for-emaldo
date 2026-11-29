@@ -10,6 +10,11 @@ Before=emaldo-local.service
 [Service]
 Type=simple
 ExecStart=/root/emaldo-local/emaldo-local driver --config /root/emaldo-local/config.json
+# Failsafe: never leave a charge/discharge setpoint latched in the
+# inverter without a driver making decisions. Zero on stop (also runs
+# between crash-restarts) and clear any value from before boot.
+ExecStartPre=-/root/emaldo-local/emaldo-local --zero-setpoint
+ExecStopPost=-/root/emaldo-local/emaldo-local --zero-setpoint
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

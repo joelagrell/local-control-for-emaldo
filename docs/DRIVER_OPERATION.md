@@ -122,7 +122,10 @@ load — grid export is off); `mode=optimize` returns them to idle.
 (`0x0FDD` turned out to be only a cap — see ISSUES 2d.) What is still
 open: the MQTT command handlers (`set_mode`, `set_charge_limit`), which
 reach the same validated write path but have not yet been exercised
-against hardware.
+against hardware. Because the inverter **latches** the setpoint register,
+a stopped driver must not leave a live command behind: the unit runs
+`emaldo-local --zero-setpoint` as `ExecStopPost=` (between crash
+restarts too) and `ExecStartPre=`, verified live on all three inverters.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

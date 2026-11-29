@@ -20,7 +20,18 @@ retries (the x16 read intermittently needs one); `WRITE_REG` hex parsing;
 and `vendor_app_running()` switched from `pgrep -f` (self-matching any
 shell mentioning the path — random role flips) to an exact
 `/proc/<pid>/exe` comparison. The three inverter ports are phases of one
-M3P3 system on one bank. `docs/ISSUES.md` 2d has the evidence.
+M3P3 system on one bank.
+
+Fail-safe for a dead driver: the inverter **latches the last setpoint**,
+so a crashed/stopped driver would keep charging/discharging at its last
+command. Added `--zero-setpoint` (writes `0x0FD8=0`, verify-retrying,
+skips while the vendor app owns the bus) wired into the unit as
+`ExecStopPost=` (also runs between crash-restarts) and `ExecStartPre=`
+(clears anything latched before boot). Live: stop the service under an
+active `charge +3000` → hook logs `written, verified 0` on all three
+inverters, independent reads confirm 0.
+
+`docs/ISSUES.md` 2d has the evidence.
 
 ## 2026-11-29 — the optimizer now drives the battery (live)
 

@@ -204,6 +204,7 @@ fn main() {
     let mut solar_probe = false;
     let mut plan_probe_soc: Option<f64> = None;
     let mut write_probe: Option<i32> = None;
+    let mut zero_setpoint = false;
     let mut switches_probe = false;
     let args: Vec<String> = std::env::args().collect();
     // `emaldo-local driver …` is equivalent to the bare driver invocation.
@@ -292,6 +293,7 @@ fn main() {
                     i += 1;
                 }
             }
+            "--zero-setpoint" => zero_setpoint = true,
             "--plan-probe" => {
                 plan_probe_soc = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(50.0));
                 if args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).is_some() {
@@ -316,7 +318,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)"
+                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       emaldo-local --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)"
                 );
                 std::process::exit(2);
             }
@@ -341,6 +343,89 @@ fn main() {
             c.hardware.can_iface = iface.clone();
         }
         store.set_runtime(c);
+    }
+
+    // Fail-safe one-shot: drive the battery setpoint (0x0FD8) back to 0,
+    // i.e. "no command — inverter behaves normally". The unit file uses
+    // this in ExecStopPost/ExecStartPre so a stopped or crashed driver
+    // never leaves a +/- charge or discharge command latched in the
+    // inverter. Skipped while the vendor app owns the hardware.
+    if zero_setpoint {
+        if vendor_app_running() {
+            println!("zero-setpoint: vendor app running, hardware is not ours, skipping");
+            return;
+        }
+        let c = store.get();
+        let slave = c.hardware.inverter_slave_id;
+        let to = std::time::Duration::from_millis(c.control.inverter_timeout_ms.clamp(200, 10_000));
+        let base = 0x0FD8u16;
+        for port in &c.hardware.inverter_ports {
+            match serial::SerialPort::open(port, 9600) {
+                Ok(mut p) => {
+                    // The port was just released by the driver; give the
+                    // adapter a moment before the first request.
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    // The setpoint block read can time out once when it
+                    // follows another request (live observation): retry.
+                    let mut blk: Option<Vec<u16>> = None;
+                    for _ in 0..3 {
+                        if let Ok(d) = modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+                            if d.len() >= 12 {
+                                blk = Some(d.chunks_exact(2).map(|x| u16::from_be_bytes([x[0], x[1]])).collect());
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    match blk {
+                        None => println!("zero-setpoint {port}: setpoint block unreadable, skipping"),
+                        Some(mut b) => {
+                            if b[0] == 0 {
+                                println!("zero-setpoint {port}: already 0");
+                            } else {
+                                // Retry until the zero is confirmed by a
+                                // read-back: the FC16 echo can be late or
+                                // lost while the bus is settling (observed
+                                // live), but the write itself lands.
+                                b[0] = 0;
+                                let mut last = String::from("never attempted");
+                                let mut done = false;
+                                for attempt in 0..3 {
+                                    if attempt > 0 {
+                                        std::thread::sleep(std::time::Duration::from_millis(400));
+                                    }
+                                    last = match modbus::write_multiple_registers(&mut p, slave, base, &b, to) {
+                                        Err(e) => format!("write failed: {e}"),
+                                        Ok(()) => {
+                                            std::thread::sleep(std::time::Duration::from_millis(400));
+                                            match modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+                                                Ok(d) if d.len() >= 2 => {
+                                                    let got = u16::from_be_bytes([d[0], d[1]]) as i16;
+                                                    if got == 0 {
+                                                        done = true;
+                                                        "written, verified 0".into()
+                                                    } else {
+                                                        format!("written, read {got}")
+                                                    }
+                                                }
+                                                Ok(_) => "written, short verify read".into(),
+                                                Err(e) => format!("written, verify read failed: {e}"),
+                                            }
+                                        }
+                                    };
+                                    if done {
+                                        break;
+                                    }
+                                }
+                                println!("zero-setpoint {port}: {last}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => println!("zero-setpoint {port}: open failed: {e} (busy or another owner)"),
+            }
+        }
+        return;
     }
 
     // One-shot raw RX dump (controlled live window): no user frames sent.
