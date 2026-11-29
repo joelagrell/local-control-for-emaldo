@@ -229,12 +229,14 @@ impl Renderer {
         // The bridge role does NOT clear by default: there the vendor app
         // draws the panel and its content is wanted. `display_clear_on_start`
         // forces it (e.g. to clean up after a driver run).
+        // The byte that fills a whole run of paper pixels (at 1 bpp `white`
+        // is a per-pixel value, not a byte pattern).
+        let paper_byte = if white != 0 { 0xFFu8 } else { 0x00u8 };
         if cfg.hardware.display_clear_on_start {
-            // Full-inversion boot flash: black, then white. Two same-colour
-            // passes (the old behaviour) leave grey pixels where particles sat
-            // mid-gap; driving the whole panel hard to each rail erases them.
-            epd_flash(fb0, white, black, Some(fd), mode);
-            cv.shadow.fill(white);
+            // Full-inversion boot flash: whole panel black; the first
+            // content frame below is then a full-screen inversion to paper.
+            epd_flash(fb0, black, Some(fd), mode);
+            cv.shadow.fill(paper_byte);
         } else {
             // Adopt what is on screen: only our own future changes get written.
             cv.shadow.copy_from_slice(fb0);
@@ -259,10 +261,10 @@ impl Renderer {
                 last_fp = fp;
                 if flash_every > 0 && since_flash >= flash_every {
                     since_flash = 0;
-                    epd_flash(fb0, white, black, Some(fd), mode);
-                    // fb0 now holds paper everywhere; reset the shadow so the
-                    // diff below writes the full fresh frame (full waveform).
-                    cv.shadow.fill(white);
+                    epd_flash(fb0, black, Some(fd), mode);
+                    // fb0 now holds ink everywhere; reset the shadow to paper
+                    // so the content frame is a full-screen inversion.
+                    cv.shadow.fill(paper_byte);
                 }
                 self.render(&mut cv, &st);
                 flush_diff(fb0, cv.shadow, Some(fd), mode);
@@ -343,16 +345,22 @@ impl Renderer {
     }
 }
 
-/// Forced full-inversion cycle: drive the whole panel black, then white,
-/// then let the caller repaint. Each phase is a full-frame write, so the
-/// EPD controller's frame comparison sees the entire screen as dirty and
-/// must use a full-update (non-partial) waveform — that is what re-erases
-/// accumulated particle charge (ghosting) and alternates the drive
-/// polarity across the sheet (VCOM balance, the vertical-band fading).
-/// Both `fb0` and `shadow` end at paper so the next diff is honest.
+/// Forced full-inversion cycle: drive the whole panel black, and let the
+/// caller's next repaint (paper background + ink content) be a full-frame
+/// write in the opposite direction — so the controller sees the entire
+/// sheet change in both directions and must run full-update waveforms.
+/// That re-erases accumulated particle charge (ghosting) and alternates
+/// the drive polarity across the sheet (VCOM balance, the banding).
+///
+/// Deliberately one phase, not three: full-screen waveforms take on the
+/// order of a second and the closed vendor module merges submissions
+/// while the panel is busy. The live panel dropped the trailing white
+/// phase of the old black-white sequence (800 ms apart), stayed dark,
+/// and every content update after it was dark-on-dark — visible only as
+/// black bars. One long black phase followed by the full content frame
+/// cannot land in the wrong half-cycle.
 fn epd_flash(
     fb0: &mut [u8],
-    white: u8,
     black: u8,
     fd: Option<std::os::unix::io::RawFd>,
     mode: FlushMode,
@@ -362,17 +370,8 @@ fn epd_flash(
     }
     refresh(fb0, fd, mode);
     if mode == FlushMode::Msync {
-        // A full-screen e-ink update takes on the order of a second; the
-        // controller drops or merges frames submitted while it is busy.
-        // (On the emulator there is no controller and nothing to erase.)
-        std::thread::sleep(Duration::from_millis(800));
-    }
-    for b in fb0.iter_mut() {
-        *b = white;
-    }
-    refresh(fb0, fd, mode);
-    if mode == FlushMode::Msync {
-        std::thread::sleep(Duration::from_millis(800));
+        // Outlast the full-screen waveform before submitting the content.
+        std::thread::sleep(Duration::from_millis(1500));
     }
 }
 
