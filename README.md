@@ -50,6 +50,41 @@ They are not designed to drive the same bus at the same time (Modbus and the MCU
 link are single-master): the driver's read-only mode coexists with the vendor
 app, a full driver takeover and the bridge are mutually exclusive.
 
+### Driver versus vendor app + bridge
+
+"Vendor + bridge" is the stock arrangement: the vendor app owns the hardware and
+the bridge stands in front of its cloud path, serving the REST/e2e API that the
+Home Assistant integration speaks. Handing the hardware to the driver is
+described in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
+
+| Capability | Driver role | Vendor app + bridge |
+|---|---|---|
+| Per-pack SOC, current, 16 cell voltages, 6 temperatures, health, cycles | **yes** — read from the BMS broadcast on `can0` | summary only, on its own display |
+| Grid and PV power | **yes** — B-Sensor over `/dev/ttyCH9344USB1`, needs `meter_enabled` (off by default on the live unit) | yes |
+| Load power | derived (`pv + grid − battery`) | yes |
+| E-ink display | renders `/dev/fb0`; layout and typography work, but the panel shows light text on a grey field with a striping artefact — controller mode not yet matched to the vendor's | correct, vendor-rendered |
+| MQTT + HA discovery | **yes** — retained QoS 1 discovery, retained availability with a last will, re-published on every CONNECT; sensors **and** controls (`number`/`select` writing to `cmd/#`) | bridge publishes; no controls |
+| Setpoints (`set_mode`, reserve, charge/discharge, grid limit) | command handlers exist, exposed over MQTT and REST; the service-path FC16 write is **live-proven** (`0x0fdd … written+verified` on all three inverters, 2026-11-29) — see [`docs/ISSUES.md`](docs/ISSUES.md) 2c | through the vendor app's own E2E commands (`0x1a` override proven; the HA optimizer uses this) |
+| HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — what the Emaldo integration needs |
+| Internal optimizer (`policy::Engine`) | **yes** — runs in both roles; in the driver it writes Modbus registers through `RegisterActuator`, which is what it was written for | runs, but actuates through `E2eActuator` (`set_override`) |
+| HA-side optimizer (automations using the integration) | **no** — it speaks the bridge's REST/e2e surface | **yes** |
+| Vendor cloud egress | closed (8 `prohibit` routes) | closed by the bridge's pins |
+| Cellular fallback | closeable (`lte off`) | closeable |
+| Starts itself after a reboot | **no** — `emaldo-local-driver` is disabled at boot, so a reboot returns to the vendor stack | yes |
+
+The driver is the stronger **observer**: it reads the battery from CAN, the
+meter from the B-Sensor, and publishes everything to Home Assistant directly,
+with no vendor process involved. It also runs the internal optimizer, which was
+written for this mode and actuates by writing Modbus registers.
+
+What it lacks is the **bridge's** surface, not an optimizer: the REST/e2e API
+that the stock Home Assistant integration speaks, and therefore `set_override`.
+So an automation in HA that steers the battery through that integration needs
+the bridge; the driver's own planner does not — its register writes land and
+verify (`docs/ISSUES.md` 2c). What remains open is behavior over a full
+charge/discharge cycle (the setpoint is a limit; its effect shows when the
+plan moves power) and the field mapping of the raw inverter block.
+
 Unifying the two roles further — one config file, one telemetry model, one
 MQTT publisher in both roles — is the plan in
 [`docs/SINGLE_APP_PLAN.md`](docs/SINGLE_APP_PLAN.md).

@@ -94,12 +94,12 @@ Home Assistant integration expects.
 | Battery SOC per pack | **yes** (CAN, capacity-weighted average) | yes (own display only) |
 | Pack current, 16 cell voltages, 6 temperatures | **yes** | display shows a summary |
 | Health, cycle count | **yes** | internal only |
-| Grid / PV / load power | **no** — inverter telemetry is not on CAN; the MCU link is silent on this unit | vendor display shows them |
+| Grid / PV / load power | grid: **yes** (b-sensor on `/dev/ttyCH9344USB1`, `meter_enabled`); PV/battery from the inverter `0x0FA0` block (FC03, live-verified; field mapping still provisional); load derived | vendor display shows them |
 | E-ink display | partial: layout renders, but the panel shows light-on-grey and has a striping artefact | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |
-| Work mode / reserve / charge / discharge / grid limits | command handlers exist and are exposed over MQTT; unproven against hardware | via vendor protocol |
+| Work mode / reserve / charge / discharge / grid limits | optimizer writes land live (`written+verified` on all three inverters, 2026-11-29); MQTT command handlers reach the same path but are not yet exercised | via vendor protocol |
 | Vendor cloud | blocked | blocked (bridge pins it to the unit) |
 | Survives reboot without a person | no — not enabled at boot | yes |
 | Custom schedulers, price/solar forecast | bridge side only | bridge side only |
@@ -112,9 +112,20 @@ publishes to MQTT, and needs no vendor involvement. It is not yet a replacement
 Assistant's integration speaks is absent, and the optimizer's `set_override`
 cannot reach it.
 
-What we have not proven: that any write command (`set_mode`, `set_charge_limit`)
-actually changes inverter behaviour. The handlers exist and validate their
-arguments, but nothing has confirmed the effect on the hardware.
+What is proven now (2026-11-29): the internal optimizer's register writes
+land — `0x0FDD bat_max_power` round-trips through the FC16 setpoint block on
+all three inverters (`written+verified` in `state/writes.log`), and the
+inverter ports answer FC03 for the telemetry block as well. What is still
+open: the *effect* of non-zero setpoints (0x0FDD is a limit; battery current
+only moves when the inverter's own balancing wants power, so a charge plan
+must run a real cycle to confirm steering), and the MQTT command handlers
+(`set_mode`, `set_charge_limit`), which reach the same validated write path
+but have not yet been exercised against hardware.
+
+Telemetry events are mirrored to stderr, appended by the unit file to
+`/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
+port(s)`, snapshot and write events are readable there without the web
+login.
 
 ## Known faults
 

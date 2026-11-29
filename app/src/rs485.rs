@@ -6,8 +6,12 @@
 // inverters, the battery-sensor / energy meter and the EV gun. This tool
 // only issues fc 0x03/0x04 reads at the b-sensor register block
 // (0x61 = power block, 0x17 = second block per bsensor.ReadData) plus the
-// HiSolar inverter block, so it can safely share a quiet bus but is still
-// meant for a controlled window.
+// HiSolar inverter blocks (telemetry 0x0FA0/0x0FAF under both function
+// codes, holding setpoints 0x0FD3..0x0FE0), so it can safely share a quiet
+// bus but is still meant for a controlled window.
+//
+// Every request is reported, failures included ("timeout" vs "modbus
+// exception"): silence and a rejected address answer different questions.
 //
 // It never writes. Used by `emaldo-driver --rs485-probe`.
 
@@ -24,9 +28,16 @@ pub struct Observation {
     pub addr: u16,
     pub count: u16,
     /// Response payload, hex.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub data: String,
     /// Big-endian u16 registers.
     pub regs: Vec<u16>,
+    /// Set when the request produced no payload: "timeout", "modbus
+    /// exception 0x02", "open error: ...". Recorded explicitly so a silent
+    /// port is distinguishable from a port whose address is rejected —
+    /// silence and exceptions mean different things about the device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn baud_constant(baud: u32) -> Option<u32> {
@@ -92,45 +103,64 @@ pub fn probe_port(port: &str, baud: u32, slaves: &[u8], timeout: Duration) -> Ve
                 fc: 0,
                 addr: 0,
                 count: 0,
-                data: format!("open error: {e}"),
+                data: String::new(),
                 regs: Vec::new(),
+                error: Some(format!("open error: {e}")),
             });
             return out;
         }
     };
     // (fc, addr, count): b-sensor voltage/current block (0x61), power
     // block (0x6d), frequency/energy block (0x80), identity block (0x17),
-    // then the HiSolar inverter fast block. Reads only.
-    let reads: [(u8, u16, u16); 6] = [
+    // then the HiSolar inverter. The inverter telemetry blocks are asked
+    // with BOTH function codes (the vendor RTU client only implements
+    // FC03 — docs/REGISTERS.md — so FC03 is what the poller now uses;
+    // FC04 is probed once per block to record what the unit answers),
+    // plus the holding setpoint block the controller writes (0x0FD8..
+    // 0x0FDD and the wider 0x0FD3..0x0FE0 span). Reads only.
+    let reads: [(u8, u16, u16); 9] = [
         (0x03, 0x0061, 12),
         (0x03, 0x006D, 12),
         (0x03, 0x0080, 12),
         (0x03, 0x0017, 12),
-        (0x03, 0x0000, 20),
+        (0x03, 0x0FA0, 43),
+        (0x03, 0x0FAF, 18),
         (0x04, 0x0FAF, 18),
+        (0x03, 0x0FD8, 6),
+        (0x03, 0x0FD3, 14),
     ];
     for &slave in slaves {
         for &(fc, addr, count) in &reads {
-            let res = if fc == 0x03 {
-                modbus::read_registers(&mut p, fc, slave, addr, count, timeout)
-            } else {
-                modbus::read_input_registers(&mut p, slave, addr, count, timeout)
-            };
-            if let Ok(d) = res {
-                let regs = d
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
-                out.push(Observation {
+            let res = modbus::read_registers(&mut p, fc, slave, addr, count, timeout);
+            match res {
+                Ok(d) => {
+                    let regs = d
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    out.push(Observation {
+                        port: port.into(),
+                        baud,
+                        slave,
+                        fc,
+                        addr,
+                        count,
+                        data: d.iter().map(|b| format!("{b:02x}")).collect(),
+                        regs,
+                        error: None,
+                    });
+                }
+                Err(e) => out.push(Observation {
                     port: port.into(),
                     baud,
                     slave,
                     fc,
                     addr,
                     count,
-                    data: d.iter().map(|b| format!("{b:02x}")).collect(),
-                    regs,
-                });
+                    data: String::new(),
+                    regs: Vec::new(),
+                    error: Some(e.to_string()),
+                }),
             }
         }
     }

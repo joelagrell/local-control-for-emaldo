@@ -57,6 +57,13 @@ Read tiers (`hisolar.(*Inverter).readDataTiered`):
 | slow/full | 0x0FA0 (4000) | 0x2B (43) | slow tier |
 | fast/power | 0x0FAF (4015) | 0x12 (18) | fast tier |
 
+**Live-verified 2026-11-29** (`--rs485-probe`, vendor app stopped): all three
+inverters answer **FC03** `0x0FA0 x43` on slave 1. The fast tier `0x0FAF x18`
+answers **neither FC03 nor FC04** over RTU on this firmware — the driver
+degrades to slow-block-only instead of failing the poll cycle. The vendor
+RTU client only implements FC03/06/16 (see "Facts"), so FC03 is the family
+the unit speaks.
+
 Values are **big-endian u16/s16** per register (Modbus wire order; the
 vendor parser uses CONCAT11(hi, lo)). Byte offsets inside the block seen
 in `parsePowerFromCache` (names provisional — confirm live):
@@ -89,6 +96,17 @@ function with validation:
 Writes go through `writeRegister` (single, big-endian value) /
 `WriteRegisters` / `BatchSetPowers`. Vendor-side write validation:
 `(u16)(value + 3600) <= 7200` for the power limits.
+
+**Live-verified 2026-11-29:** FC03 `0x0FD8 x6` answers on all three
+inverters; the live block read `[0, 3600, 560, 3600, 0, 0]` (max_power,
+mppt_max, charge_V=56.0 V, ?, ?, bat_max=0) confirms the power registers
+are **plain watts** — `control.power_scale` must be 1, not 10. The wider
+span `0x0FD3 x14` does NOT read (0x0FD3 is the write-only AC toggle), so
+the driver's pre-write snapshot covers `0x0FD8 x6` only and skips
+unverifiable registers rather than restoring fabricated zeros. An FC16
+write of `0x0FDD=300` round-tripped live (`read_after 300`, held, restored
+to the pre-test value); battery current did not change during the hold —
+0x0FDD is a limit, actual flow stays the inverter's decision.
 
 Model string: `ToggleBoost` gates on the inverter model starting with
 `HS_1_5` — the hisolar driver reads a model string from the block (the

@@ -282,13 +282,19 @@ impl Store {
         rx
     }
 
+    /// Append to the in-memory ring AND to stderr. The systemd unit sends
+    /// stderr to `driver-stderr.log`, so every event is readable with
+    /// `journalctl`-style tailing (and by anyone with SSH) without the web
+    /// login — the ring alone made live debugging blind.
     pub fn add_event(&self, level: &str, source: &str, msg: impl Into<String>) {
+        let msg = msg.into();
+        eprintln!("{level} [{}] {msg}", source);
         let mut g = self.inner.lock().unwrap();
         g.events.push(Event {
             time: now_unix(),
             level: level.into(),
             source: source.into(),
-            message: msg.into(),
+            message: msg,
         });
         if g.events.len() > 200 {
             let drop = g.events.len() - 200;

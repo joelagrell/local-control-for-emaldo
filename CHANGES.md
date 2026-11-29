@@ -2,6 +2,31 @@
 
 Dated entries, newest first.
 
+## 2026-11-29 — the optimizer now drives the battery (live)
+
+The driver never attached to the inverter bus: the ghost-node liveness probe
+added the day before read `0x1012` **count 1** — refused client-side by
+`reject_single()` before touching the wire (and `0x1012` is the MCU's Bmtp
+command, not a Modbus register). Every port therefore looked permanently
+silent while `writes.log` piled up 3101 `snapshot failed: bus not connected
+yet` lines. Fixed: the probe reads the setpoint block it actually needs
+(FC03 `0x0FD8 x6`) and keeps any port that answers at all.
+
+Live window on the unit (vendor app stopped, `--rs485-probe` + one-shot
+`--write-probe`): all three inverters answer FC03 `0x0FA0 x43` and
+`0x0FD8 x6` at slave 1; `0x0FAF x18` answers neither FC03 nor FC04, and
+`0x0FD3 x14` does not read. Followed that evidence into the code: poll
+telemetry moved FC04→FC03 with slow-block-only degradation, `ensure_snapshot`
+covers the answering `0x0FD8 x6` block and no longer fabricates zeros, and
+the `--write-probe` restore leaves the pre-test value instead of 0. Live
+config: `power_scale` 10→1 (block values are plain watts), `mcu_protocol`
+back to false (silent link, was reconnect-hammering `/dev/mcu1`).
+
+Result: `serial connected 3 port(s)` and `0x0fdd ... written+verified` every
+policy cycle. Telemetry events are now mirrored to stderr
+(`driver-stderr.log`) — no web password needed to watch them.
+`docs/ISSUES.md` 2c records the full matrix.
+
 ## boot-order unit removed
 
 `emaldo-netguard.service` was ordered `Before=network-pre.target` with

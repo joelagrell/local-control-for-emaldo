@@ -185,6 +185,62 @@ the evidence, and the current status.
      single port succeeded before, capture `strace -e trace=read,write,ioctl
      -f` of that probe to see the exact request/response bytes.
 
+## 2c. The bus-attach probe could never succeed (driver "sees" silent inverters)
+
+- **Symptom (2026-11-29, live):** `emaldo-local-driver` active, vendor app
+  stopped, yet the bus never attached: no `/dev/ttyCH9344USB*` held by the
+  driver, telemetry events (unseen — see "observability" below) said
+  `probe <port>: opened, no Modbus answer`, and `state/writes.log` filled with
+  one `error: snapshot failed: bus not connected yet` every 10 s (3101 lines).
+  A one-shot `--write-probe` FC16 on one port still worked, proving the
+  inverter answers.
+- **Root cause:** the ghost-node liveness check added in `953ce63`
+  ("reorganize repo") calls `modbus::read_registers(fc03, slave, 0x1012, 1,
+  400ms)`. Two independent bugs:
+  1. `count=1` is refused by `reject_single()` (the 2b fix: a 7-byte request
+     is framed as 8 by the inverter) **before any byte hits the wire** — the
+     probe fails deterministically on every port, every pass, forever.
+  2. `0x1012` is the MCU's Bmtp *command*, not a HiSolar Modbus register;
+     even a correctly framed read of it is expected to fail on RTU.
+- **Fix:** probe with the block the controller actually uses: FC03
+  `0x0FD8 x6`, `control.inverter_timeout_ms` budget. Any Modbus answer keeps
+  the port (an exception answer also proves a slave is present — a ghost
+  node never answers at all).
+- **Live verification (2026-11-29, vendor app stopped, `--rs485-probe`):**
+  | port | device | FC03 0x0FA0 x43 | FC03 0x0FAF x18 | FC04 0x0FAF x18 | FC03 0x0FD8 x6 | FC03 0x0FD3 x14 |
+  |---|---|---|---|---|---|---|
+  | USB0/USB2/USB3 | HiSolar A/B/C, slave 1 | **answers** | timeout | timeout | **answers** `[0,3600,560,3600,0,0]` | timeout |
+  | USB1 | b-sensor, slave 1 | — | — | — | — | — (0x61/0x6D/0x80/0x17 answer) |
+  Consequences fixed in the same commit:
+  * the poll's telemetry reads move **FC04 → FC03** (the vendor RTU client
+    only implements FC03/06/16), and a failed fast block degrades to
+    slow-block-only instead of failing the whole cycle;
+  * `ensure_snapshot()` snapshots the answering setpoint block `0x0FD8 x6`
+    instead of the non-answering `0x0FD3..0x0FE0` span, and no longer
+    fabricates 0 for unreadable registers (a fake 0 would make rollback
+    WRITE 0 into registers it never touched);
+  * live `control.power_scale` set 10 → **1**: the block values (`3600`
+    max-power clamp, `560` charge voltage = 56.0 V) confirm the registers
+    are plain watts — at scale 10 a 3000 W plan would have written 300.
+- **Result:** `serial connected 3 port(s)`, snapshot saved, and
+  `writes.log` now shows `0x0fdd ... written+verified` every policy cycle.
+  One-shot FC16 write probe (`0x0FDD 300`, held 20 s, restored to the
+  pre-test value): `read_after 300`, `read_held 300`, `restore 0`. Battery
+  pack currents were unchanged during the hold (≈ −1 A each), consistent
+  with 0x0FDD being a *limit* register whose effect appears only when the
+  inverter's own balancing wants to move power — the optimizer's charge/
+  discharge plan (nonzero setpoints) is the real exercise. The first
+  service write was a transient `partial: inv0 read block: timeout` that
+  self-corrected the next cycle.
+- **Observability:** telemetry events now also go to **stderr**
+  (`add_event` prints them), which the unit file appends to
+  `/root/emaldo-local/driver-stderr.log` — no web password needed to watch
+  probes, attach, and write results.
+- **Status:** FIXED, live-verified 2026-11-29. Driver service now runs with
+  the bus attached and writes enabled; `mcu_protocol` set back to false on
+  live (the MCU link is silent on this unit; it was logging a
+  connect/timeout pair every 3 s).
+
 ## 3. PV power reads 0 / not parsed from inverter (daytime load understated)
 - The provisional inverter register map is off by default (`map_unvalidated`),
   so live PV power comes from the inverter block only when enabled. Grid comes

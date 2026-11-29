@@ -417,16 +417,25 @@ fn main() {
         println!("{{\"step\":\"read_after\",\"value\":\"{}\"}}", rb(&mut p));
         std::thread::sleep(std::time::Duration::from_secs(hold));
         println!("{{\"step\":\"read_held\",\"value\":\"{}\"}}", rb(&mut p));
-        // Restore 0 via FC16 (FC06 on 0x0FD8..0x0FDD is rejected), then read.
+        // Restore via FC16 (FC06 on 0x0FD8..0x0FDD is rejected), then read.
+        // Leave the register's PRE-TEST value, not 0: 0x0FDD is
+        // SetBatteryMaximumPower, and a 0 there can command the battery
+        // idle when its default was non-zero. WRITE_RESTORE overrides.
+        // If the pre-read failed, fall back to 0 as before.
         let base = 0x0FD8u16;
+        let restore_w: i32 = std::env::var("WRITE_RESTORE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or_else(|| before.parse::<i16>().ok().map(|v| v as i32))
+            .unwrap_or(0);
         let mut blk: Vec<u16> = match modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
             Ok(d) if d.len() >= 12 => d.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(),
             _ => vec![0, 3600, 560, 3600, 0, 0],
         };
-        blk[(reg - base) as usize] = 0;
+        blk[(reg - base) as usize] = restore_w as i16 as u16;
         let _ = modbus::write_multiple_registers(&mut p, slave, base, &blk, to);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        println!("{{\"step\":\"restore_zero\",\"read\":\"{}\"}}", rb(&mut p));
+        println!("{{\"step\":\"restore\",\"to\":{restore_w},\"read\":\"{}\"}}", rb(&mut p));
         return;
     }
 

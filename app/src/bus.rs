@@ -155,15 +155,21 @@ impl Bus {
             // just the inter-frame gap (the gap is absorbed by the time the
             // previous reply takes to arrive), so the poller's frames never
             // straddle a controller write.
+            //
+            // FC03, not FC04: the HiSolar inverter is read by the vendor
+            // firmware through an RTU client that only implements FC03/06/16
+            // (docs/REGISTERS.md, binary-verified), so the 0x0FA0/0x0FAF
+            // blocks are expected to answer holding reads. The live window
+            // (docs/ISSUES.md, 2026-11-29) probes both function codes.
             let pair = retry_stale_port(port, |port| {
                 let a = modbus::read_registers_quiet(
-                    port, modbus::FC_READ_INPUT, slave, slow.0, slow.1, timeout,
+                    port, modbus::FC_READ_HOLDING, slave, slow.0, slow.1, timeout,
                 );
                 match a {
                     Err(e) => Err(e),
                     Ok(sb) => {
                         let f = modbus::read_registers(
-                            port, modbus::FC_READ_INPUT, slave, fast.0, fast.1, timeout,
+                            port, modbus::FC_READ_HOLDING, slave, fast.0, fast.1, timeout,
                         );
                         Ok((sb, f))
                     }
@@ -175,6 +181,15 @@ impl Bus {
             };
             match (s, f) {
                 (Ok(sb), Ok(fb)) => out.push((hex(&sb), hex(&fb))),
+                (Ok(sb), Err(fe)) => {
+                    // Slow block in, fast block not: report the port as read
+                    // with an empty fast window. Live 2026-11-29: the
+                    // 0x0FAF x18 tier answers neither FC03 nor FC04 on this
+                    // unit - failing the whole cycle over it would leave the
+                    // controller's view (and the raw window) empty.
+                    errs.push((i, format!("fast block: {fe}")));
+                    out.push((hex(&sb), String::new()));
+                }
                 (s, f) => {
                     let e = s.err().map(|e| e.to_string()).or_else(|| f.err().map(|e| e.to_string()));
                     errs.push((i, e.unwrap_or_default()));

@@ -346,12 +346,20 @@ impl Controller {
         let cfg = self.cfg.get();
         let slave = cfg.hardware.inverter_slave_id;
         // The inverter answers a block read far more reliably than a burst of
-        // single reads (single reads of 0x0FD8 timed out live). Snapshot the
-        // contiguous 0x0FD3..0x0FE0 span in one FC03, then 0x0FF6 separately.
+        // single reads (single reads of 0x0FD8 timed out live). Live probe
+        // 2026-11-29: FC03 0x0FD8 x6 (the setpoint block) answers on all
+        // three inverters; the wider 0x0FD3..0x0FE0 span does NOT (0x0FD3 is
+        // the write-only AC toggle and the device refuses the read), so the
+        // snapshot covers the setpoint block only. Registers outside it are
+        // deliberately NOT snapshotted: a placeholder read of 0 would make
+        // rollback WRITE 0 into registers it never touched (e.g. a charging
+        // voltage). Single-register FC03 reads are not attempted anywhere:
+        // the inverter frames requests by 8 bytes and a 7-byte request
+        // desynchronises the answer (docs/ISSUES.md 2b).
         let timeout = Duration::from_millis(3000);
         let mut snap = serde_json::Map::new();
-        let blk_start: u16 = 0x0FD3;
-        let blk_len: u16 = 0x0FE0 - 0x0FD3 + 1; // 14 registers
+        let blk_start: u16 = 0x0FD8;
+        let blk_len: u16 = 6; // 0x0FD8..0x0FDD, FC16 write target
         let blk = self
             .bus
             .read_holding(slave, blk_start, blk_len, timeout)
@@ -364,21 +372,10 @@ impl Controller {
             if spec.addr >= blk_start && spec.addr < blk_start + blk_len {
                 let v = words[(spec.addr - blk_start) as usize];
                 snap.insert(format!("{:#06x}", spec.addr), serde_json::Value::from(v));
-            } else {
-                // Outside the block (e.g. 0x0FF6, boost — HS_1_5 only, absent
-                // on plain HS). A timeout/short read here is not fatal: record
-                // 0 and continue so a missing optional register never blocks
-                // the snapshot (and therefore all writes).
-                match self.bus.read_holding(slave, spec.addr, 1, timeout) {
-                    Ok(b) if b.len() >= 2 => {
-                        let v = u16::from_be_bytes([b[0], b[1]]);
-                        snap.insert(format!("{:#06x}", spec.addr), serde_json::Value::from(v));
-                    }
-                    _ => {
-                        snap.insert(format!("{:#06x}", spec.addr), serde_json::Value::from(0u16));
-                    }
-                }
             }
+            // Outside the setpoint block (0x0FD3 AC toggle, 0x0FE0 charge
+            // voltage 2, 0x0FF6 boost): not FC03-readable live, not written
+            // by the policy path - skip. Rollback restores what it knows.
         }
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(snap))
             .map_err(|e| e.to_string())?;

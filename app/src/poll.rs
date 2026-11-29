@@ -37,6 +37,8 @@ pub struct Poller {
     /// enabled too (service mode): the MCU is polled once per bus tick
     /// instead of owning the poll thread.
     mcu: Mutex<Option<crate::mcu_proto::Client>>,
+    /// Set once the MCU poll loop has been given its own thread.
+    mcu_started: std::sync::atomic::AtomicBool,
 }
 
 impl Poller {
@@ -48,11 +50,12 @@ impl Poller {
             bus,
             cmd_tx: tx,
             mcu: Mutex::new(None),
+            mcu_started: std::sync::atomic::AtomicBool::new(false),
         });
         let p2 = p.clone();
         std::thread::Builder::new()
             .name("poll".into())
-            .spawn(move || p2.run(rx))
+            .spawn(move || Poller::run(&p2, rx))
             .expect("spawn poll thread");
         p
     }
@@ -61,15 +64,17 @@ impl Poller {
         let _ = self.cmd_tx.send(Cmd::WalkSlaves(ids));
     }
 
-    fn run(&self, rx: std::sync::mpsc::Receiver<Cmd>) {
+    fn run(me: &Arc<Poller>, rx: std::sync::mpsc::Receiver<Cmd>) {
+        let this: &Poller = me;
+        let _ = this;
         loop {
-            let cfg = self.cfg.get();
+            let cfg = me.cfg.get();
             if cfg.hardware.simulate {
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
             // MCU sysfs every cycle, bus or not.
-            self.poll_mcu();
+            me.poll_mcu();
 
             // Read-only Bmtp polling over the housekeeping MCU. With the
             // bus disabled (live battery next to the vendor app) it owns
@@ -79,7 +84,7 @@ impl Poller {
             // would never return and the controller would never get the
             // bus, failing every write with "bus not connected".
             if cfg.hardware.mcu_protocol && !cfg.hardware.bus_enabled {
-                self.run_mcu(&rx);
+                me.run_mcu(&rx);
                 continue;
             }
             if !cfg.hardware.bus_enabled {
@@ -87,7 +92,7 @@ impl Poller {
                 match rx.recv_timeout(Duration::from_secs(cfg.hardware.poll_interval_secs.max(1)))
                 {
                     Ok(Cmd::WalkSlaves(_)) => {
-                        self.telem.add_event(
+                        me.telem.add_event(
                             "warn",
                             "hermes",
                             "slave walk refused: bus disabled (vendor app owns the UART)",
@@ -107,42 +112,66 @@ impl Poller {
             };
             // A node can exist and still be a ghost (the CH9344 kept both
             // USB0-3 and USB4-7 after a re-plug), so each port is checked with
-            // a one-register read. The check KEEPS the handle it opened: a
+            // a Modbus read. The check KEEPS the handle it opened: a
             // second open() of the same CH9344 node while the first fd is still
             // alive wedges the port (driver saw timeouts on ports that answer
             // to an external probe), so probing and using must share one fd.
+            //
+            // The probe must obey the same framing rules as every other
+            // request: a one-register read is refused client-side (7-byte
+            // request vs the inverter's 8-byte framing) and 0x1012 is the
+            // MCU's Bmtp command, not a Modbus register. Read the setpoint
+            // block the controller actually uses instead (FC03 0x0FD8 x6,
+            // the block whose live reliability control.rs relies on). ANY
+            // Modbus answer means a slave is listening - even an exception,
+            // which a ghost node never produces - so keep the fd.
             let mut opened: Vec<SerialPort> = Vec::new();
             let mut dead: Vec<String> = Vec::new();
             for path in &port_list {
                 match SerialPort::open(path, cfg.hardware.serial_baud) {
                     Ok(mut port) => {
-                        let alive = crate::modbus::read_registers(
+                        let probe = crate::modbus::read_registers(
                             &mut port,
-                            3,
+                            crate::modbus::FC_READ_HOLDING,
                             cfg.hardware.inverter_slave_id,
-                            0x1012,
-                            1,
-                            Duration::from_millis(400),
-                        )
-                        .is_ok();
+                            0x0FD8,
+                            6,
+                            Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
+                        );
+                        let alive = match &probe {
+                            Ok(_) => true,
+                            Err(crate::modbus::ModbusError::Exception(_)) => {
+                                me.telem.add_event(
+                                    "info",
+                                    "hermes",
+                                    format!("probe {path}: slave answered with an exception"),
+                                );
+                                true
+                            }
+                            _ => false,
+                        };
                         if alive {
                             opened.push(port);
                         } else {
                             // Say why: open failure and a silent read look the
                             // same in the summary line.
-                            self.telem.add_event(
+                            let why = probe
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "no Modbus answer".into());
+                            me.telem.add_event(
                                 "warn",
                                 "hermes",
-                                format!("probe {path}: opened, no Modbus answer"),
+                                format!("probe {path}: opened, {why}"),
                             );
                             dead.push(path.clone());
                         }
                     }
                     Err(e) => {
-                        self.telem.add_event("warn", "hermes", format!("probe {path}: {e}"));
+                        me.telem.add_event("warn", "hermes", format!("probe {path}: {e}"));
                         dead.push(path.clone());
                         if opened.is_empty() {
-                            self.telem.add_event(
+                            me.telem.add_event(
                                 "warn",
                                 "hermes",
                                 format!("serial open {path}: {e} (retrying in 30s)"),
@@ -152,38 +181,41 @@ impl Poller {
                 }
             }
             if !dead.is_empty() {
-                self.telem.add_event(
+                me.telem.add_event(
                     "warn",
                     "hermes",
                     format!("silent serial nodes ignored: {}", dead.join(", ")),
                 );
             }
             if opened.is_empty() {
-                // No inverter port answered. The MCU is a separate UART and
-                // must not wait on the bus: poll_loop would sleep out here
-                // and never reach its per-tick MCU call. run_mcu() owns the
-                // thread until the device goes away, then the bus is retried
-                // from the top of this loop.
-                if cfg.hardware.mcu_protocol {
-                    self.run_mcu(&rx);
-                }
+                // No inverter port answered this pass. Wait and retry - the
+                // ports may be busy with the vendor app, or slow to enumerate
+                // after a re-plug.
+                //
+                // The MCU must NOT be run on this thread: run_mcu() loops
+                // until mcu_protocol is cleared, so taking the poll thread
+                // there permanently starved the inverter bus and every write
+                // failed with "bus not connected". It gets its own thread the
+                // first time it is wanted (see `mcu_thread_started`).
+                Poller::ensure_mcu_thread(me);
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }
-            self.telem.add_event(
+            Poller::ensure_mcu_thread(me);
+            me.telem.add_event(
                 "info",
                 "hermes",
                 format!("serial connected {} port(s)", opened.len()),
             );
-            self.bus.attach_all(opened);
+            me.bus.attach_all(opened);
             if cfg.hardware.mcu_protocol {
-                self.poll_mcu_tick(&rx);
+                me.poll_mcu_tick(&rx);
             }
-            if let Err(e) = self.poll_loop(&rx) {
-                self.telem
+            if let Err(e) = me.poll_loop(&rx) {
+                me.telem
                     .add_event("warn", "hermes", format!("serial lost: {e} (reconnecting)"));
             }
-            self.bus.detach();
+            me.bus.detach();
         }
     }
 
@@ -230,6 +262,35 @@ impl Poller {
             match cmd {
                 Cmd::WalkSlaves(ids) => self.do_walk(&ids),
             }
+        }
+    }
+
+    /// Start the MCU poll loop on its own thread, once.
+    ///
+    /// `run_mcu` blocks for the life of the process (it only returns when
+    /// `mcu_protocol` is cleared), so it must never be called on the bus
+    /// thread: doing so starved every inverter write with "bus not connected".
+    /// The thread is not joined; it ends with the process, like the bus thread.
+    fn ensure_mcu_thread(this: &Arc<Poller>) {
+        if !this.cfg.get().hardware.mcu_protocol {
+            return;
+        }
+        if this.mcu_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // The MCU loop ignores the command channel; hand it a dead receiver so
+        // the bus thread keeps ownership of the real one.
+        let (_tx, dead_rx) = std::sync::mpsc::channel();
+        let me: Arc<Poller> = Arc::clone(this);
+        let flag = Arc::clone(&me);
+        if std::thread::Builder::new()
+            .name("mcu".into())
+            .spawn(move || me.run_mcu(&dead_rx))
+            .is_err()
+        {
+            // No thread: allow a later attempt rather than latching the flag.
+            flag.mcu_started
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -580,7 +641,9 @@ impl Poller {
             for (i, (slow_hex, fast_hex)) in reads.iter().enumerate() {
                 let tag = if reads.len() > 1 { format!(":inv{i}") } else { String::new() };
                 s.raw.insert(format!("{:#06x}{tag}", regs::HS_BLOCK_ADDR), slow_hex.clone());
-                s.raw.insert(format!("{:#06x}{tag}", regs::HS_FAST_ADDR), fast_hex.clone());
+                if !fast_hex.is_empty() {
+                    s.raw.insert(format!("{:#06x}{tag}", regs::HS_FAST_ADDR), fast_hex.clone());
+                }
                 if i == 0 {
                     // Primary drives the named telemetry fields.
                     if map {
@@ -608,11 +671,13 @@ impl Poller {
             .add_event("info", "hermes", format!("slave walk: {} ids", ids.len()));
         let mut lines = Vec::new();
         for &id in ids {
-            let r = self.bus.read_input(
+            // Two registers, not one: a one-register FC03 is refused
+            // client-side (7-byte request vs the inverter's 8-byte framing).
+            let r = self.bus.read_holding(
                 id,
                 regs::HS_BLOCK_ADDR,
-                1,
-                Duration::from_millis(400),
+                2,
+                Duration::from_millis(self.cfg.get().control.inverter_timeout_ms.max(400)),
             );
             match r {
                 Ok(_) => lines.push(format!("{id}: ok")),
