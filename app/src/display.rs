@@ -128,6 +128,7 @@ impl Renderer {
 
     fn run(&self) {
         let cfg = self.cfg.get();
+        apply_display_timezone(&cfg.hardware.display_timezone);
         if cfg.hardware.display_backend == "spidev" {
             self.run_spidev(&cfg);
             return;
@@ -308,15 +309,13 @@ impl Renderer {
             "e-ink spidev 400x300 1bpp (userspace UC8276, busy-gated submissions)",
         );
 
-        // 400x300 @ 1bpp, standard polarity: cleared bit = paper (0x00),
-        // set bit = ink. Identical geometry and encoding to the fb0 path.
-        let mut frame = vec![0u8; panel::FRAME];
-        let maxv: u8 = 0x80;
-        let (white, black) = if INK_POLARITY_NORMAL {
-            (0u8, maxv)
-        } else {
-            (maxv, 0u8)
-        };
+        // 400x300 @ 1bpp. UC8276 RAM-plane semantics for the 0x13 stream,
+        // verified live 2026-11-29: an all-zero frame driven through a full
+        // refresh came up a black field — on the controller's plane a
+        // CLEARED bit is dark and a SET bit is white (the fb0-era "set bit
+        // = dark" note was a desync artifact, see docs/PANEL_UC8276.md).
+        let (white, black) = (0x80u8, 0u8);
+        let mut frame = vec![0xFFu8; panel::FRAME]; // paper = all bits set
 
         // First update is always a full one: it runs the re-init sequence
         // and puts a known baseline on the glass. With clear_on_start the
@@ -424,7 +423,7 @@ impl Renderer {
         ];
         let mut y = h / 4;
         for (label, watts) in rows {
-            cv.text(m, y, &format!("{:.1} kW", (watts / 1000.0).abs()), true, true);
+            cv.text(m, y, &fmt_power(watts), true, true);
             cv.text(m, y + 20, label, true, false);
             y += 64;
         }
@@ -435,7 +434,7 @@ impl Renderer {
         let right = [("Vehicle", 0.0f64), ("KeepOn", 0.0), ("Addition", st.grid.net_w)];
         let mut y = h / 4;
         for (label, watts) in right {
-            let txt = format!("{:.1} kW", (watts / 1000.0).abs());
+            let txt = fmt_power(watts);
             let tw = txt.len() as i32 * 16; // 8 px cell at scale 2
             cv.text(w - m - tw, y, &txt, true, true);
             let lw = label.len() as i32 * 8; // one 8 px cell per scale-1 char
@@ -449,14 +448,46 @@ impl Renderer {
         let sw = status.len() as i32 * 8;
         cv.text((w - sw) / 2, 6, status, true, false);
 
-        let secs = st.updated_at % 86400;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let t = st.updated_at as libc::time_t;
+        unsafe { libc::localtime_r(&t, &mut tm) };
         cv.text(
             m,
             h - 16,
-            &format!("{:02}:{:02}", secs / 3600, (secs / 60) % 60),
+            &format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
             true,
             false,
         );
+    }
+}
+
+/// Panel clock timezone: an IANA name ("Europe/Berlin"); "UTC" is the
+/// default and leaves the process timezone untouched. Setting TZ once in
+/// this process is deliberate — log timestamps in local time too.
+fn apply_display_timezone(tz: &str) {
+    if tz == "UTC" {
+        return;
+    }
+    if let Ok(c) = std::ffi::CString::new(tz) {
+        extern "C" {
+            fn tzset();
+        }
+        unsafe {
+            // localtime_r specifically does NOT refresh the timezone
+            // cache; tzset() does (absent from the libc crate, so declared).
+            libc::setenv(b"TZ\0".as_ptr() as *const libc::c_char, c.as_ptr(), 1);
+            tzset();
+        }
+    }
+}
+
+/// Under 1 kW reads better in watts: "264 W", "1.1 kW".
+fn fmt_power(w: f64) -> String {
+    let a = w.abs();
+    if a < 1000.0 {
+        format!("{a:.0} W")
+    } else {
+        format!("{:.1} kW", a / 1000.0)
     }
 }
 

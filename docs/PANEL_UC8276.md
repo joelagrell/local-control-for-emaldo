@@ -23,8 +23,13 @@ polling. This is the ground truth behind `app/src/panel.rs`.
 - Kernel driver: built-in vendor variant of notro's fbtft, `fb_uc8276`
   (`fbtft_update_display` @ 0x809044f4, `write_vmem` @ 0x80905f0c,
   `reset` @ 0x80905ea8 in the dump taken this date).
-- Ink polarity: standard, **set bit = dark**. Confirmed by dumping fb0 and
-  comparing regions with the glass.
+- Ink polarity on the **controller's RAM plane** (the `0x13` payload):
+  a **cleared bit is dark, a set bit is white** — an all-zero frame driven
+  through a full refresh produced a black field, an all-0xFF frame clean
+  white paper (verified live 2026-11-29). The earlier fb0-era note "set
+  bit = dark" was an artifact of desynced (dropped) updates and is
+  retracted; `app/src/panel.rs` + the spidev renderer use the corrected
+  plane encoding.
 
 ## BUSY line polarity (this is where the vendor docs/code mislead)
 

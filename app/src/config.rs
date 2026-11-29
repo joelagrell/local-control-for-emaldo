@@ -179,6 +179,14 @@ pub struct HardwareConfig {
     /// full-refresh mode byte).
     #[serde(default = "default_display_full_every")]
     pub display_full_every: u64,
+    /// IANA timezone for the panel clock, e.g. "Europe/Berlin". "UTC"
+    /// (default) shows UTC. Also localizes this process's log timestamps.
+    #[serde(default = "default_display_timezone")]
+    pub display_timezone: String,
+}
+
+fn default_display_timezone() -> String {
+    "UTC".to_string()
 }
 
 fn default_display_backend() -> String {
@@ -784,6 +792,7 @@ impl Default for HardwareConfig {
             display_flash_every: 0,
             display_backend: default_display_backend(),
             display_full_every: default_display_full_every(),
+            display_timezone: default_display_timezone(),
         };
         hw.resolve();
         hw
