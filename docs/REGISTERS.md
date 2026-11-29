@@ -108,6 +108,17 @@ write of `0x0FDD=300` round-tripped live (`read_after 300`, held, restored
 to the pre-test value); battery current did not change during the hold —
 0x0FDD is a limit, actual flow stays the inverter's decision.
 
+**Steering register (live-verified 2026-11-29, see ISSUES 2d):**
+`0x0FD8` `SetMaximumPower` is **signed watts, + = charge**. FC16 block
+writes starting at `0x0FD8` (x6, or x16 spanning 0x0FD8..0x0FE7) are
+accepted; single FC16/FC06 writes inside the block are not. `+3000` on
+one phase drove pack currents −1 A → **+10…+12 A**; `−1500` → −6…−8 A;
+restores verified. The register applies with ~1 s delay after the FC16
+echo. The `0x0FD8 x16` span reads (intermittently on first try — retry):
+`[0, 3600, 560, 3600, 0, 3000, 0, 10003, 1, 0, 0, 0, 0, 0, 0, 1000]`.
+The three ports are phases of one M3P3 system on one battery bank, and
+the bank discharges only up to house load because grid export is off.
+
 Model string: `ToggleBoost` gates on the inverter model starting with
 `HS_1_5` — the hisolar driver reads a model string from the block (the
 `parseSlowFromCache` 'H' check).

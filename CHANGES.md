@@ -2,6 +2,26 @@
 
 Dated entries, newest first.
 
+## 2026-11-29 — steering register found: the battery now charges and discharges on command
+
+The verified writes landed but the battery never moved: `0x0FDD`
+(`SetBatteryMaximumPower`) is a **cap**, not a command. From the vendor
+binary's pclntab (`SetMaximumPower`/`BatchSetPowers`) plus live probes:
+**`0x0FD8` is the signed-watts steering register (+ = charge)**, written
+via the FC16 block `0x0FD8..0x0FDD` (FC06 and single-register FC16 are
+rejected there; the value applies ~1 s after the echo). One-port
+`+3000` → +10…+12 A pack currents, `−1500` → −6…−8 A, exact restore
+after. `RegisterActuator` now targets `0x0FD8`. End-to-end on the
+service: `mode=charge` → **+44/+47/+57 A charging**; `mode=discharge`
+reverses (settles at house load — grid export is off); `optimize` idles.
+Supporting fixes: `--rs485-read "fc:addr:count,..."` (0x-hex) for region
+mapping; `WRITE_FC=16` block RMW widened to `0x0FD8..0x0FE7` with read
+retries (the x16 read intermittently needs one); `WRITE_REG` hex parsing;
+and `vendor_app_running()` switched from `pgrep -f` (self-matching any
+shell mentioning the path — random role flips) to an exact
+`/proc/<pid>/exe` comparison. The three inverter ports are phases of one
+M3P3 system on one bank. `docs/ISSUES.md` 2d has the evidence.
+
 ## 2026-11-29 — the optimizer now drives the battery (live)
 
 The driver never attached to the inverter bus: the ghost-node liveness probe

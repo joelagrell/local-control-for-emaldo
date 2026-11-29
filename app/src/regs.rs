@@ -42,10 +42,10 @@ pub const HS_FAST_COUNT: u16 = 0x12;
 #[allow(dead_code)] // consumed by the Phase-2 control module
 pub mod hs_control {
     pub const AC_ON_OFF: u16 = 0x0FD3;
-    pub const MAX_POWER: u16 = 0x0FD8; // s16, limit +-3600
+    pub const MAX_POWER: u16 = 0x0FD8; // s16 +-3600; live-verified steering register (+ = charge)
     pub const MPPT_MAX_POWER: u16 = 0x0FD9;
     pub const BAT_CHARGE_VOLTAGE: u16 = 0x0FDA;
-    pub const BAT_MAX_POWER: u16 = 0x0FDD; // s16, limit +-3600
+    pub const BAT_MAX_POWER: u16 = 0x0FDD; // s16 +-3600; limit only, does not command flow
     pub const BAT_CHARGE_VOLTAGE2: u16 = 0x0FE0;
     pub const BOOST_ON_OFF: u16 = 0x0FF6; // HS_1_5 only
     /// Vendor-side write validation: value + 3600 must be <= 7200 (u16).

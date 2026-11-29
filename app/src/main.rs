@@ -124,11 +124,25 @@ fn detect_role(argv: &[String]) -> Role {
 
 /// `pgrep -f /root/bin/app`, the same check the mode switch uses.
 fn vendor_app_running() -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-f", "/root/bin/app"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    // Match the executable itself, not command-line text: `pgrep -f` also
+    // matches shells/scripts that merely mention the path (our own probe
+    // invocations did), flipping the role decision at random.
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(link) = std::fs::read_link(format!("/proc/{name}/exe")) {
+            if link == std::path::Path::new("/root/bin/app") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The bridge's own argument list: everything except a leading `bridge` word.
@@ -139,6 +153,15 @@ fn bridge_args(argv: &[String]) -> &[String] {
         &argv[1..]
     } else {
         argv
+    }
+}
+
+fn parse_num(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse().ok()
     }
 }
 
@@ -175,6 +198,7 @@ fn main() {
     let mut rs485_bauds: Option<String> = None;
     let mut rs485_slaves: Option<String> = None;
     let mut rs485_sniff = 0u64;
+    let mut rs485_reads: Vec<(u8, u16, u16)> = Vec::new();
     let mut dump_state = false;
     let mut prices_probe = false;
     let mut solar_probe = false;
@@ -242,6 +266,22 @@ fn main() {
                     i += 1;
                 }
             }
+            "--rs485-read" => {
+                if let Some(v) = args.get(i + 1) {
+                    for part in v.split(',') {
+                        let toks: Vec<&str> = part.trim().split(':').collect();
+                        let (fc, a, c) = match toks.len() {
+                            2 => (3u8, toks[0], toks[1]),
+                            3 => (parse_num(toks[0]).unwrap_or(3) as u8, toks[1], toks[2]),
+                            _ => continue,
+                        };
+                        if let (Some(a), Some(c)) = (parse_num(a), parse_num(c)) {
+                            rs485_reads.push((fc, a as u16, c as u16));
+                        }
+                    }
+                    i += 1;
+                }
+            }
             "--state-dump" => dump_state = true,
             "--prices-probe" => prices_probe = true,
             "--solar-probe" => solar_probe = true,
@@ -276,7 +316,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]"
+                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)"
                 );
                 std::process::exit(2);
             }
@@ -382,22 +422,46 @@ fn main() {
                 Err(e) => format!("err:{e}"),
             }
         };
+        // The inverter intermittently answers a 16-register read with a
+        // timeout when it follows another request; retry with a gap.
+        let rb16 = |p: &mut serial::SerialPort| -> Option<Vec<u16>> {
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, 0x0FD8, 16, to) {
+                    if d.len() >= 32 {
+                        return Some(d.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect());
+                    }
+                }
+            }
+            None
+        };
         let before = rb(&mut p);
         println!("{{\"step\":\"read_before\",\"reg\":{reg},\"value\":\"{before}\"}}");
         let use_fc16 = std::env::var("WRITE_FC").map(|v| v == "16").unwrap_or(false);
         let enc = watts as i16 as u16;
         let wres = if use_fc16 {
-            // Vendor BatchSetPowers block 0x0FD8..0x0FDD. Read current block
-            // first, change 0x0FDD (element 5) to `watts`, write back.
+            // Vendor BatchSetPowers block 0x0FD8..0x0FDD; the probe widens the
+            // span to 0x0FD8..0x0FE7 to reach the other writable candidates.
+            // Read the current span first, change the selected register,
+            // write the whole span back.
             let base = 0x0FD8u16;
-            let mut blk: Vec<u16> = match modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
-                Ok(d) if d.len() >= 12 => d.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(),
-                _ => vec![0, 3600, 560, 3600, 0, 0],
+            let mut blk = match rb16(&mut p) {
+                Some(b) => b,
+                None => {
+                    eprintln!("write probe: WRITE_FC=16 needs the {base:#06x}..{:06x} block readable", base + 15);
+                    std::process::exit(1);
+                }
             };
-            blk[5] = enc;
+            if reg < base || reg > base + 15 {
+                eprintln!("write probe: WRITE_FC=16 needs WRITE_REG in {base:#06x}..{:06x}", base + 15);
+                std::process::exit(1);
+            }
+            blk[(reg - base) as usize] = enc;
             match modbus::write_multiple_registers(&mut p, slave, base, &blk, to) {
                 Ok(()) => {
-                    println!("{{\"step\":\"write16\",\"block\":{:?},\"set_0FDD\":{watts}}}", blk);
+                    println!("{{\"step\":\"write16\",\"block\":{:?},\"set_reg\":\"{reg:#06x}\"}}", blk);
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -428,12 +492,13 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .or_else(|| before.parse::<i16>().ok().map(|v| v as i32))
             .unwrap_or(0);
-        let mut blk: Vec<u16> = match modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
-            Ok(d) if d.len() >= 12 => d.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(),
-            _ => vec![0, 3600, 560, 3600, 0, 0],
-        };
-        blk[(reg - base) as usize] = restore_w as i16 as u16;
-        let _ = modbus::write_multiple_registers(&mut p, slave, base, &blk, to);
+        let mut blk = rb16(&mut p).unwrap_or_else(|| vec![0, 3600, 560, 3600, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        if (base..=base + 15).contains(&reg) {
+            blk[(reg - base) as usize] = restore_w as i16 as u16;
+            let _ = modbus::write_multiple_registers(&mut p, slave, base, &blk, to);
+        } else {
+            let _ = modbus::write_single_register(&mut p, slave, reg, restore_w as i16 as u16, to);
+        }
         std::thread::sleep(std::time::Duration::from_millis(250));
         println!("{{\"step\":\"restore\",\"to\":{restore_w},\"read\":\"{}\"}}", rb(&mut p));
         return;
@@ -541,6 +606,37 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if !rs485_reads.is_empty() {
+        let ports: Vec<String> = rs485_ports
+            .as_deref()
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_else(|| vec![
+                "/dev/ttyCH9344USB0".into(),
+                "/dev/ttyCH9344USB2".into(),
+                "/dev/ttyCH9344USB3".into(),
+            ]);
+        let slaves: Vec<u8> = rs485_slaves
+            .as_deref()
+            .map(|s| s.split(',').filter_map(|x| u8::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok().or_else(|| x.trim().parse().ok())).collect())
+            .unwrap_or_else(|| vec![1]);
+        let mut obs: Vec<rs485::Observation> = Vec::new();
+        for port in &ports {
+            if !port.starts_with(rs485::ALLOWED_PREFIX) {
+                eprintln!("rs485 read: refused {port} (not an allowed RS485 port)");
+                continue;
+            }
+            obs.extend(rs485::probe_custom(
+                port,
+                9600,
+                &slaves,
+                &rs485_reads,
+                std::time::Duration::from_millis(1500),
+            ));
+        }
+        println!("{}", serde_json::to_string_pretty(&obs).unwrap());
+        return;
     }
 
     if rs485_probe {

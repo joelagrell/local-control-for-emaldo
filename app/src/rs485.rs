@@ -58,6 +58,71 @@ pub fn open_raw(port: &str, baud: u32) -> Result<SerialPort, String> {
     SerialPort::open(port, baud)
 }
 
+/// Read caller-supplied blocks (fc, addr, count) from every slave on one
+/// port at `baud`. Reads only; used to map unknown register regions.
+pub fn probe_custom(
+    port: &str,
+    baud: u32,
+    slaves: &[u8],
+    reads: &[(u8, u16, u16)],
+    timeout: Duration,
+) -> Vec<Observation> {
+    let mut out = Vec::new();
+    let mut p = match open_raw(port, baud) {
+        Ok(p) => p,
+        Err(e) => {
+            out.push(Observation {
+                port: port.into(),
+                baud,
+                slave: 0,
+                fc: 0,
+                addr: 0,
+                count: 0,
+                data: String::new(),
+                regs: Vec::new(),
+                error: Some(format!("open error: {e}")),
+            });
+            return out;
+        }
+    };
+    for &slave in slaves {
+        for &(fc, addr, count) in reads {
+            let res = modbus::read_registers(&mut p, fc, slave, addr, count, timeout);
+            match res {
+                Ok(d) => {
+                    let regs = d
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    out.push(Observation {
+                        port: port.into(),
+                        baud,
+                        slave,
+                        fc,
+                        addr,
+                        count,
+                        data: d.iter().map(|b| format!("{b:02x}")).collect(),
+                        regs,
+                        error: None,
+                    });
+                }
+                Err(e) => out.push(Observation {
+                    port: port.into(),
+                    baud,
+                    slave,
+                    fc,
+                    addr,
+                    count,
+                    data: String::new(),
+                    regs: Vec::new(),
+                    error: Some(e.to_string()),
+                }),
+            }
+        }
+    }
+    out
+}
+
 /// Passive raw read of one port for `secs` seconds (no writes at all).
 pub fn sniff(port: &str, baud: u32, secs: u64) -> Vec<String> {
     let mut out = Vec::new();

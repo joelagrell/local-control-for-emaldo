@@ -112,15 +112,17 @@ publishes to MQTT, and needs no vendor involvement. It is not yet a replacement
 Assistant's integration speaks is absent, and the optimizer's `set_override`
 cannot reach it.
 
-What is proven now (2026-11-29): the internal optimizer's register writes
-land — `0x0FDD bat_max_power` round-trips through the FC16 setpoint block on
-all three inverters (`written+verified` in `state/writes.log`), and the
-inverter ports answer FC03 for the telemetry block as well. What is still
-open: the *effect* of non-zero setpoints (0x0FDD is a limit; battery current
-only moves when the inverter's own balancing wants power, so a charge plan
-must run a real cycle to confirm steering), and the MQTT command handlers
-(`set_mode`, `set_charge_limit`), which reach the same validated write path
-but have not yet been exercised against hardware.
+What is proven now (2026-11-29): the loop is closed end to end. The
+optimizer's setpoint drives `0x0FD8 max_power` (signed watts, + = charge)
+through the FC16 setpoint block on all three inverters
+(`written+verified` in `state/writes.log`), and the **battery physically
+follows**: `mode=charge` (+3000 W) produced **+44/+47/+57 A** pack
+currents; `mode=discharge` (−3000 W) reversed them (settling at house
+load — grid export is off); `mode=optimize` returns them to idle.
+(`0x0FDD` turned out to be only a cap — see ISSUES 2d.) What is still
+open: the MQTT command handlers (`set_mode`, `set_charge_limit`), which
+reach the same validated write path but have not yet been exercised
+against hardware.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

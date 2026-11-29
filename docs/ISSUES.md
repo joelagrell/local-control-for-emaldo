@@ -241,6 +241,71 @@ the evidence, and the current status.
   live (the MCU link is silent on this unit; it was logging a
   connect/timeout pair every 3 s).
 
+## 2d. Setpoint register: 0x0FDD caps, 0x0FD8 commands (the optimizer now actually steers)
+
+- **Symptom (2026-11-29, live):** with the bus attached and writes
+  `written+verified`, policy `mode=charge` (setpoint +3000 W →
+  `0x0FDD=3000`) left pack currents at ≈ −1 A: **the battery never
+  charged**. `0x0FDD` (`SetBatteryMaximumPower`) is a *limit*; the flow is
+  still the inverter's decision.
+- **Finding (binary + live):** the vendor's Go binary (`/root/bin/app`,
+  symbols in pclntab) exposes the real control surface:
+  `SetMaximumPower(0x0FD8)`, `SetMPPTMaximumPower(0x0FD9)`,
+  `SetBatteryMaximumPower(0x0FDD)` — and `BatchSetPowers` writes the block
+  **FC16 0x0FD8..0x0FDD**. Live `FC03 0x0FD8 x16` on slave 1 answers
+  `[0, 3600, 560, 3600, 0, 3000, 0, 10003, 1, 0,0,0,0,0,0, 1000]`
+  (max_power, mppt_max, charge_V 56.0 V, …, 0x0FDD, …).
+- **Verified mechanics:**
+  * FC06 writes to the 0x0FD8 block are rejected (timeout) — as before.
+  * Single FC16 `0x0FD8=3000` times out; **FC16 block writes starting at
+    0x0FD8 are accepted** (x6 and x16 both work).
+  * `0x0FD8` is **signed watts: + = charge, − = discharge**. Live, one
+    inverter port: `+3000` → pack currents flipped −1 A → **+10…+12 A**;
+    `−1500` → −6…−8 A; both restored exactly after the hold.
+  * The write's FC16 echo is the ack, but the register **applies with a
+    delay**: `read_after` (+250 ms) can still show the old value; the new
+    value appears at `read_held`. The driver treats the echo as verified
+    and its block read-modify-write re-confirms every cycle.
+  * The three inverter ports are **phases of one M3P3 system with one
+    battery bank**: a write on one port moves all three packs.
+- **Fix:** `RegisterActuator` now drives `hs_control::MAX_POWER`
+  (0x0FD8) instead of `BAT_MAX_POWER` (0x0FDD). `0x0FDD` is left at the
+  3000 W value the earlier builds wrote (a cap ≥ `charge_limit_w`;
+  harmless — the vendor default 0 means "no extra cap").
+- **Live end-to-end (driver service, policy mode → 0x0FD8):**
+  `mode=charge` → write `0x0fd8=3000 written+verified` → pack currents
+  **+44/+47/+57 A ≈ +3 kW charging** (from grid).
+  `mode=discharge` → write `0x0fd8=-3000` → currents reverse
+  (−9…−16 A observed): discharge settles at ≈ house load because
+  **grid export is disabled** in the inverter — the setpoint is honored
+  as a target, the physics caps delivery at load. `mode=optimize` →
+  writes 0 in this slot (`optimize: soc=57% floor=28% …, 57 slots`) and
+  currents return to idle.
+- **Traps hit along the way (fixed):**
+  * `--write-probe`'s `WRITE_REG` parsed decimal only — `0x0fd8` silently
+    fell back to the 0x0FDD default. Now `--rs485-read` accepts 0x hex,
+    and a new **`--rs485-read "[fc:]addr:count,..."`** mode reads
+    arbitrary blocks for region mapping.
+  * `WRITE_FC=16` generalized: the block RMW targets any register in
+    `0x0FD8..0x0FE7` (x16 span), with read retries — the inverter
+    intermittently times out a 16-register read that follows another
+    request (the retry recovered every time).
+  * `vendor_app_running()` used `pgrep -f /root/bin/app`, which matches
+    any process whose *command line* merely mentions the path — probe
+    invocations and auto-restarting system scripts flipped the role
+    decision at random. Now it compares `/proc/<pid>/exe` to
+    `/root/bin/app` exactly.
+  * The vendor watchdog (`monitor-dog`) can bring the vendor app back;
+    confirm the app is really dead (exe match) before bus-exclusive
+    probe work.
+  * A raw MQTT subscriber against the HA broker is refused (even
+    anonymous, and with the driver's own credentials over plain TCP) —
+    live observation on the device uses `--can-poll`/`--can-probe`,
+    which coexist with the running service on SocketCAN.
+- **Status:** FIXED, live-verified 2026-11-29 — decision (optimizer) →
+  write (0x0FD8, FC16 block, all phases) → physics (±3 kW observed at the
+  packs) works end to end.
+
 ## 3. PV power reads 0 / not parsed from inverter (daytime load understated)
 - The provisional inverter register map is off by default (`map_unvalidated`),
   so live PV power comes from the inverter block only when enabled. Grid comes

@@ -615,8 +615,11 @@ impl Actuator for RegisterActuator {
             -crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
             crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
         );
+        // Live-verified 2026-11-29: 0x0FD8 (SetMaximumPower, signed watts,
+        // + = charge) is the register that actually steers battery flow;
+        // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
-            .request(crate::regs::hs_control::BAT_MAX_POWER, reg, "policy", reason);
+            .request(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
     }
 
     fn status(&self) -> Applied {
@@ -629,7 +632,7 @@ impl Actuator for RegisterActuator {
             snapshot_taken: st.snapshot_taken,
             confirmed_w: st
                 .verified
-                .get(&crate::regs::hs_control::BAT_MAX_POWER)
+                .get(&crate::regs::hs_control::MAX_POWER)
                 .map(|v| v * scale),
         }
     }
