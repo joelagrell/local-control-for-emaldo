@@ -2,6 +2,19 @@
 
 Dated entries, newest first.
 
+## 2026-11-29 — e-ink ghosting: forced full-inversion refresh cycle
+
+The diff-based refreshes are all *partial* updates; the closed vendor
+EPD module picks partial waveforms, and particle charge builds up into
+visible ghosting within minutes. Added `epd_flash`: fill the whole
+framebuffer black, refresh, fill white, refresh — each a full-frame
+write so the controller's frame comparison forces full-update
+waveforms (also alternates drive polarity across the sheet, helping
+VCOM banding). Runs as a boot clear (replacing the old two-white-pass
+clear) and every `hardware.display_flash_every` content updates
+(default 5, 0 disables). Deployed to the unit; visible effect: a short
+black-white flash before the repaint.
+
 ## 2026-11-29 — steering register found: the battery now charges and discharges on command
 
 The verified writes landed but the battery never moved: `0x0FDD`

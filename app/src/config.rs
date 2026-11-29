@@ -154,6 +154,21 @@ pub struct HardwareConfig {
     /// earlier renderer only go away when something clears them.
     #[serde(default)]
     pub display_clear_on_start: bool,
+    /// Content updates between forced full-inversion refreshes (0 = off).
+    /// Electrophoretic panels accumulate particle charge on the small
+    /// partial updates our diff-based refresh uses — that is the ghosting
+    /// seen after a few minutes. The closed vendor EPD module picks the
+    /// waveform by comparing the incoming frame with the previous one, so
+    /// handing it a full black frame and then the (mostly white) content
+    /// forces full-update waveforms: a black-white-black flash that
+    /// re-erases residual charge and alternates the drive polarity the
+    /// way VCOM balancing wants.
+    #[serde(default = "default_display_flash_every")]
+    pub display_flash_every: u32,
+}
+
+fn default_display_flash_every() -> u32 {
+    5
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -744,6 +759,7 @@ impl Default for HardwareConfig {
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
             display_clear_on_start: true,
+            display_flash_every: 5,
         };
         hw.resolve();
         hw

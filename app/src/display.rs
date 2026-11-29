@@ -230,25 +230,19 @@ impl Renderer {
         // draws the panel and its content is wanted. `display_clear_on_start`
         // forces it (e.g. to clean up after a driver run).
         if cfg.hardware.display_clear_on_start {
+            // Full-inversion boot flash: black, then white. Two same-colour
+            // passes (the old behaviour) leave grey pixels where particles sat
+            // mid-gap; driving the whole panel hard to each rail erases them.
+            epd_flash(fb0, white, black, Some(fd), mode);
             cv.shadow.fill(white);
-            flush_diff(fb0, cv.shadow, Some(fd), mode);
         } else {
             // Adopt what is on screen: only our own future changes get written.
             cv.shadow.copy_from_slice(fb0);
         }
 
-        if cfg.hardware.display_clear_on_start {
-            // A second pass once the panel has taken the clear: the first
-            // update after a role change can land while the controller is
-            // still finishing its previous frame.
-            std::thread::sleep(Duration::from_millis(1500));
-            for b in fb0.iter_mut() {
-                *b = white;
-            }
-            refresh(fb0, Some(fd), mode);
-        }
-
         let mut last_fp = String::new();
+        let flash_every = cfg.hardware.display_flash_every;
+        let mut since_flash = 0u32;
         loop {
             let st = self.telem.current();
             let fp = format!(
@@ -263,8 +257,16 @@ impl Renderer {
             );
             if fp != last_fp {
                 last_fp = fp;
+                if flash_every > 0 && since_flash >= flash_every {
+                    since_flash = 0;
+                    epd_flash(fb0, white, black, Some(fd), mode);
+                    // fb0 now holds paper everywhere; reset the shadow so the
+                    // diff below writes the full fresh frame (full waveform).
+                    cv.shadow.fill(white);
+                }
                 self.render(&mut cv, &st);
                 flush_diff(fb0, cv.shadow, Some(fd), mode);
+                since_flash += 1;
             }
             std::thread::sleep(REFRESH_INTERVAL);
         }
@@ -338,6 +340,39 @@ impl Renderer {
             true,
             false,
         );
+    }
+}
+
+/// Forced full-inversion cycle: drive the whole panel black, then white,
+/// then let the caller repaint. Each phase is a full-frame write, so the
+/// EPD controller's frame comparison sees the entire screen as dirty and
+/// must use a full-update (non-partial) waveform — that is what re-erases
+/// accumulated particle charge (ghosting) and alternates the drive
+/// polarity across the sheet (VCOM balance, the vertical-band fading).
+/// Both `fb0` and `shadow` end at paper so the next diff is honest.
+fn epd_flash(
+    fb0: &mut [u8],
+    white: u8,
+    black: u8,
+    fd: Option<std::os::unix::io::RawFd>,
+    mode: FlushMode,
+) {
+    for b in fb0.iter_mut() {
+        *b = black;
+    }
+    refresh(fb0, fd, mode);
+    if mode == FlushMode::Msync {
+        // A full-screen e-ink update takes on the order of a second; the
+        // controller drops or merges frames submitted while it is busy.
+        // (On the emulator there is no controller and nothing to erase.)
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    for b in fb0.iter_mut() {
+        *b = white;
+    }
+    refresh(fb0, fd, mode);
+    if mode == FlushMode::Msync {
+        std::thread::sleep(Duration::from_millis(800));
     }
 }
 
