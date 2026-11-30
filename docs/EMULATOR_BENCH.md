@@ -160,7 +160,7 @@ text out in functab order.
   1 bpp, row stride 50) and draws packed pixels; it uses **no ioctls**, so a
   regular file is enough. Its only panel trigger is `mappedFramebuffer.Sync`
   = `os.File.Sync` (fsync of the fb fd) after each frame — on the live char
-  device that is what reaches the e-ink driver (see ISSUES #1); our renderer
+  device that is what reaches the e-ink driver (see PANEL_UC8276.md); our renderer
   matches it with `msync(MS_SYNC)`, which is a no-op on the file backend.
   `vmfb-file.service` creates `/sandbox/fb0.raw` and
   symlinks `/dev/fb0` to it before the app starts. Capture with

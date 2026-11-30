@@ -32,8 +32,8 @@ const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 // No custom ioctl here on purpose. The panel is driven by the vendor-patched
 // fbtft driver `fb_uc8276` (built into the kernel, `graphics fb0: fb_uc8276
 // frame buffer, 400x300 ... spi3.0 at 10 MHz`), not an NXP mxc_epdc
-// controller — earlier notes saying otherwise were wrong (corrected
-// 2026-11-29, docs/ISSUES.md #1). fbtft exposes only standard fb ops; on a
+// controller — earlier notes saying otherwise were wrong (corrected, see
+// docs/PANEL_UC8276.md). fbtft exposes only standard fb ops; on a
 // char device the update trigger is the fsync this module already does.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 

@@ -361,7 +361,7 @@ impl Controller {
         // rollback WRITE 0 into registers it never touched (e.g. a charging
         // voltage). Single-register FC03 reads are not attempted anywhere:
         // the inverter frames requests by 8 bytes and a 7-byte request
-        // desynchronises the answer (docs/ISSUES.md 2b).
+        // desynchronises the answer (docs/REGISTERS.md, RTU framing quirks).
         let timeout = Duration::from_millis(3000);
         let mut snap = serde_json::Map::new();
         let blk_start: u16 = 0x0FD8;

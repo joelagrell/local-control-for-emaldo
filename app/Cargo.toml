@@ -1,4 +1,4 @@
-# Single app, two roles (bridge | driver) — see docs/SINGLE_APP_PLAN.md.
+# Single app, two roles (bridge | driver) — decision record in docs/DECISIONS.md.
 # Own workspace root; bridge/crates/emaldo-proto is consumed as a path dependency.
 [workspace]
 

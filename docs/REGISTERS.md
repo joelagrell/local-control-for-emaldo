@@ -89,6 +89,16 @@ Grid and PV power are **not** in this block on this model: grid comes
 from the b-sensor (`meter.rs`), and there is no PV hardware on these
 inverters.
 
+RTU framing quirks on this firmware (all handled in `app/src/modbus.rs`):
+a **one-register FC03 is structurally undecodable** — the 7-byte request
+is framed as 8 bytes by the inverter (it swallows the first CRC byte and
+answers shifted), so the driver refuses single-register reads for every
+caller and reads aligned blocks instead. Verification of an FC16 relies
+on its 8-byte echo (address + count), not on a follow-up read. Read
+timeouts are measured from after TX (`control.inverter_timeout_ms`), and
+repeated no-op writes are skipped (`control.skip_noop_writes`) because
+the inverter sometimes does not acknowledge them.
+
 Control (holding) registers — every one is written by a named vendor
 function with validation:
 
@@ -117,7 +127,7 @@ write of `0x0FDD=300` round-tripped live (`read_after 300`, held, restored
 to the pre-test value); battery current did not change during the hold —
 0x0FDD is a limit, actual flow stays the inverter's decision.
 
-**Steering register (live-verified, see ISSUES 2d):**
+**Steering register (live-verified):**
 `0x0FD8` `SetMaximumPower` is **signed watts, + = charge**. FC16 block
 writes starting at `0x0FD8` (x6, or x16 spanning 0x0FD8..0x0FE7) are
 accepted; single FC16/FC06 writes inside the block are not. `+3000` on

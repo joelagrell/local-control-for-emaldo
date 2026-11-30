@@ -191,11 +191,20 @@ re-assertion (`/etc/resolv.conf was rewritten: ...`).
   diagnosis: the pack identity and cell groups there agree with the `0x06`
   battery reads, but the report is not yet folded into the telemetry model.
 
-## Home Assistant (the remaining step)
+## Home Assistant
 
-The module and the app-side session are on the bridge; HA still points at the
-hosted stack. What is left is one host change plus a trust decision, because HA's
-client verifies certificates with the default (certifi) bundle:
+Live path: HA consumes the app's **MQTT discovery** (retained QoS 1 configs +
+retained availability) — no custom component needed. The broker is the HAOS
+add-on (`core-mosquitto`), reachable from the LAN at `192.0.2.30:1883`
+(`192.0.2.30:8883` is TLS and demands a client certificate). The broker
+user/password are the ones HA itself uses; they live in the `mqtt` block of the
+device config (0600) — never in git. A raw (anonymous/PLAIN) subscriber against
+that broker is refused by it, so debug from the app side, not by subscribing.
+
+Alternative (kept for the stock integration path, currently not used): point
+the Emaldo integration at the bridge. The module and the app-side session are
+on the bridge; what it takes is one host change plus a trust decision, because
+HA's client verifies certificates with the default (certifi) bundle:
 
 1. Point the integration at the bridge. Either install the `emaldo_local`
    cutover component (patches the loaded client's `API_HOST`/`DP_HOST` module

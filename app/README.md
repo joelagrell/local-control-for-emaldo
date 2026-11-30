@@ -9,10 +9,11 @@
 
 The role is chosen by the leading word — `run|mode|certs|config|lte|version` go
 to the bridge, `driver` (or any driver flag) to the driver — before any TLS
-provider is installed, so the existing unit lines and docs keep working. One
-config file per role for now (`config.json` for the bridge, TOML for the
-driver); unifying them is the next step in
-[`../docs/SINGLE_APP_PLAN.md`](../docs/SINGLE_APP_PLAN.md).
+provider is installed, so the existing unit lines and docs keep working. Both
+roles share one `/root/emaldo-local/config.json` (the driver's settings live in
+its `driver` sub-object), one web document, and the `telemetry::State` model;
+the decision behind the single-binary layout is recorded in
+[`../docs/DECISIONS.md`](../docs/DECISIONS.md).
 
 The rest of this file documents the driver role.
 
@@ -26,9 +27,10 @@ role** (it owns the bus) and OFF in the bridge role (the vendor app controls).
 validated, journaled dry-run instead. No OTA, no vendor cloud,
 vendor app and identity files untouched.
 
-Context and constraints: register map status and live-hardware findings are
-in [`../docs/REGISTERS.md`](../docs/REGISTERS.md) and
-[`../docs/ISSUES.md`](../docs/ISSUES.md). SSH access to the box, persisting
+Context and constraints: register map and live-hardware operation are in
+[`../docs/REGISTERS.md`](../docs/REGISTERS.md) and
+[`../docs/DRIVER_OPERATION.md`](../docs/DRIVER_OPERATION.md); open problems
+in [`../docs/ISSUES.md`](../docs/ISSUES.md). SSH access to the box, persisting
 it, and isolating the vendor (cloud + remote tunnel), with rollback, is in
 [`../docs/ACCESS.md`](../docs/ACCESS.md).
 
@@ -285,28 +287,27 @@ passive CAN), serving the PWA web UI on `:4443`. Validated live:
 - **On-box planner/optimizer** (mode `optimize`) over 96×15-min slots.
 - **MQTT / HA discovery** (code complete; broker off by default).
 
-**Writes (FC16 setpoints)** pass the controller gates and are proven on the
-bench and in a one-off live write; the **service-path write currently times
-out** — open bug (see `../docs/ISSUES.md` #2). A 30-min live soak completed
-and auto-reverted.
+**Writes (FC16 setpoints)** pass the controller gates and are **live-verified
+end to end**: optimizer setpoint → `0x0FD8` on all three inverters → the
+battery physically charges/discharges (`../docs/DRIVER_OPERATION.md`).
 
-**E-ink display**: the refresh fix (`msync` of the fb mapping, like the
-vendor's framebuffer `Sync`) landed this session and needs a live
-confirmation (`../docs/ISSUES.md` #1).
+**E-ink display**: userspace UC8276 backend (`display_backend=spidev`) with
+busy-gated submissions, live on the unit (`../docs/PANEL_UC8276.md`).
 
 The housekeeping MCU (`/dev/mcu1`) Bmtp read set is recovered and
 bench-validated, but its inverter telemetry is silent on this unit; the live
 inverter path is Modbus RTU on the CH9344 ports (see
-`../docs/REGISTERS.md`). The live unit runs the bridge; a driver run on it
-must use `--read-only` until the register map is confirmed on that bus.
-Restore-after-window: `systemctl start monitor.service monitor-dog.service`.
+`../docs/REGISTERS.md`). Restore-after-window:
+`systemctl start monitor.service monitor-dog.service`.
 
 ## Limitations / known unknowns
 
-- **Register block addresses are binary-verified** (HiSolar 0x0FA0/0x0FAF);
-  field names/scales inside the block are provisional until confirmed against
-  live telemetry (checklist in `../docs/REGISTERS.md`). Live PV *power* is not
-  yet read (see ISSUES #3); the Open-Meteo forecast feeds the planner instead.
+- **Register block addresses are binary-verified** (HiSolar 0x0FA0/0x0FAF) and
+  the gauge fields (battery V/A/W, setpoint echo, frequency, keep-on output)
+  are validated against live windows; a few fields remain unmapped
+  (checklist in `../docs/REGISTERS.md`). There is no PV hardware on this
+  unit's inverters — grid truth is the b-sensor; the Open-Meteo forecast
+  feeds the planner only.
 - Cabinet / b-sensor / EV-gun slave ids: inverter and b-sensor are slave 1;
   EV-gun id unknown (the slave walk is the discovery tool).
 - RS485 vs plain UART on the service port is untested (dongle decides);

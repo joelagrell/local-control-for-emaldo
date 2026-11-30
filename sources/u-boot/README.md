@@ -17,6 +17,7 @@ U-Boot tree itself is not tracked; `build.sh` recreates it from upstream.
 | `2021.04-vendordcd.config`, `2021.04-upstreamdcd.config` | full `.config` of each build, for diffing |
 | `2024.01-ums.config`, `2024.01-ums_defconfig` | the 2024.01 variant |
 | `hashes.txt` | sha256 of every image that was built, so a rebuild can be checked |
+| `ddr-region.bin` | 0x200-byte raw dump of the vendor image's DDR region (file offset 0x500): `{addr32 BE, value32 BE}` MMDC pairs at `0x021b0000` — the source data the *vendordcd* builds carry verbatim |
 
 ## Build
 

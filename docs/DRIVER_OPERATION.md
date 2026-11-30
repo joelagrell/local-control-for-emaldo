@@ -99,7 +99,7 @@ Home Assistant integration expects.
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |
-| Work mode / reserve / charge / discharge / grid limits | optimizer writes land live (`written+verified` on all three inverters, 2026-11-29); MQTT command handlers reach the same path but are not yet exercised | via vendor protocol |
+| Work mode / reserve / charge / discharge / grid limits | optimizer writes land live (`written+verified` on all three inverters); MQTT command handlers reach the same path but are not yet exercised | via vendor protocol |
 | Vendor cloud | blocked | blocked (bridge pins it to the unit) |
 | Survives reboot without a person | no — not enabled at boot | yes |
 | Custom schedulers, price/solar forecast | bridge side only | bridge side only |
@@ -112,14 +112,14 @@ publishes to MQTT, and needs no vendor involvement. It is not yet a replacement
 Assistant's integration speaks is absent, and the optimizer's `set_override`
 cannot reach it.
 
-What is proven now (2026-11-29): the loop is closed end to end. The
+What is proven now: the loop is closed end to end. The
 optimizer's setpoint drives `0x0FD8 max_power` (signed watts, + = charge)
 through the FC16 setpoint block on all three inverters
 (`written+verified` in `state/writes.log`), and the **battery physically
 follows**: `mode=charge` (+3000 W) produced **+44/+47/+57 A** pack
 currents; `mode=discharge` (−3000 W) reversed them (settling at house
 load — grid export is off); `mode=optimize` returns them to idle.
-(`0x0FDD` turned out to be only a cap — see ISSUES 2d.) What is still
+(`0x0FDD` is a hard charge cap — see `REGISTERS.md`.) What is still
 open: the MQTT command handlers (`set_mode`, `set_charge_limit`), which
 reach the same validated write path but have not yet been exercised
 against hardware. Because the inverter **latches** the setpoint register,
@@ -132,13 +132,30 @@ Telemetry events are mirrored to stderr, appended by the unit file to
 port(s)`, snapshot and write events are readable there without the web
 login.
 
+## Decisions and traps (why the operation looks like this)
+
+- **Vendor-app detection** compares `/proc/<pid>/exe` to `/root/bin/app`
+  exactly — `pgrep -f /root/bin/app` matches any process that merely
+  mentions the path (probes, scripts) and flips the role decision at
+  random.
+- **CH9344 node numbering is not stable.** The kernel can expose eight
+  `ttyCH9344USB*` nodes for one 4-port chip. `HardwareConfig::resolve`
+  maps the profile onto the *present* nodes by relative layout; a port
+  is kept only if it answers Modbus. The liveness probe is FC03
+  `0x0FD8 x6` — a single-register FC03 is refused by the framing quirk
+  (`REGISTERS.md`), and a probe of `0x1012` is meaningless over RTU (it
+  is an MCU Bmtp command, not a register).
+- **`mcu_protocol` stays false on live.** The MCU link carries no
+  inverter telemetry on this unit; enabling it only logs a
+  connect/timeout pair every few seconds.
+- **Live observation without the web login:** telemetry events go to
+  stderr (`/root/emaldo-local/driver-stderr.log`), and `--can-probe` /
+  `--can-poll` coexist with the running service on SocketCAN. A raw
+  MQTT subscriber against the HA broker is refused by the broker, so
+  watching values via MQTT from another host does not work.
+
 ## Known faults
 
-- **Panel rendering.** Light text on a grey field, plus vertical striping. The
-  UC8276 controller is evidently in a different mode than the one the vendor
-  app selects. `INK_POLARITY_NORMAL` has been tried in both states without
-  fixing it, and `/dev/fb0` is write-only on this unit (reads return 0 bytes),
-  so the buffer cannot be inspected to diagnose it locally.
 - **`monitor` fails** if stopped directly rather than through `monitor-dog`;
   `systemctl reset-failed monitor` before starting it again.
 - **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the

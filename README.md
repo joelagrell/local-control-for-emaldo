@@ -39,11 +39,11 @@ changing anything on a live box.
 
 | | bridge role | driver role |
 |---|---|---|
-| On the live unit | **yes** — `mode local`: module logs in, E2E session live seconds after a restart, vendor egress closed (8 `prohibit` routes), cellular closed, operator UI with PBKDF2 + cookie session + CSRF header + LAN gate | **yes** — read-only: Modbus/CAN/meter telemetry, prices, PV forecast, planner in `optimize` mode, PWA UI; bus disabled and writes dry-run |
-| Control writes | through the vendor app's own E2E commands (`0x1a` override write proven end-to-end in the emulator; the HA optimizer uses this path) | FC16 setpoints behind the gates: bench-proven, one live write proven; the service-path write still times out (open bug, [`docs/ISSUES.md`](docs/ISSUES.md)) |
+| On the live unit | **yes** — `mode local`: module logs in, E2E session live seconds after a restart, vendor egress closed (8 `prohibit` routes), cellular closed, operator UI with PBKDF2 + cookie session + CSRF header + LAN gate | **yes** — Modbus/CAN/meter telemetry, prices, solar forecast, planner in `optimize` mode, PWA UI; bus attached, control writes enabled and live-verified |
+| Control writes | through the vendor app's own E2E commands (`0x1a` override write proven end-to-end in the emulator; the HA optimizer uses this path) | FC16 setpoint writes to `0x0FD8` behind the gates — live-verified end to end: the optimizer's setpoint physically charges/discharges the bank ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md)) |
 | Home Assistant | no publisher of its own; the stock HA integration is repointed at the bridge through the bridge CA | built-in publisher: retained QoS 1 discovery configs, retained availability with a last will, re-published on every reconnect |
 | Depends on the vendor app | yes | no (it parks the vendor app when it controls the hardware) |
-| E-ink display | vendor app drives it | we render `/dev/fb0`; `fb msync` fix landed, live check pending |
+| E-ink display | vendor app drives it | we own the panel (`display_backend=spidev`, busy-gated UC8276 driver, live on the unit) |
 | Grid rewards / FCR | vendor app's own path preserved | not implemented (planner is price/cost oriented) |
 
 They are not designed to drive the same bus at the same time (Modbus and the MCU
@@ -62,9 +62,9 @@ described in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
 | Per-pack SOC, current, 16 cell voltages, 6 temperatures, health, cycles | **yes** — read from the BMS broadcast on `can0` | summary only, on its own display |
 | Grid and PV power | **yes** — B-Sensor over `/dev/ttyCH9344USB1`, needs `meter_enabled` (off by default on the live unit) | yes |
 | Load power | derived (`pv + grid − battery`) | yes |
-| E-ink display | renders `/dev/fb0`; layout and typography work, but the panel shows light text on a grey field with a striping artefact — controller mode not yet matched to the vendor's | correct, vendor-rendered |
+| E-ink display | **yes** — userspace UC8276 backend (`display_backend=spidev`), busy-gated diffs + periodic full refreshes, live on the unit ([`docs/PANEL_UC8276.md`](docs/PANEL_UC8276.md)) | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — retained QoS 1 discovery, retained availability with a last will, re-published on every CONNECT; sensors **and** controls (`number`/`select` writing to `cmd/#`) | bridge publishes; no controls |
-| Setpoints (`set_mode`, reserve, charge/discharge, grid limit) | command handlers exist, exposed over MQTT and REST; the service-path FC16 write is **live-proven** (`0x0fdd … written+verified` on all three inverters, 2026-11-29) — see [`docs/ISSUES.md`](docs/ISSUES.md) 2c | through the vendor app's own E2E commands (`0x1a` override proven; the HA optimizer uses this) |
+| Setpoints (`set_mode`, reserve, charge/discharge, grid limit) | command handlers exist, exposed over MQTT and REST; the service-path FC16 write is **live-proven** (`written+verified` on all three inverters, battery follows physically) | through the vendor app's own E2E commands (`0x1a` override proven; the HA optimizer uses this) |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — what the Emaldo integration needs |
 | Internal optimizer (`policy::Engine`) | **yes** — runs in both roles; in the driver it writes Modbus registers through `RegisterActuator`, which is what it was written for | runs, but actuates through `E2eActuator` (`set_override`) |
 | HA-side optimizer (automations using the integration) | **no** — it speaks the bridge's REST/e2e surface | **yes** |
@@ -80,14 +80,14 @@ written for this mode and actuates by writing Modbus registers.
 What it lacks is the **bridge's** surface, not an optimizer: the REST/e2e API
 that the stock Home Assistant integration speaks, and therefore `set_override`.
 So an automation in HA that steers the battery through that integration needs
-the bridge; the driver's own planner does not — its register writes land and
-verify (`docs/ISSUES.md` 2c). What remains open is behavior over a full
-charge/discharge cycle (the setpoint is a limit; its effect shows when the
-plan moves power) and the field mapping of the raw inverter block.
+the bridge; the driver's own planner does not — its register writes land,
+verify, and move real power (charge/discharge cycles observed at the packs;
+`docs/REGISTERS.md`). What remains open is listed in
+[`docs/ISSUES.md`](docs/ISSUES.md): the EV-gun (Vehicle) source and a few
+unvalidated gauge registers.
 
-Unifying the two roles further — one config file, one telemetry model, one
-MQTT publisher in both roles — is the plan in
-[`docs/SINGLE_APP_PLAN.md`](docs/SINGLE_APP_PLAN.md).
+The architecture decisions (why one binary with two roles, etc.) are
+recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ## Repository layout
 
@@ -101,11 +101,15 @@ app/                 the single Rust package (binary `emaldo-local`, two roles)
   src/  src/bridge/  src/web/  static/  Cargo.toml  build.rs  .cargo/
 bridge/              now only `crates/emaldo-proto` (vendor wire codec), consumed
                      by app/ as a path dependency
-docs/                shared docs: registers/protocol, RE notes, emulator bench ref
-  REGISTERS.md  PROTOCOL.md  API.md  FINDINGS.md  EMULATOR_BENCH.md
-  EMALDO_STATE_GATE.md  BLE-GATT.md  VENDOR-CONFIG.md  ISSUES.md
-  SINGLE_APP_PLAN.md   the merge into one binary, two roles
+docs/                shared docs — index in docs/README.md
+  REGISTERS.md  DRIVER_OPERATION.md  PANEL_UC8276.md  ISSUES.md  DECISIONS.md
+  PROTOCOL.md  API.md  BMTPSDK_WIRE_FORMAT.md  BLE-GATT.md  FINDINGS.md
+  VENDOR-CONFIG.md  EMALDO_STATE_GATE.md  EMULATOR_BENCH.md  ACCESS.md
+  NETWORK_BOOT_FAULTS.md  FACTORY_RESET_RESTORE.md  TAKEOVER_RUNBOOK.md
+  RECOVERY_HARDWARE.md  RECOVERY_SERIAL.md
 emulator/            shared QEMU bench (runs the stock firmware + fake cloud)
+sources/             vendored build recipes for third-party sources
+  u-boot/            SDP/UMS rescue bootloader (CDC-ACM console patch, configs)
 scripts/             shared RE + bench helpers (pclntab, ghidra, e2e relay, …)
 emaldo_re/           shared Python E2E/RE library
 mitm/  learn/        shared MITM/learning helpers

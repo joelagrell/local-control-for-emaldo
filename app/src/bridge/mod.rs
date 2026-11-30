@@ -2,10 +2,10 @@
 // (`/root/bin/app`) has no cloud egress, and serves the bridge web UI.
 //
 // These modules came from the standalone `emaldo-bridge` crate and still keep
-// their own config/state/log/tls stack (bridge::config, bridge::state). The
-// single-app plan (docs/SINGLE_APP_PLAN.md) folds them onto the shared
-// `telemetry::State`, `config` store and web UI; until that lands the bridge
-// role stays self-contained here so both roles can ship in one binary.
+// their own config/state/log/tls stack (bridge::config, bridge::state). What
+// the bridge learns over E2E is mapped into the shared `telemetry::State` for
+// MQTT/HA and served from the shared web document; the bridge-only modules
+// retire one by one as the driver reaches capability parity.
 pub mod api;
 pub mod config;
 pub mod dns;

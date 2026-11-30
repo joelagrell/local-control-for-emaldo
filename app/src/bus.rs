@@ -159,8 +159,9 @@ impl Bus {
             // FC03, not FC04: the HiSolar inverter is read by the vendor
             // firmware through an RTU client that only implements FC03/06/16
             // (docs/REGISTERS.md, binary-verified), so the 0x0FA0/0x0FAF
-            // blocks are expected to answer holding reads. The live window
-            // (docs/ISSUES.md, 2026-11-29) probes both function codes.
+            // blocks are expected to answer holding reads. FC04 is probed
+            // as a fallback (see docs/REGISTERS.md: only FC03/06/16 are
+            // spoken by this firmware).
             let pair = retry_stale_port(port, |port| {
                 let a = modbus::read_registers_quiet(
                     port, modbus::FC_READ_HOLDING, slave, slow.0, slow.1, timeout,
