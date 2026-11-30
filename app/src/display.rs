@@ -404,6 +404,14 @@ impl Renderer {
         let h = cv.yres as i32;
         let m = 26; // margin: the first ~24 px of the panel are not addressable
 
+        // Charge/discharge and import/export directions are shown as filled
+        // arrows because fmt_power renders magnitudes only. Convention:
+        // up = energy leaves the house (battery charging, grid selling),
+        // down = energy enters the house (battery discharging, grid import);
+        // below the deadband the row carries no arrow.
+        let batt_dir = arrow_dir(st.battery.power_w);
+        let grid_dir = arrow_dir(-st.grid.net_w);
+
         // Centre: state of charge, large, with the pack glyph under it.
         let pct = format!("{:.0}", st.battery.soc_percent);
         // Digits advance 16 px at scale 2 (8 px cell x2); the sign is drawn at
@@ -417,17 +425,30 @@ impl Renderer {
         let cy = h / 2 - 34;
         cv.text(cx, cy, &pct, true, true);
         cv.text(cx + pct_w + sign_gap, cy + 10, "%", true, false);
-        cv.battery_glyph((w - 22) / 2, h / 2 + 16, st.battery.soc_percent);
+        // The pack glyph normally sits alone, centred; with a flow direction
+        // it is re-centred as a glyph+arrow pair next to it.
+        if batt_dir != 0 {
+            let gx = (w - 47) / 2; // glyph 25 px + gap 6 + arrow 16 px
+            cv.battery_glyph(gx, h / 2 + 16, st.battery.soc_percent);
+            cv.arrow(gx + 31, h / 2 + 13, batt_dir > 0);
+        } else {
+            cv.battery_glyph((w - 22) / 2, h / 2 + 16, st.battery.soc_percent);
+        }
 
         // Left column: production side.
         let rows = [
-            ("Solar", st.pv.power_w),
-            ("Grid", st.grid.net_w),
-            ("Battery", st.battery.power_w),
+            ("Solar", st.pv.power_w, 0i8),
+            ("Grid", st.grid.net_w, grid_dir),
+            ("Battery", st.battery.power_w, batt_dir),
         ];
         let mut y = h / 4;
-        for (label, watts) in rows {
-            cv.text(m, y, &fmt_power(watts), true, true);
+        for (label, watts, dir) in rows {
+            if dir != 0 {
+                cv.arrow(m, y, dir > 0);
+                cv.text(m + 22, y, &fmt_power(watts), true, true);
+            } else {
+                cv.text(m, y, &fmt_power(watts), true, true);
+            }
             cv.text(m, y + 20, label, true, false);
             y += 64;
         }
@@ -502,6 +523,22 @@ fn fmt_power(w: f64) -> String {
         format!("{a:.0} W")
     } else {
         format!("{:.1} kW", a / 1000.0)
+    }
+}
+
+/// Standby/rounding noise must not flicker the direction arrows.
+const FLOW_DEADBAND_W: f64 = 50.0;
+
+/// Direction arrow for a signed power already normalised to "positive =
+/// energy leaves the house" (battery power_w as-is: + is charge; grid
+/// net_w negated: − is selling). 1 = up, −1 = down, 0 = no arrow.
+fn arrow_dir(w: f64) -> i8 {
+    if w > FLOW_DEADBAND_W {
+        1
+    } else if w < -FLOW_DEADBAND_W {
+        -1
+    } else {
+        0
     }
 }
 
@@ -643,6 +680,23 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Filled 16x16 flow arrow at (x,y): pointy head (rows 0..5 widening to
+    /// 12 px) over a 4 px shaft. `up` selects the direction by mirroring the
+    /// row order; the canvas is cleared per frame, so the arrow only inks.
+    fn arrow(&mut self, x: i32, y: i32, up: bool) {
+        for row in 0..16i32 {
+            let (lo, hi) = if row < 6 {
+                (7 - row, 8 + row)
+            } else {
+                (7, 10)
+            };
+            let r = if up { row } else { 15 - row };
+            for c in lo..=hi {
+                self.set_ink(x + c, y + r, true);
+            }
+        }
+    }
+
     /// Battery outline with fill level at (x,y), 24x10 logical pixels.
     fn battery_glyph(&mut self, x: i32, y: i32, pct: f64) {
         let w = 22;
@@ -747,5 +801,50 @@ mod tests {
         let shadow = vec![7u8, 7];
         assert!(flush_diff(&mut fb, &shadow, None, FlushMode::File));
         assert_eq!(fb, vec![7, 7, 0, 0]);
+    }
+
+    #[test]
+    fn arrow_dir_signs_and_deadband() {
+        // Battery: + is charge (energy leaves the house) → up.
+        assert_eq!(arrow_dir(1221.0), 1);
+        assert_eq!(arrow_dir(-800.0), -1);
+        assert_eq!(arrow_dir(30.0), 0);
+        // Grid: net_w + is import, so render() passes −net_w: selling
+        // (net_w −2000) must give the up arrow, import the down one.
+        assert_eq!(arrow_dir(-(-2000.0)), 1);
+        assert_eq!(arrow_dir(-(2000.0)), -1);
+        assert_eq!(arrow_dir(-(40.0)), 0);
+    }
+
+    #[test]
+    fn arrow_points_both_ways() {
+        // Row 5 of an up arrow is head (cols 2..13); for a down arrow that
+        // row is the 4 px shaft (cols 7..10), so col 2 discriminates.
+        let mut buf = vec![0u8; 32];
+        let mut cv = Canvas {
+            shadow: &mut buf,
+            xres: 16,
+            yres: 16,
+            bpp: 1,
+            line_len: 2,
+            white: 0,
+            black: 0xFF,
+        };
+        cv.arrow(0, 0, true);
+        assert_ne!(cv.shadow[5 * 2] & 0x20, 0, "up arrow head must reach col 2 at row 5");
+        assert_eq!(cv.shadow[10 * 2] & 0x20, 0, "up arrow must not widen at row 10");
+        let mut buf = vec![0u8; 32];
+        let mut cv = Canvas {
+            shadow: &mut buf,
+            xres: 16,
+            yres: 16,
+            bpp: 1,
+            line_len: 2,
+            white: 0,
+            black: 0xFF,
+        };
+        cv.arrow(0, 0, false);
+        assert_eq!(cv.shadow[5 * 2] & 0x20, 0, "down arrow must not widen at row 5");
+        assert_ne!(cv.shadow[10 * 2] & 0x20, 0, "down arrow head must reach col 2 at row 10");
     }
 }
