@@ -57,12 +57,13 @@ fn fake_slave(master: std::fs::File, rounds: usize) -> std::fs::File {
             let mut put = |off: usize, v: i16| {
                 data[off..off + 2].copy_from_slice(&v.to_be_bytes());
             };
-            put(0x2C, 12); // grid raw (vendor parser negates): -1200 W export
-            put(0x28, 34); // pv: 3400 W
-            put(0x2A, -5); // battery: -500 W (discharging)
-            put(0x22, 7); // load raw
-            put(0x24, 5000); // 50.00 Hz
-            put(0x3C, 255); // 25.5 C
+            put(0x22, 1500); // setpoint echo (0x0FB1)
+            put(0x28, 531); // battery V x10 (0x0FB4)
+            put(0x2A, 253); // battery A x10 (0x0FB5)
+            put(0x2C, 1356); // battery W charging (0x0FB6)
+            put(0x3A, 5001); // 50.01 Hz (0x0FBD)
+            put(0x3C, 45); // temperature-ish (0x0FBE)
+            put(0x3E, 230); // line out W (0x0FBF, decoded in poll read_once)
         }
         let mut resp = vec![slave, fc, data.len() as u8];
         resp.extend_from_slice(&data);
@@ -84,12 +85,10 @@ fn modbus_over_pty_end_to_end() {
         .expect("read block");
     assert_eq!(blk.len(), 0x56);
     let p = parse_inverter_block(&blk);
-    assert_eq!(p.grid_net_w, -1200.0);
-    assert_eq!(p.pv_w, 3400.0);
-    assert_eq!(p.battery_w, -500.0);
-    assert_eq!(p.load_w, 7.0);
-    assert_eq!(p.grid_freq, 50.0);
-    assert_eq!(p.dc_temp, 25.5);
+    assert_eq!(p.setpoint_w, 1500.0);
+    assert_eq!(p.battery_w, 1356.0);
+    assert_eq!(p.grid_freq, 50.01);
+    assert_eq!(p.dc_temp, 45.0);
 
     // Second read: fast block 0x0FAF (zeros in the fake).
     let fast = modbus::read_input_registers(&mut port, 1, 0x0FAF, 0x12, Duration::from_secs(2))

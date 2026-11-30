@@ -266,20 +266,13 @@ impl Renderer {
 
         let mut last_fp = String::new();
         loop {
+            // Re-read the store: the web UI can toggle the KeepOn row live.
+            let ups = self.cfg.get().hardware.display_ups_installed;
             let st = self.telem.current();
-            let fp = format!(
-                "{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{}",
-                st.battery.soc_percent,
-                st.battery.power_w,
-                st.grid.net_w,
-                st.pv.power_w,
-                !st.faults.is_empty(),
-                st.inverters.len(),
-                st.updated_at / 60 // minute granularity for the clock
-            );
+            let fp = Self::state_fingerprint(&st, ups);
             if fp != last_fp {
                 last_fp = fp;
-                self.render(&mut cv, &st);
+                self.render(&mut cv, &st, ups);
                 flush_diff(fb0, cv.shadow, Some(fd), mode);
             }
             std::thread::sleep(REFRESH_INTERVAL);
@@ -338,17 +331,10 @@ impl Renderer {
         let mut last_fp = String::new();
         let mut last_full = Instant::now();
         loop {
+            // Re-read the store: the web UI can toggle the KeepOn row live.
+            let ups = self.cfg.get().hardware.display_ups_installed;
             let st = self.telem.current();
-            let fp = format!(
-                "{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{}",
-                st.battery.soc_percent,
-                st.battery.power_w,
-                st.grid.net_w,
-                st.pv.power_w,
-                !st.faults.is_empty(),
-                st.inverters.len(),
-                st.updated_at / 60 // minute granularity for the clock
-            );
+            let fp = Self::state_fingerprint(&st, ups);
             if fp != last_fp {
                 last_fp = fp.clone();
                 {
@@ -361,7 +347,7 @@ impl Renderer {
                         white,
                         black,
                     };
-                    self.render(&mut cv, &st);
+                    self.render(&mut cv, &st, ups);
                 }
                 let full = full_every > 0 && last_full.elapsed() >= Duration::from_secs(full_every);
                 match panel.update(&frame, full) {
@@ -388,7 +374,25 @@ impl Renderer {
         }
     }
 
-    fn render(&self, cv: &mut Canvas, st: &crate::telemetry::State) {
+/// Redraw trigger. KeepOn is excluded when no backup circuits are
+/// installed (its raw register carries ~1 W standby noise that would
+/// otherwise refresh the panel constantly).
+    fn state_fingerprint(st: &crate::telemetry::State, ups: bool) -> String {
+    format!(
+        "{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{}",
+        st.battery.soc_percent,
+        st.battery.power_w,
+        st.grid.net_w,
+        st.pv.power_w,
+        if ups { st.keepon_w } else { 0.0 },
+        st.vehicle_w,
+        !st.faults.is_empty(),
+        st.inverters.len(),
+        st.updated_at / 60 // minute granularity for the clock
+    )
+}
+
+    fn render(&self, cv: &mut Canvas, st: &crate::telemetry::State, ups: bool) {
         // Full-frame repaint: e-ink keeps whatever is not rewritten, so every
         // element is drawn each time and the canvas is cleared first.
         for y in 0..cv.yres as i32 {
@@ -428,10 +432,20 @@ impl Renderer {
             y += 64;
         }
 
-        // Right column: consumption side. "Vehicle" and "KeepOn" have no
-        // source on this unit yet; kept so the layout reads the same as the
-        // vendor panel rather than looking broken.
-        let right = [("Vehicle", 0.0f64), ("KeepOn", 0.0), ("Addition", st.grid.net_w)];
+        // Right column: consumption side. KeepOn is the summed inverter
+        // line/backup output (register 0x0FBF, vendor "KeepOn" channel);
+        // with no backup circuits installed (hardware.display_ups_installed,
+        // web-UI toggle) the raw ~1 W/inverter standby noise is noise and
+        // the row is hidden — KeepOn then counts as 0 in the balance.
+        // Vehicle is EV-gun load (0: no gun answers on this unit);
+        // Addition is the balance residual (telemetry::addition_w).
+        let k = if ups { st.keepon_w } else { 0.0 };
+        let addition = st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w - k;
+        let mut right = vec![("Vehicle", st.vehicle_w)];
+        if ups {
+            right.push(("KeepOn", st.keepon_w));
+        }
+        right.push(("Addition", addition));
         let mut y = h / 4;
         for (label, watts) in right {
             let txt = fmt_power(watts);

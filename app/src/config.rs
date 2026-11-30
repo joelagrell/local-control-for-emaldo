@@ -179,6 +179,14 @@ pub struct HardwareConfig {
     /// full-refresh mode byte).
     #[serde(default = "default_display_full_every")]
     pub display_full_every: u64,
+    /// Show the KeepOn (UPS/backup line output) row on the e-ink panel.
+    /// False (default): the unit has no backup circuits — the raw 0x0FBF
+    /// register only ever shows standby noise (~1 W per inverter), so the
+    /// row is hidden and KeepOn counts as 0 in the Addition balance.
+    /// Toggleable from the web UI (settings); the display loop picks the
+    /// change up on its next pass, no restart needed.
+    #[serde(default)]
+    pub display_ups_installed: bool,
     /// IANA timezone for the panel clock, e.g. "Europe/Berlin". "UTC"
     /// (default) shows UTC. Also localizes this process's log timestamps.
     #[serde(default = "default_display_timezone")]
@@ -792,6 +800,7 @@ impl Default for HardwareConfig {
             display_flash_every: 0,
             display_backend: default_display_backend(),
             display_full_every: default_display_full_every(),
+            display_ups_installed: false,
             display_timezone: default_display_timezone(),
         };
         hw.resolve();

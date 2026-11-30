@@ -276,6 +276,12 @@ impl Controller {
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     vals[(req.register - BLK_START) as usize] = raw;
+                    // Same cap rule as bus::write_setpoint_all: a positive
+                    // 0x0FD8 setpoint needs 0x0FDD (idx 5) >= it, or the
+                    // inverter blocks charging entirely (0x0FDD=0 hard cap).
+                    if req.register == 0x0FD8 && (raw as i16) > 0 && (vals[5] as i16) < (raw as i16) {
+                        vals[5] = raw;
+                    }
                     self.bus.write_block(slave, BLK_START, &vals, timeout)
                 }
                 Ok(b) => Err(format!("short read of setpoint block: {}B", b.len())),

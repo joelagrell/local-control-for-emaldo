@@ -43,10 +43,10 @@ The vendor firmware dispatches per model (`rosetta/hardware/inverter`,
 | **HiSolar** (ours) | `hermes/peripherals/inverters/hisolar` (+ `hisolar40`) | **0x0FA0 (4000)** | **0x0FD3..0x0FF6** |
 | INVT (other models) | `hermes/peripherals/inverters/invt` | 0x3600, 0x61 regs | 0x3018/0x3021/0x3631 |
 
-The `0x3600–0x3660` / `0x3018` / `0x3021` values in the original handover
-came from the INVT driver (`invt.(*adaptation).RegisterStartAddress` =
-0x3600, `RegisterDataMaxLength` = 0x61; `cloudr.setInvtInverterType`
-references 0x3018/0x3021). They do **not** apply to our unit.
+The `0x3600–0x3660` / `0x3018` / `0x3021` values belong to the INVT
+driver (`invt.(*adaptation).RegisterStartAddress` = 0x3600,
+`RegisterDataMaxLength` = 0x61; `cloudr.setInvtInverterType` references
+0x3018/0x3021). They do **not** apply to our unit.
 
 ## HiSolar (our unit) — binary-verified
 
@@ -57,7 +57,7 @@ Read tiers (`hisolar.(*Inverter).readDataTiered`):
 | slow/full | 0x0FA0 (4000) | 0x2B (43) | slow tier |
 | fast/power | 0x0FAF (4015) | 0x12 (18) | fast tier |
 
-**Live-verified 2026-11-29** (`--rs485-probe`, vendor app stopped): all three
+**Live-verified** (`--rs485-probe`, vendor app stopped): all three
 inverters answer **FC03** `0x0FA0 x43` on slave 1. The fast tier `0x0FAF x18`
 answers **neither FC03 nor FC04** over RTU on this firmware — the driver
 degrades to slow-block-only instead of failing the poll cycle. The vendor
@@ -65,20 +65,29 @@ RTU client only implements FC03/06/16 (see "Facts"), so FC03 is the family
 the unit speaks.
 
 Values are **big-endian u16/s16** per register (Modbus wire order; the
-vendor parser uses CONCAT11(hi, lo)). Byte offsets inside the block seen
-in `parsePowerFromCache` (names provisional — confirm live):
+vendor parser uses CONCAT11(hi, lo)). Gauge map of the `0x0FA0 x43`
+block (live-validated; names confirmed against the vendor
+`parsePowerFromCache` power struct +0x14..+0x3c and the
+`hermes/hal/inverter` getters `RetrieveOutputToLine` / `InputFromGrid`
+/ `InputFromBattery`, plus live charge windows; model string
+`PC1-BAK15-HS10` — from `/root/.model`):
 
-| byte off | type | scale | provisional field |
+| Reg | Byte | Meaning | Evidence |
 |---|---|---|---|
-| 0x1E | u16 | — | status (0 = off) |
-| 0x22 | u16 | — | load-related |
-| 0x24 | u16 | /100? | grid frequency |
-| 0x28 | s16 | ×100 | PV power (W) |
-| 0x2A | s16 | ×100 | battery power (W, + = charge) |
-| 0x2C | s16 | ×100, **negated** | grid power (raw + = export) |
-| 0x36 | u16 | /10 | SOC % |
-| 0x3C | s16 | /10? | temperature |
-| 0x40 | u16 | — | (another status/limit) |
+| 0x0FB1 | 0x22 | u16 echo of the 0x0FD8 setpoint | 3 → 1500 right after FC16 |
+| 0x0FB2 | 0x24 | vendor float field (s16×0.1), ≈ −1550 constant | purpose unknown |
+| 0x0FB4 | 0x28 | battery voltage ×10 (0.1 V) | 52.8 → 53.6 V while charging |
+| 0x0FB5 | 0x2A | battery current ×10 (0.1 A), **+ = charge** | −1.0 → +25.3 A at +1.5 kW |
+| 0x0FB6 | 0x2C | battery power W, **+ = charge** (vendor negates internally: its struct field is + = discharge) | −53 → +1356 W ≈ V×I |
+| 0x0FBD | 0x3A | grid frequency ×100 | 4999–5005 |
+| 0x0FBE | 0x3C | temperature-ish 0–60, scale TODO(validate) | — |
+| 0x0FBF | 0x3E | **line/backup ("keep-on") output W** = vendor KeepOn channel (`RetrieveOutputToLine`) | 0 on idle unit (no EPS load); vendor parser flags >0 |
+| 0x0FC3..0x0FC8 | 0x46..0x50 | vendor slow-parse B-struct (+0x26..+0x30); do NOT track grid or battery power on this model (no reaction to ±1.5 kW; grid truth is the b-sensor). Their ×10 rescale is gated on model string `HS_2_0`, which this unit is not | charge window: 0x0FC3 566→554 while grid moved +1.5 kW |
+| 0x0FA5..0x0FAD | 0x0A..0x1B | slow-parse A-struct sampled values (×100 scale arg) | names unknown |
+
+Grid and PV power are **not** in this block on this model: grid comes
+from the b-sensor (`meter.rs`), and there is no PV hardware on these
+inverters.
 
 Control (holding) registers — every one is written by a named vendor
 function with validation:
@@ -97,7 +106,7 @@ Writes go through `writeRegister` (single, big-endian value) /
 `WriteRegisters` / `BatchSetPowers`. Vendor-side write validation:
 `(u16)(value + 3600) <= 7200` for the power limits.
 
-**Live-verified 2026-11-29:** FC03 `0x0FD8 x6` answers on all three
+**Live-verified:** FC03 `0x0FD8 x6` answers on all three
 inverters; the live block read `[0, 3600, 560, 3600, 0, 0]` (max_power,
 mppt_max, charge_V=56.0 V, ?, ?, bat_max=0) confirms the power registers
 are **plain watts** — `control.power_scale` must be 1, not 10. The wider
@@ -108,7 +117,7 @@ write of `0x0FDD=300` round-tripped live (`read_after 300`, held, restored
 to the pre-test value); battery current did not change during the hold —
 0x0FDD is a limit, actual flow stays the inverter's decision.
 
-**Steering register (live-verified 2026-11-29, see ISSUES 2d):**
+**Steering register (live-verified, see ISSUES 2d):**
 `0x0FD8` `SetMaximumPower` is **signed watts, + = charge**. FC16 block
 writes starting at `0x0FD8` (x6, or x16 spanning 0x0FD8..0x0FE7) are
 accepted; single FC16/FC06 writes inside the block are not. `+3000` on
@@ -119,9 +128,22 @@ echo. The `0x0FD8 x16` span reads (intermittently on first try — retry):
 The three ports are phases of one M3P3 system on one battery bank, and
 the bank discharges only up to house load because grid export is off.
 
+**Charge cap (live-verified):** `0x0FDD` is a **hard cap**, not just an
+extra limit: `0x0FD8=+1500` with `0x0FDD=0` leaves battery current at
+−1.0 A on every port — charging is blocked. A single FC16 with
+`0x0FD8=1500` AND `0x0FDD=3000` on the same port drives **+25.3 A /
+1.36 kW** into the bank (b-sensor 504→2021 W, CAN battery +1.22 kW,
+register echo `0x0FB1`→1500). The driver's write paths raise 0x0FDD to
+the setpoint inside the same block (`bus::write_setpoint_all`,
+`control.rs` RMW). Charge current flows through the *written* port's DC
+side — gauge registers on the other two ports barely move (only bank
+voltage rises), so register experiments must sample the same port they
+write.
+
 Model string: `ToggleBoost` gates on the inverter model starting with
 `HS_1_5` — the hisolar driver reads a model string from the block (the
-`parseSlowFromCache` 'H' check).
+`parseSlowFromCache` 'H' check). Our unit is `PC1-BAK15-HS10`, so the
+`HS_1_5` boost write and the `HS_2_0` ×10 rescales both do not apply.
 
 ## INVT (other models — reference only)
 
@@ -141,7 +163,7 @@ Model string: `ToggleBoost` gates on the inverter model starting with
 ## Battery BMS: our packs use BAK (CAN TLV), not BST ASCII
 
 The vendor has both `battery/bak` and `battery/bst`. **The live packs are
-BAK**: the passive CAN capture (2026-11-25) reassembles into type-7
+BAK**: the passive CAN capture reassembles into type-7
 messages whose body matches `bak.(*BAK).parseBatteryBasicData` byte for
 byte (record types 1..11 below). BST remains the alternative for other
 hardware:
@@ -164,7 +186,7 @@ hardware:
   | 9 | health | `raw / 100` % |
   | 10 | error protect | vendor error bits |
   | 11 | (ignored; tail after it is not parsed) | |
-- Live values (can0, 2026-11-25 17:22 UTC): 3 packs, 16 cells each,
+- Live values (can0): 3 packs, 16 cells each,
   3262–3272 mV cells, 52.27–52.29 V, −6.4/−7.3/−7.9 A, SOC
   56/75/67 % (mean 66 %; vendor display showed 70 % usable), cycles
   317/349/365, health 98–100 %, 15–27 °C. This is now decoded by
@@ -188,7 +210,7 @@ poll cycle; values are raw — semantics of the flags still vendor-specific):
 | `updata_mode` | `0` | rw | (sic) update mode flag |
 | `ev_green`, `ev_red` | `0` | rw | EV status LEDs — do not write |
 | `network_4g_power` | `0` | rw | do not write |
-| `mcu_rst` | — | **write-only** | vendor recovery reset (pulse); do not use in normal operation. Pulsed once in the 2026-11-25 MCU window; no responses followed. |
+| `mcu_rst` | — | **write-only** | vendor recovery reset (pulse); do not use in normal operation. Pulsed once during MCU testing; no responses followed. |
 
 ## MCU protocol: Bmtp over the vendor "tower" serial codec
 
@@ -320,12 +342,12 @@ layout/pclntab).
 | `--support-battery-type` | `bst,emd,bak` | battery protocols the resolver will accept |
 | `--inv-battery-charging-voltage` | `56000` | written to INVT 0x3107 (mV) |
 
-- [~] 0x3600 block layout: **resolved — wrong family.** Our unit is
+- [x] 0x3600 block layout: **resolved — wrong family.** Our unit is
       HiSolar: blocks 0x0FA0×43 / 0x0FAF×18 (binary-verified). Offsets
-      *inside* the block: provisional table above; confirm names/scales
-      against live telemetry in the Phase-2 window (driver exposes raw
-      blocks in `state.raw`; `hardware.map_unvalidated=true` applies the
-      provisional mapping on the bench).
+      *inside* the block: validated gauge map above
+      (`poll.rs::parse_inverter_block` applies the battery/frequency
+      fields; `hardware.map_unvalidated=true` enables that mapping on
+      the bench, default off on live).
 - [x] MCU protocol: Bmtp framing, command set and response structs
       recovered; register bridge 0x1012 documented above; bench-validated
       with `emulator/fake_mcu.py`. `/dev/mcu1` is housekeeping only
@@ -487,8 +509,8 @@ XorCheck`.
       battery = **0x3618–19** (S32/10), frequency = **0x360D /1000**, and
       inverter temperature = 0x3605 /10. Read 0x3600 with **FC03, qty 0x6C**
       (or 0x61 as the vendor does, plus a second read from 0x3661 for the
-      meter registers). The current `parseInverterBlock` offsets (LE int32 at
-      byte 0, 4, 8…) are all wrong.
+       meter registers). For our unit (HiSolar) the validated block map
+       is the gauge table above.
 - [x] **SOC register.** It is not 0x3018 (that is power on/off, `0x5555`/`0xAAAA`).
       SOC = battery slave 2, **0x102E /10** (display SOC) or 0x1005 /10 (raw).
       This only applies to the Emaldo (`emd`) battery type.

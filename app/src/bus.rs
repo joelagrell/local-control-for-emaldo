@@ -337,13 +337,29 @@ impl Bus {
                 if idx >= vals.len() {
                     return Err("reg outside block".into());
                 }
-                if skip_noop && vals[idx] == value {
+                // 0x0FDD (idx 5, SetBatteryMaximumPower) is a HARD cap:
+                // with 0x0FDD=0 the inverter refuses to charge at all
+                // (live 2026-11-29: 0x0FD8=+1500 alone left battery
+                // current at -1.0 A; one FC16 with 0x0FD8=1500 AND
+                // 0x0FDD=3000 drove +25.3 A / 1.36 kW into the bank on
+                // the written port). Raise the cap to the charge command
+                // so a positive setpoint is never silently blocked.
+                let cap_idx = 5usize; // 0x0FDD
+                let want_cap = reg == 0x0FD8
+                    && blk_start == 0x0FD8
+                    && (value as i16) > 0
+                    && vals.len() > cap_idx
+                    && (vals[cap_idx] as i16) < (value as i16);
+                if skip_noop && vals[idx] == value && !want_cap {
                     // Already set: skipping the FC16 avoids a no-op write
                     // the inverter may not acknowledge. The block read just
                     // proved the value, so report it as verified.
                     return Ok(());
                 }
                 vals[idx] = value;
+                if want_cap {
+                    vals[cap_idx] = value;
+                }
                 retry_stale_port(port, |p| modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout))
                     .map_err(|e| format!("write: {e}"))?;
                 // The 8-byte FC16 echo (validated in write_multiple_registers)

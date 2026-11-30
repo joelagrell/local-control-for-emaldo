@@ -638,6 +638,15 @@ impl Poller {
         let map = cfg.hardware.map_unvalidated;
         self.telem.update(|s| {
             s.raw.retain(|k, _| !k.starts_with("0x0fa0") && !k.starts_with("0x0faf"));
+            // KeepOn = hermes RetrieveOutputToLine: u16 W at reg 0x0FBF of
+            // the 0x0FA0 block (byte 0x3E), summed over all inverters.
+            // Mapping recovered from the vendor binary's parsePowerFromCache
+            // + inverter HAL getters; confirmed live (0 W idle, register
+            // flagged >0 by the vendor parser exactly when non-zero).
+            s.keepon_w = reads
+                .iter()
+                .map(|(slow_hex, _)| line_out_w(&hex_to_bytes(slow_hex)))
+                .sum();
             for (i, (slow_hex, fast_hex)) in reads.iter().enumerate() {
                 let tag = if reads.len() > 1 { format!(":inv{i}") } else { String::new() };
                 s.raw.insert(format!("{:#06x}{tag}", regs::HS_BLOCK_ADDR), slow_hex.clone());
@@ -699,20 +708,22 @@ fn hex(b: &[u8]) -> String {
 }
 
 pub(crate) struct ParsedBlock {
-    pub grid_net_w: f64,
-    pub pv_w: f64,
+    pub setpoint_w: f64,
     pub battery_w: f64,
-    pub load_w: f64,
     pub grid_freq: f64,
     pub dc_temp: f64,
 }
 
-/// Map the HiSolar 0x0FA0 block onto state fields, using the byte offsets
-/// recovered from the vendor's parsePowerFromCache (big-endian u16/s16 per
-/// Modbus wire order; several fields scaled x100). Field NAME assignment is
-/// still TODO(validate) — the offset->name mapping is confirmed against
-/// live telemetry in the Phase-2 window. Only used when
-/// hardware.map_unvalidated is set.
+/// Map the HiSolar 0x0FA0 block onto state fields. Offsets and names are
+/// validated against the vendor binary (parsePowerFromCache at +0x14..0x3c
+/// of the power struct) and live charge experiments on PC1-BAK15-HS10:
+///   0x0FB1 (0x22) setpoint echo (tracks written 0x0FD8),
+///   0x0FB4 (0x28) battery V x10, 0x0FB5 (0x2A) battery A x10 (+charge),
+///   0x0FB6 (0x2C) battery W (+charge; vendor negates internally),
+///   0x0FBD (0x3A) grid Hz x100, 0x0FBF (0x3E) line out W (see keepon_w),
+///   0x0FBE (0x3C) temperature-ish value, scale TODO(validate).
+/// Grid/PV power is NOT in this block on this model: grid comes from the
+/// b-sensor (meter.rs), PV from MPPT hardware not present here.
 pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
     let u16be = |off: usize| -> f64 {
         if off + 2 > b.len() {
@@ -727,24 +738,15 @@ pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
         i16::from_be_bytes([b[off], b[off + 1]]) as f64
     };
     ParsedBlock {
-        // offsets per vendor parsePowerFromCache; names provisional
-        grid_net_w: -s16be(0x2C) * 100.0, // vendor parser negates this field
-        pv_w: s16be(0x28) * 100.0,
-        battery_w: s16be(0x2A) * 100.0,
-        load_w: u16be(0x22),
-        grid_freq: u16be(0x24) / 100.0, // scale provisional
-        dc_temp: s16be(0x3C) / 10.0,    // scale provisional
+        setpoint_w: u16be(0x22),
+        battery_w: s16be(0x2C),
+        grid_freq: u16be(0x3A) / 100.0,
+        dc_temp: s16be(0x3C), // TODO(validate scale)
     }
 }
 
 fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
-    s.grid.net_w = m.grid_net_w;
-    s.grid.import_w = m.grid_net_w.max(0.0);
-    s.grid.export_w = (-m.grid_net_w).max(0.0);
-    s.pv.power_w = m.pv_w;
     s.battery.power_w = m.battery_w;
-    s.load.net_w = m.load_w;
-    s.load.derived = false; // direct inverter reading
     if s.inverters.is_empty() {
         s.inverters.push(InverterState {
             index: 0,
@@ -753,7 +755,17 @@ fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
     }
     s.inverters[0].frequency_hz = m.grid_freq;
     s.inverters[0].dc_temp_c = m.dc_temp;
-    s.inverters[0].running = m.pv_w > 1.0 || m.battery_w.abs() > 1.0;
+    s.inverters[0].running = m.setpoint_w > 1.0 || m.battery_w.abs() > 1.0;
+}
+
+/// Line/backup output power ("KeepOn" channel): u16 W at register 0x0FBF,
+/// byte 0x3E of the 0x0FA0 block (vendor `RetrieveOutputToLine`).
+pub(crate) fn line_out_w(b: &[u8]) -> f64 {
+    if b.len() >= 0x40 {
+        u16::from_be_bytes([b[0x3E], b[0x3F]]) as f64
+    } else {
+        0.0
+    }
 }
 
 fn hex_to_bytes(h: &str) -> Vec<u8> {
@@ -765,4 +777,17 @@ fn hex_to_bytes(h: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_out_reads_register_0fbf() {
+        let mut b = vec![0u8; 0x56];
+        b[0x3E..0x40].copy_from_slice(&230u16.to_be_bytes());
+        assert_eq!(line_out_w(&b), 230.0);
+        assert_eq!(line_out_w(&b[..0x3F]), 0.0); // truncated block
+    }
 }

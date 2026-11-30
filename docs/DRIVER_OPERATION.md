@@ -94,8 +94,8 @@ Home Assistant integration expects.
 | Battery SOC per pack | **yes** (CAN, capacity-weighted average) | yes (own display only) |
 | Pack current, 16 cell voltages, 6 temperatures | **yes** | display shows a summary |
 | Health, cycle count | **yes** | internal only |
-| Grid / PV / load power | grid: **yes** (b-sensor on `/dev/ttyCH9344USB1`, `meter_enabled`); PV/battery from the inverter `0x0FA0` block (FC03, live-verified; field mapping still provisional); load derived | vendor display shows them |
-| E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md) | correct, vendor-rendered |
+| Grid / PV / load power | grid: **yes** (b-sensor on `/dev/ttyCH9344USB1`, `meter_enabled`); battery: CAN (gauge fields `0x0FB4/5/6` in the `0x0FA0` block verified as cross-check, see docs/REGISTERS.md); no PV hardware on this unit; load derived | vendor display shows them |
+| E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md). Right column is live: KeepOn = summed inverter line/backup output (`0x0FBF`, row shown only when the web-UI "UPS / KeepOn installed" checkbox sets `hardware.display_ups_installed` — with no backup circuits the register only carries ~1 W standby noise, matching the vendor panel showing 0), Vehicle = EV-gun load (0: no gun answers on this unit), Addition = balance residual `PV+Grid−Battery−Vehicle−KeepOn` | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |

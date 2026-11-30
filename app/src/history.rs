@@ -29,6 +29,13 @@ pub struct Sample {
     pub load: f64,
     /// Spot price EUR/kWh at the time (if known).
     pub price: f64,
+    /// Inverter line/backup output, W (vendor "KeepOn" channel). Default so
+    /// history written before this field keeps loading.
+    #[serde(default)]
+    pub keepon: f64,
+    /// EV-gun load, W (0 while no gun answers).
+    #[serde(default)]
+    pub veh: f64,
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -107,6 +114,8 @@ pub fn start(dir: PathBuf, telem: Arc<TelemStore>) {
                     pv: st.pv.power_w,
                     load: st.load.net_w,
                     price: current_price(&telem),
+                    keepon: st.keepon_w,
+                    veh: st.vehicle_w,
                 };
                 append(&dir, &s);
             }
@@ -123,7 +132,7 @@ mod tests {
     fn append_dedup_trim_and_load() {
         let dir = std::env::temp_dir().join(format!("hist-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let mk = |t: i64, soc: f64| Sample { t, soc, bat: 0.0, grid: 0.0, pv: 0.0, load: 0.0, price: 0.0 };
+        let mk = |t: i64, soc: f64| Sample { t, soc, bat: 0.0, grid: 0.0, pv: 0.0, load: 0.0, price: 0.0, keepon: 0.0, veh: 0.0 };
         append(&dir, &mk(1000, 10.0));
         append(&dir, &mk(1000, 20.0)); // same slot → replaced
         append(&dir, &mk(2000, 30.0));

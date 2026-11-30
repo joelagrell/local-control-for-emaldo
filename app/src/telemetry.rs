@@ -187,6 +187,17 @@ pub struct State {
     pub inverters: Vec<InverterState>,
     pub pv: PvState,
     pub load: PowerReading,
+    /// Total inverter -> AC line output ("keep-on"/backup circuits), summed
+    /// over all inverters. Vendor channel `KeepOn` = hermes
+    /// `RetrieveOutputToLine`, register 0x0FBF of the 0x0FA0 block
+    /// (docs/REGISTERS.md).
+    #[serde(default)]
+    pub keepon_w: f64,
+    /// EV charging load. The EV gun on this unit does not answer on its
+    /// serial port (no wallbox present; vendor logs report "ev gun is not
+    /// connected"), so this stays 0 until a gun responds (docs/ISSUES.md).
+    #[serde(default)]
+    pub vehicle_w: f64,
     pub mcu: McuState,
     pub can: CanState,
     pub prices: PricesState,
@@ -227,6 +238,17 @@ pub fn derive_load(st: &mut State) {
     let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w;
     st.load.net_w = inv;
     st.load.derived = true;
+}
+
+/// "Addition": the household load left over once the known sinks are
+/// subtracted, per the owner's balance
+/// Addition = Solar + Grid + Battery − (Vehicle + KeepOn) under this
+/// driver's signs (+grid import, +battery charge ⇒ consumption terms move
+/// load, charge is a sink): Addition = PV + Grid − Battery − Vehicle −
+/// KeepOn. With `load` derived by `derive_load` this is
+/// load − vehicle − keepon.
+pub fn addition_w(st: &State) -> f64 {
+    st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w - st.keepon_w
 }
 
 pub fn now_unix() -> u64 {
@@ -344,5 +366,25 @@ mod derive_load_tests {
         st.battery.power_w = 400.0; // charging from grid
         derive_load(&mut st);
         assert!((st.load.net_w - 600.0).abs() < 0.01, "{}", st.load.net_w);
+    }
+
+    #[test]
+    fn addition_is_the_balance_residual() {
+        // Live-like window: grid import 2021 W, battery charging 1222 W,
+        // no PV, no keep-on, no EV => addition = household 799 W.
+        let mut st = State::default();
+        st.grid.net_w = 2021.0;
+        st.battery.power_w = 1222.0;
+        assert!((addition_w(&st) - 799.0).abs() < 0.01, "{}", addition_w(&st));
+        // Keep-on and vehicle sinks subtract out.
+        st.keepon_w = 150.0;
+        st.vehicle_w = 3600.0;
+        assert!((addition_w(&st) - (799.0 - 150.0 - 3600.0)).abs() < 0.01);
+        // With PV producing, addition grows.
+        st.keepon_w = 0.0;
+        st.vehicle_w = 0.0;
+        st.pv.power_w = 800.0;
+        st.grid.net_w = -100.0; // exporting
+        assert!((addition_w(&st) - (800.0 - 100.0 - 1222.0)).abs() < 0.01);
     }
 }

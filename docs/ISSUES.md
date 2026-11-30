@@ -270,9 +270,14 @@ the evidence, and the current status.
   * The three inverter ports are **phases of one M3P3 system with one
     battery bank**: a write on one port moves all three packs.
 - **Fix:** `RegisterActuator` now drives `hs_control::MAX_POWER`
-  (0x0FD8) instead of `BAT_MAX_POWER` (0x0FDD). `0x0FDD` is left at the
-  3000 W value the earlier builds wrote (a cap ≥ `charge_limit_w`;
-  harmless — the vendor default 0 means "no extra cap").
+  (0x0FD8) instead of `BAT_MAX_POWER` (0x0FDD). **Correction
+  (2026-11-29 evening):** the claim that 0x0FDD=0 "means no extra cap"
+  was wrong — 0x0FDD=0 hard-blocks charging (the earlier successful
+  +3000 writes worked only because old builds had left 0x0FDD=3000; the
+  factory value on this unit is 0). `bus::write_setpoint_all` and the
+  single-port RMW in `control.rs` now raise 0x0FDD to the positive
+  setpoint inside the same FC16 block (live: FD8=1500 & FDD=3000 →
+  +25.3 A / 1.36 kW; FD8=1500 with FDD=0 → nothing).
 - **Live end-to-end (driver service, policy mode → 0x0FD8):**
   `mode=charge` → write `0x0fd8=3000 written+verified` → pack currents
   **+44/+47/+57 A ≈ +3 kW charging** (from grid).
@@ -291,6 +296,11 @@ the evidence, and the current status.
     `0x0FD8..0x0FE7` (x16 span), with read retries — the inverter
     intermittently times out a 16-register read that follows another
     request (the retry recovered every time).
+  * `--write-probe` gained `WRITE_BLOCK="0x0fdd:3000[,reg:val...]"`: one
+    FC16 touching several registers (needed because FD8+FDD must change
+    together), with the whole pre-snapshot span restored afterwards.
+    `WRITE_REG` now accepts `0x` hex (decimal-only parsing silently
+    fell back to 0x0FDD in early probes).
   * `vendor_app_running()` used `pgrep -f /root/bin/app`, which matches
     any process whose *command line* merely mentions the path — probe
     invocations and auto-restarting system scripts flipped the role

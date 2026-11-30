@@ -474,7 +474,31 @@ fn main() {
         let port = std::env::var("WRITE_PORT").unwrap_or_else(|_| "/dev/ttyCH9344USB3".into());
         let slave: u8 = std::env::var("WRITE_SLAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let hold = std::env::var("WRITE_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(8u64);
-        let reg: u16 = std::env::var("WRITE_REG").ok().and_then(|v| v.parse().ok()).unwrap_or(0x0FDD);
+        let reg: u16 = std::env::var("WRITE_REG")
+            .ok()
+            .and_then(|v| {
+                let v = v.trim().to_string();
+                match v.strip_prefix("0x") {
+                    Some(h) => u16::from_str_radix(h, 16).ok(),
+                    None => v.parse().ok(),
+                }
+            })
+            .unwrap_or(0x0FDD);
+        // WRITE_BLOCK="0x0fd8:1500,0x0fdd:3000" applies several registers in
+        // ONE FC16 span — the vendor BatchSetPowers pattern. Needed for the
+        // setpoint: 0x0FDD (SetBatteryMaximumPower) is a true cap, and 0
+        // there blocks charging, so a bare 0x0FD8 setpoint does nothing.
+        let write_block: Vec<(u16, i32)> = std::env::var("WRITE_BLOCK")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| {
+                        let (a, v) = p.split_once(':')?;
+                        let a = u16::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+                        Some((a, v.trim().parse().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let _ = &c;
         let mut p = match serial::SerialPort::open(&port, 9600) {
             Ok(p) => p,
@@ -530,6 +554,9 @@ fn main() {
         println!("{{\"step\":\"read_before\",\"reg\":{reg},\"value\":\"{before}\"}}");
         let use_fc16 = std::env::var("WRITE_FC").map(|v| v == "16").unwrap_or(false);
         let enc = watts as i16 as u16;
+        // Written in block mode: the full pre-test span, restored verbatim
+        // at the end of the hold.
+        let mut pre_blk: Vec<u16> = Vec::new();
         let wres = if use_fc16 {
             // Vendor BatchSetPowers block 0x0FD8..0x0FDD; the probe widens the
             // span to 0x0FD8..0x0FE7 to reach the other writable candidates.
@@ -544,10 +571,20 @@ fn main() {
                 }
             };
             if reg < base || reg > base + 15 {
-                eprintln!("write probe: WRITE_FC=16 needs WRITE_REG in {base:#06x}..{:06x}", base + 15);
+                eprintln!("write probe: WRITE_REG in {base:#06x}..{:06x} required with WRITE_FC=16", base + 15);
                 std::process::exit(1);
             }
+            if !write_block.is_empty() {
+                pre_blk = blk.clone();
+            }
             blk[(reg - base) as usize] = enc;
+            for (a, v) in &write_block {
+                if *a < base || *a > base + 15 {
+                    eprintln!("write probe: WRITE_BLOCK reg {a:#06x} outside {base:#06x}..{:06x}", base + 15);
+                    std::process::exit(1);
+                }
+                blk[(*a - base) as usize] = *v as i16 as u16;
+            }
             match modbus::write_multiple_registers(&mut p, slave, base, &blk, to) {
                 Ok(()) => {
                     println!("{{\"step\":\"write16\",\"block\":{:?},\"set_reg\":\"{reg:#06x}\"}}", blk);
@@ -576,6 +613,14 @@ fn main() {
         // idle when its default was non-zero. WRITE_RESTORE overrides.
         // If the pre-read failed, fall back to 0 as before.
         let base = 0x0FD8u16;
+        if !pre_blk.is_empty() {
+            // Block mode (WRITE_BLOCK): put the whole pre-test span back so
+            // every touched register lands on its original value.
+            let _ = modbus::write_multiple_registers(&mut p, slave, base, &pre_blk, to);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            println!("{{\"step\":\"restore_block\",\"span\":{base:#06x},\"regs\":{:?}}}", pre_blk);
+            return;
+        }
         let restore_w: i32 = std::env::var("WRITE_RESTORE")
             .ok()
             .and_then(|v| v.parse().ok())

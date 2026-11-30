@@ -761,6 +761,7 @@ async function loadConfig() {
   $("cfg_poll").value = hw.poll_interval_secs ?? 5;
   $("cfg_device_name").value = dv.name || "Power Core";
   $("cfg_display").value = String(hw.display_enabled !== false);
+  $("cfg_ups").checked = !!hw.display_ups_installed;
   if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 20;
 }
 
@@ -832,6 +833,7 @@ async function saveSettings() {
     profile: $("cfg_profile").value,
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
     poll_interval_secs: n("cfg_poll", 5), display_enabled: b("cfg_display"),
+    display_ups_installed: $("cfg_ups").checked,
   });
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
   const r = await call("/api/v1/config", { config: c });
