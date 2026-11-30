@@ -193,9 +193,11 @@ pub struct State {
     /// (docs/REGISTERS.md).
     #[serde(default)]
     pub keepon_w: f64,
-    /// EV charging load. The EV gun on this unit does not answer on its
-    /// serial port (no wallbox present; vendor logs report "ev gun is not
-    /// connected"), so this stays 0 until a gun responds (docs/ISSUES.md).
+    /// EV charging load. This unit has a built-in EV charger that has never
+    /// been used while we have been connected: its serial port answers
+    /// nothing (vendor logs report "ev gun is not connected"), so this
+    /// stays 0 until it is used and observed with the vendor stack
+    /// (docs/ISSUES.md #1).
     #[serde(default)]
     pub vehicle_w: f64,
     pub mcu: McuState,
