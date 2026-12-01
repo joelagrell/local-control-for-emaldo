@@ -2,6 +2,28 @@
 
 Dated entries, newest first.
 
+## 2026-12-01 (evening) — 0x0FD3 "AC off" is a no-op on this unit; the bleed is not switchable
+
+Tested whether the ~170–210 W housekeeping bleed can be switched off by
+turning the inverters off (`0x0FD3 ToggleAlternatingCurrent`, the
+register the vendor's `lowpowermode` package drives via
+`turnOffInv`). Live window, vendor app stopped, dead-man restore armed:
+
+- FC06 to 0x0FD3 times out; **FC16 count=1 works** (echo + read-back
+  verified, `0x0FD0` block reads `[505, 0, 1, <0|1>]`).
+- All three inverters AC-"off" for 10 min: CAN pack current steady at
+  ~−178 W bleed throughout — no change. Meter import unchanged.
+- Charge test with AC verified off (`0x0FD3` reads 0): +1500 W command
+  produced +6.6/+7.4/+9.0 A pack currents — identical to AC on. The
+  register does not gate the power stage, the grid port, or the bleed.
+- Conclusion: the bleed is always-on housekeeping (control PSUs, BMS,
+  cabinet, module), not switchable by any known register. The `Hold`
+  intent (buy the bleed from the grid in cheap slots) remains the
+  correct mitigation. The vendor's own low-power mode drives the same
+  register, so it presumably saves nothing on this hardware either.
+- House topology confirmed by the owner: the house is not fed through
+  the inverters (no blackout even with the battery off entirely).
+
 ## 2026-12-01 — driver: grid-telemetry freeze, 2x capacity, 3x setpoint fixes; hold intent; week-monitoring retention
 
 A 48 h live-data review (history.jsonl + CAN probe + writes.log) found the

@@ -104,7 +104,7 @@ function with validation:
 
 | register | vendor function | value |
 |---|---|---|
-| 0x0FD3 (4051) | `ToggleAlternatingCurrent` | 0/1 AC output |
+| 0x0FD3 (4051) | `ToggleAlternatingCurrent` | 0/1 AC output — **no observable effect on this unit**: echoes and reads back (FC16 only, FC06 times out), but the bleed continues and charge flows identically with AC "off" (live-tested 10 min on all three inverters) |
 | 0x0FD8 (4056) | `SetMaximumPower` | s16, vendor-clamped to ±3600 |
 | 0x0FD9 (4057) | `SetMPPTMaximumPower` | s16 |
 | 0x0FDA (4058) | `UpdateBatteryChargingVoltage` | voltage |

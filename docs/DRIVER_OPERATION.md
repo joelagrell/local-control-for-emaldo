@@ -151,10 +151,13 @@ as an EMA (`policy.self_consumption_w`, overridable via
 `policy.optimizer.self_consumption_w`), and the optimizer's `Hold`
 intent buys it from the grid in slots priced below cheapest/η (and in
 PV-surplus slots) instead of round-tripping it through the battery —
-see `docs/DECISIONS.md` D3. Whether `0x0FD3` (AC output off) stops the
-bleed is untested — do not try it before the house-feed topology is
-confirmed: if the house is fed through the inverter AC path, that test
-is a blackout.
+see `docs/DECISIONS.md` D3. Turning the inverters off does not help:
+`0x0FD3` (AC output off) was tested live on all three inverters for
+10 minutes — the bleed continued unchanged (~178 W) and a +1500 W
+charge command flowed identically with AC "off", so the register has
+no observable effect on this unit (it echoes and reads back, but gates
+nothing). The bleed is the always-on housekeeping of the power
+electronics, not something a register can switch off.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
