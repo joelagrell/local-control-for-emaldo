@@ -115,3 +115,64 @@ disable `monitor`/`monitor-dog`; the bridge stays disabled either way.
 - The review checklist for the week is in the analysis plan (first real
   discharge/export events, bleed trend, hold engagement, plan accuracy);
   the boot flip is the only intended follow-up change.
+
+*Revisited same day: superseded by D6.*
+
+## D5 — con_power is not the bleed switch; Hold + arbitrage remains the mitigation (2026-12-01)
+
+**Context.** The sidecar MCU's `con_power` switch was the last software
+avenue for the ~170–210 W idle bleed after the 0x0FD3 AC-toggle test
+failed. The MCU link was believed dead; kernel-module RE plus a live
+retest with the port held open (`exec 8<>/dev/mcu1`, dead-man restore
+armed) showed the Din link alive and the write ACKed.
+
+**Decision.** Rule con_power out. Evidence from the live test: with
+`con_power=0` (a) the battery-side CAN bus went flexcan bus-off,
+(b) the three inverters stayed reachable and verified over Modbus,
+(c) the house meter stayed flat at ~560 W while the two remaining packs
+kept discharging ~1.6 A each. The switch gates pack-side comms/AUX
+power, not the converter housekeeping; the bleed continues unchanged.
+(It also knocked pack 3's contactor open — see `ISSUES.md` — which
+further discourages using it as a routine control.)
+
+**Consequences.**
+
+- No software switch for the bleed exists on this unit: 0x0FD3 (no-op),
+  con_power (comms power only), LTE/heat-film/house-load (ruled out
+  earlier). The bleed is a hardware constant of the power electronics.
+- `docs/DRIVER_OPERATION.md` "Housekeeping bleed" is updated; the
+  `policy.self_consumption_w` EMA + Hold intent (D3) remains the correct
+  mitigation.
+- Side-effect discovery kept for the future: `con_power=0` is a
+  battery-CAN kill switch. It has no current use in driver operation.
+
+## D6 — Driver is the boot default; emaldo-mode switches stacks (2026-12-01)
+
+**Context.** D4 kept the vendor stack as the boot default until a clean
+monitoring week. The day the monitoring started, the MCU-link work
+showed the driver is now the operational owner in practice, and every
+reboot silently flipping back to the vendor app (with its cloud logins
+and setpoint behaviour) is itself a risk — during the con_power test the
+first manual `systemctl start emaldo-local-driver` after a power event
+was a recurring footgun. The original caution (a broken driver owning
+the hardware at boot) is covered by the failsafe already in the driver
+unit (`--zero-setpoint` on pre-start/stop) and by the bootp recovery
+path, which does not depend on the module's software.
+
+**Decision.** Enable `emaldo-local-driver` at boot; disable
+`emaldo-local` (bridge), `monitor`, and `monitor-dog`. Install
+`/usr/local/bin/emaldo-mode` on the box with `driver` / `vendor` /
+`status` subcommands so the default can be flipped in one command,
+vendor mode still starting the bridge before the app so the module's
+login stays on the box. Verified by reboot: the driver comes up active
+from cold and logs `write max_power=0 … verified on 3 inverter(s)`.
+
+**Consequences.**
+
+- A power event no longer changes which stack owns the hardware; both
+  directions of the flip are one command and persist across reboots.
+- The bridge-first installer (`app/deploy/install.sh`) still enables
+  and starts the bridge as its final step; after a fresh install run
+  `emaldo-mode driver` to restore the default.
+- The vendor stack remains fully functional as the fallback: `emaldo-mode
+  vendor` restores exactly the D4-era boot state.

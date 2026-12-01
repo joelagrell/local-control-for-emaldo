@@ -2,6 +2,115 @@
 
 Dated entries, newest first.
 
+## 2026-12-01 (afternoon) — Physical power cycle: pack 3 reclosed, bleed not flowing (under observation), one probe-wedge incident
+
+- **Pack 3 contactor reclosed after the physical power cycle** (issue
+  closed; a module reboot alone had NOT sufficed). On reclose the pack
+  showed a sustained ~3 A discharge into its parallel siblings — the
+  expected equalization current for a ~150 mV higher pack joining the
+  string, tapering only as voltages converge (hours), visible with the
+  driver at `max_power=0`. Voltage drift confirmed the story (pack 3
+  53.27→52.99 V while packs 1–2 rose slightly). Documented in
+  `DRIVER_OPERATION.md` "The MCU link (sidecar)".
+- **The housekeeping bleed is not flowing since the power cycle**: all
+  three packs at 0 mA and `policy.self_consumption_w` EMA 0.0 for
+  30+ minutes, where the pre-test baseline was a constant ~1.1 A per
+  pack. If this holds it is a major finding — the bleed state appears
+  to be reset by a full power cycle. Under observation: the pack
+  watcher (`/root/pack3-watch.log`) now logs all three pack currents
+  every 10 min with the pre-2026-12-01 baseline in its header.
+- **Probe wedge incident:** running `--state-dump` while the driver
+  owned the serial ports wedged `/dev/ttyCH9344USB0` (second open of a
+  live CH9344 node), the driver's hot re-probe timed out and it dropped
+  to 2 inverters; `systemctl restart emaldo-local-driver` recovered all
+  3. Trap added to `DRIVER_OPERATION.md`: never open driver-owned
+  serial ports while the driver runs.
+
+## 2026-12-01 (midday) — Driver is the boot default; emaldo-mode switch script; driver holds the MCU open-gate itself
+
+- **Boot default flipped to the driver** (DECISIONS.md D6, superseding
+  D4 same-day): `emaldo-local-driver` enabled, `emaldo-local` /
+  `monitor` / `monitor-dog` disabled. Verified by reboot — the driver
+  comes up active from cold and logs `write max_power=0 … verified on
+  3 inverter(s)`; the vendor stack stays down. Rationale: the driver is
+  the day-to-day owner, and a reboot silently flipping to the vendor app
+  was itself the recurring footgun; recovery does not depend on the
+  module's software (bootp path).
+- **`/usr/local/bin/emaldo-mode driver|vendor|status`** on the box wraps
+  the manual stop-order dance (dog → app → bridge; bridge before app on
+  the way back) and flips the enabled state both ways. `install.sh` is
+  unchanged and still bridge-first — run `emaldo-mode driver` after a
+  fresh install (documented in D6 consequences).
+- **Cold-boot bug found and fixed in the driver:** with `mcu_protocol=
+  false` nothing held `/dev/mcu1` open, so the kernel mcu driver's
+  open-gate dropped every `inverter_N=1` re-assert (`no user open
+  driver` in dmesg, `warn [mcu] inverter switches: only 0/3 on` every
+  poll; it had only ever worked because a leaked test shell happened to
+  hold the port). The poll loop now keeps its own gate fd
+  (`mcu_gate` in `app/src/poll.rs`) whenever `inverter_switches` is on.
+  Deployed and verified: Din ACKs `mask = 188/189/190, status = 1`,
+  sysfs reads 1, warnings gone. Side effect: the kernel keepalive is now
+  always active while the driver runs.
+- Pack 3 contactor still open after the module reboot (0 mA, floating
+  ~170 mV high); the pack-3 watcher was re-armed
+  (`/root/pack3-watch.sh`). Pre-existing, unrelated: the armv7
+  **test-profile** build fails in `src/bridge/actuate.rs` (32-bit
+  `time_t` = `i32` vs `i64` at the `localtime_r` call); the release
+  cross-build and all 169 native tests pass.
+
+## 2026-12-01 (late morning) — MCU link autopsy: Din alive, Bmtp dead, con_power ruled out as the bleed switch
+
+Step 1+2 of the sidecar investigation, all live-verified on the unit
+(driver untouched throughout, house on grid):
+
+- **The MCU link is alive.** `mcu_driver.ko` owns UART2
+  (`serial@21e8000`, `fsl,lora-uart`, 115200 — no `ttymxc1` node;
+  `/dev/ttymxc2` is UART3 and also gets no Bmtp answers). The MCU
+  answers kernel-driver **Din** queries (0xF0/0xF1 frames, XOR
+  checksum): version, temperature, mode, IO status, and ACKs IO writes.
+  What is dead is the sidecar's **Bmtp application layer** (0x1000
+  timeouts on both `/dev/mcu1` and `/dev/ttymxc2`) — the likely reason
+  the vendor app always showed Solar 0 / Grid 0.
+- **The earlier "con_power unreachable" was the driver's open gate:**
+  sysfs show/store drop everything with `no user open driver` unless a
+  process holds `/dev/mcu1` open. With `exec 8<>/dev/mcu1` held,
+  `echo 0 > con_power` reaches the MCU and is ACKed
+  (`mask = 199, status = 0`). Documented in `DRIVER_OPERATION.md` "The
+  MCU link (sidecar)" with the full Din command map.
+- **`con_power` live test (dead-man armed twice, meter + CAN + Modbus
+  watched):** `con_power=0` drops the battery-side CAN bus (flexcan
+  bus-off at the i.MX6, all pack frames silent) and made **pack 3 open
+  its contactor** (still open afterwards — see `ISSUES.md`); the
+  inverters stayed reachable, the house meter stayed flat at ~560 W,
+  and the two remaining packs kept discharging ~1.6 A each. The switch
+  gates pack-side comms/AUX power, **not** the ~170 W converter bleed.
+  Closes the last software bleed avenue (DECISIONS.md D5).
+- **`mcu_rst` is inert on this unit:** the kernel driver pulses the
+  reset GPIO (35–500 ms) but Din answers continue uninterrupted and no
+  boot banner appears. The vendor keepalive auto-reset cannot revive a
+  crashed sidecar here either.
+- **The sidecar OTA artifact is a partial image.** `sidecar-1.0.4.bin`
+  (md5-matched to the vendor CDN, `min_version 1.0.3`) contains only
+  the first 36.6 KB: vector slots, a 28-entry function-pointer table at
+  `0x8a28` and the `main()` thread entry (`0x0800F20C`) all point to
+  code at `0x8F38..0xF525+` that is not in the file. The Bmtp server and
+  the `con_pwr`/`iot_pwr` implementations live in that missing region —
+  they cannot be statically RE'd from the distributable image.
+  Implication for custom firmware: any self-written image must be a
+  complete flash image, not an incremental prefix.
+- **Vendor `app.log` (8 months) contains no MCU/Bmtp logging at all** —
+  the UART link is invisible in vendor logs; nothing historical to
+  correlate.
+- **Update-path picture (Step 3 input):** UART3 (`/dev/ttymxc2`) is the
+  sidecar's second UART — the vendor `/root/bin/ota` CLI drives
+  sidecar/cabinet updates there (cloud-router `ww33_send` family), and
+  the sidecar's ymodem bootloader receiver lives behind it; UART2/Din
+  is the kernel driver's separate link. Step 3 is **not pursued**: with
+  `con_power` proven not to gate the bleed (D5), a scheduled-power-down
+  custom firmware cannot cut the housekeeping draw, and the flash risk
+  has no remote recovery (`mcu_rst` inert) — a brick needs physical
+  access and would take the module's own rail (`iot_pwr`) down with it.
+
 ## 2026-12-01 (night, cont.) — con_power is unreachable: the last bleed switch is dead
 
 The sidecar firmware (OTA type `sidecar` v1.0.4, RT-Thread) revealed

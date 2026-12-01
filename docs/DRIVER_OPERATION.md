@@ -25,6 +25,12 @@ then fight over the device.
 
 ## Switching to the driver
 
+    emaldo-mode driver
+
+(on the box; `/usr/local/bin/emaldo-mode` stops the vendor side in the
+right order, disables it at boot, and enables + starts the driver). The
+manual sequence it replaces:
+
     systemctl stop  monitor-dog      # must be first: Restart=always
     systemctl stop  monitor          # stops the vendor app
     systemctl stop  emaldo-local     # stops the bridge (ports 443, 1050/1051)
@@ -40,11 +46,19 @@ Verify:
 
 ## Switching back to the vendor stack
 
+    emaldo-mode vendor
+
+stops + disables the driver, then starts the bridge first (it holds the
+vendor REST/e2e ports so the app's first login stays on the box), then
+`monitor`, then `monitor-dog`. The manual sequence:
+
     systemctl stop  emaldo-local-driver
     systemctl reset-failed monitor
+    systemctl start emaldo-local     # bridge, before the app
     systemctl start monitor
     systemctl start monitor-dog
-    systemctl start emaldo-local     # bridge, if HA uses the REST/e2e path
+
+`emaldo-mode status` prints the enabled/active state of all four units.
 
 `monitor-dog` is a chain loader: it re-reads `monitor` each cycle, so starting
 `monitor` before `monitor-dog` avoids a race where the dog sees a dead chain.
@@ -63,11 +77,16 @@ but is a port conflict.
 
 ## Boot behaviour
 
-Enabled at boot: `emaldo-access`, `emaldo-local`, `monitor`, `monitor-dog`.
-`emaldo-local-driver` is **not** enabled, so a reboot returns to the vendor
-stack. That is the safe default: the vendor app controls the inverter unless a
-person explicitly hands over. The rationale and the condition for revisiting
-it are in `docs/DECISIONS.md` D4.
+Enabled at boot: `emaldo-access`, `emaldo-local-driver`. The vendor
+stack (`emaldo-local`, `monitor`, `monitor-dog`) is disabled; a reboot
+keeps the driver in control. Flipping the default is `emaldo-mode
+driver|vendor` on the box. This supersedes the earlier vendor-first
+default (`DECISIONS.md` D4, revisited in D6): the driver has been the
+day-to-day owner since 2026-12-01 and the boot path was verified by
+reboot (the driver comes up active and re-asserts
+`write max_power=0 … verified on 3 inverter(s)` from cold). Recovery if
+the driver ever wedges at boot: the box stays reachable via the bootp
+path regardless of which stack owns the hardware.
 
 ## Configuration the driver needs
 
@@ -159,16 +178,99 @@ see `docs/DECISIONS.md` D3. Turning the inverters off does not help:
 10 minutes — the bleed continued unchanged (~178 W) and a +1500 W
 charge command flowed identically with AC "off", so the register has
 no observable effect on this unit (it echoes and reads back, but gates
-nothing). The sidecar's converter-power switch (`con_power` sysfs) is
-equally unreachable: writes return success but never take effect
-because the MCU link is dead on this unit. The bleed is the always-on
-housekeeping of the power electronics, not something a register can
-switch off.
+nothing). The sidecar's converter-power switch (`con_power` sysfs) was
+long thought unreachable because the MCU link was "dead"; the link is
+alive at the Din level and `con_power` has been tested live with a
+dead-man restore. The switch works, but it gates the battery-CAN-side
+power, **not** the bleed: with `con_power=0` the house meter stays flat
+at ~560 W while the remaining packs keep discharging ~1.6 A each. The
+bleed is the always-on housekeeping of the power electronics, not
+something a register or the sidecar can switch off.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
 port(s)`, snapshot and write events are readable there without the web
 login.
+
+## The MCU link (sidecar)
+
+The housekeeping MCU (sidecar, STM32F1-class RT-Thread, firmware 1.0.4)
+is reached on live through the **kernel module `mcu_driver.ko`**, which
+claims **UART2** (`serial@21e8000`, alias `serial1`, compatible
+`fsl,lora-uart`) — there is no `/dev/ttymxc1` node. `/dev/ttymxc2` is
+UART3 (the vendor app's default `--mcu` path); nothing answers Bmtp
+there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
+115200`). The module exposes `/dev/mcu1` (raw byte device) plus
+`/sys/class/mcu/mcu1/*` attributes. RE'd from `/root/bin/mcu_driver.ko`
+(symbols intact):
+
+- **Din protocol** (not Bmtp): frames of type `0xF0`/`0xF1` with a
+  length, payload, 16-bit length echo and an XOR checksum
+  (`Din_data_packing`, `STR_Calcxor`). Query commands: `Din_get_version`,
+  `Din_get_temperature`, `Din_get_mcu_mode`, `Din_get_status`,
+  `Din_get_IO_status`. IO set: `Din_set_io(cmd, value)` where **cmd
+  `0xC7` (199) = con_power**; the IO-status report prints
+  `mask = N, status = X` in dmesg for each bit (masks 188–204 seen:
+  188–191 status group, 198/199/204 power group).
+- **The open gate.** Every sysfs show/store first checks a
+  userspace-open counter; without a process holding `/dev/mcu1` open,
+  writes are dropped and dmesg logs `no user open driver`. This — not a
+  dead link — is why the earlier `echo 0 > con_power` "succeeded" but
+  never took effect. For manual access: `exec 8<>/dev/mcu1` first.
+  The driver holds its own gate fd (`mcu_gate` in `app/src/poll.rs`)
+  whenever `inverter_switches` is on and `mcu_protocol` is off — a
+  cold boot with nothing else opening the port used to leave its
+  `inverter_N=1` re-asserts dropped until this was added.
+- **Reads are filtered.** The RX path parses Din response frames for its
+  own sysfs cache and does **not** deliver them to readers of
+  `/dev/mcu1` (and blocking reads are never woken — use non-blocking
+  reads if probing). Only non-Din bytes — i.e. a real Bmtp response —
+  would reach userspace. The vendor app's Bmtp write path is raw
+  passthrough, so Bmtp could in principle work; it just gets no answers.
+- **Keepalive.** While the port is open, an RX-timeout keepalive sends
+  Din temperature/mode queries and, after ~100 silent cycles, queues a
+  reset ("keep live failed mcu rst" → `mcu_rst`). With the driver
+  running, its gate fd keeps this keepalive active (it can revive a
+  crashed MCU); with the whole stack stopped, nothing does.
+- **`mcu_rst`** pulses a GPIO (`rst-gpio` in the DT node) high for
+  35–500 ms. On this unit the pulse has **no observable effect** (Din
+  answers continue through it; no boot banner). Treat it as inert.
+- **`con_power` semantics (live-tested, dead-man armed):**
+  writes are ACKed by the MCU (`mask = 199, status = 0/1`), but
+  `con_power=0` drops the whole battery-side CAN bus (flexcan bus-off),
+  while the inverters stay reachable over Modbus and the house meter
+  stays flat — it gates pack-side comms/AUX power, not the converter
+  bleed. It also made pack 3 open its contactor; the BAK BMS did not
+  reclose it on its own (not on module reboot either) but a full
+  physical power cycle did. On reclose the high-SOC pack shows a
+  sustained multi-amp equalization current into its parallel siblings
+  (~3 A at ~150 mV difference) that tapers only as the voltages
+  converge — hours, not seconds — and is visible with the driver at
+  `max_power=0`; it is normal, not a fault.
+- **OTA path.** Two channels exist: the kernel module embeds a full
+  **ymodem sender** (`ymodem_send`, `ymodem_updata`) over the Din UART,
+  plus `Din_updata_mode` / `Din_poweroff` commands; and the vendor
+  `/root/bin/ota` CLI drives the sidecar/cabinet update over
+  **`/dev/ttymxc2`** (cloud-router `ww33_send` request family) — UART3
+  is the sidecar's second UART (vendor Bmtp + ymodem bootloader live
+  there; UART2/Din is the kernel driver's link). The sidecar firmware
+  carries a ymodem receiver (`ota_task`, `FLASHStatus`) so the MCU
+  itself writes the received image to flash. Untested on live.
+  ⚠ Recovery risk: a failed flash has **no remote recovery** — `mcu_rst`
+  is inert on this unit, so the bootloader cannot be re-entered from
+  Linux; a bricked sidecar also controls `iot_pwr` (the module's own
+  rail). Flashing anything requires a physical-access recovery plan.
+  For the original goal this is moot: `con_power` does not gate the
+  bleed (see `DECISIONS.md` D5), so a custom "scheduled power-down"
+  firmware cannot reduce the housekeeping draw.
+
+The sidecar firmware (`sidecar-1.0.4.bin`, md5-matched to the vendor
+CDN) is itself only the **first 36.6 KB of the real image**: its
+vector table and const tables reference code up to `0x0800F525+`
+(`main()` thread entry at `0x0800F20C`), i.e. ~25 KB of the firmware
+(including the Bmtp server and the `con_pwr`/`iot_pwr` implementations)
+is not in the artifact. The manifest's `min_version 1.0.3` marks it an
+incremental image over whatever the chip already holds.
 
 ## Decisions and traps (why the operation looks like this)
 
@@ -182,10 +284,24 @@ login.
   is kept only if it answers Modbus. The liveness probe is FC03
   `0x0FD8 x6` — a single-register FC03 is refused by the framing quirk
   (`REGISTERS.md`), and a probe of `0x1012` is meaningless over RTU (it
-  is an MCU Bmtp command, not a register).
-- **`mcu_protocol` stays false on live.** The MCU link carries no
-  inverter telemetry on this unit; enabling it only logs a
-  connect/timeout pair every few seconds.
+  is an MCU Bmtp command, not a register). While the driver owns the
+  ports, do NOT run anything else that opens them (`--state-dump`,
+  `--rs485-probe`, an external Modbus tool): a second open of a live
+  CH9344 node wedges the port, the driver's hot re-probe then times out
+  and drops the inverter to "silent serial nodes ignored" — seen live
+  as 3→2 inverters after a `--state-dump`, recovered by restarting the
+  driver.
+- **`mcu_protocol` stays false on live.** The sidecar's Bmtp app layer
+  is silent (0x1000 timeouts on both `/dev/mcu1` and `/dev/ttymxc2`)
+  while its Din IO layer answers at 115200; enabling it only logs a
+  connect/timeout pair every few seconds. See "The MCU link (sidecar)"
+  above for the full picture and the open-gate trap.
+- **Never write MCU sysfs without an opener:** `exec 8<>/dev/mcu1`
+  first, or the write is dropped with `no user open driver`. (The
+  driver keeps its own opener; this rule is for shells and probes.)
+- **`con_power=0` drops the battery CAN bus** (pack-side comms/AUX
+  rail) and can open a pack contactor; it does not affect the inverter
+  bleed. Always arm a dead-man restore and watch flexcan state.
 - **Live observation without the web login:** telemetry events go to
   stderr (`/root/emaldo-local/driver-stderr.log`), and `--can-probe` /
   `--can-poll` coexist with the running service on SocketCAN. A raw

@@ -342,20 +342,39 @@ ports.
 
 ### Live result on the MCU link
 
+The link is **not dead**. The MCU is alive and answers kernel-driver
+"Din" queries on UART2 at 115200; what is dead is the sidecar's **Bmtp
+application layer**, plus an operational trap that made the link look
+dead. Full Din protocol detail and the trap list are in
+[DRIVER_OPERATION.md](DRIVER_OPERATION.md) "The MCU link (sidecar)".
+Summary:
+
+- The mcu link on live is **UART2** (`serial@21e8000`, alias `serial1`,
+  compatible `fsl,lora-uart`) claimed by `mcu_driver.ko` — there is no
+  `ttymxc1` node. `/dev/ttymxc2` is UART3, the vendor app's default
+  `--mcu` path; Bmtp polls there get **no answers either** (tested with
+  `--mcu-probe --mcu-port /dev/ttymxc2`).
+- **Bmtp timeouts persist on both ports** (`mcu command 0x1000: timeout`
+  from `--mcu-probe` on `/dev/mcu1` and on `/dev/ttymxc2`). The
+  sidecar's Din IO layer responds (status/version/IO queries) while its
+  Bmtp server (in the firmware region beyond the shipped OTA artifact)
+  is silent — hung task or never reachable on this unit's link.
+- Sysfs writes (`con_power` etc.) are silently dropped unless a process
+  holds `/dev/mcu1` open (dmesg: `no user open driver`). All earlier
+  "unreachable" tests wrote without an opener; with `exec 8<>/dev/mcu1`
+  held, writes reach the MCU and are ACKed.
+- `mcu_rst` (GPIO pulse via the kernel driver) has **no observable
+  effect** on this unit: Din answers continue uninterrupted through the
+  pulse; no boot banner appears on the UART. The vendor's keepalive
+  auto-reset fails the same way.
+- The kernel driver consumes Din response frames itself (they never
+  reach readers of `/dev/mcu1`); only non-Din bytes (i.e. a Bmtp
+  response, if one ever came) are delivered to userspace.
+
 - `/dev/mcu1` has the write quirk: `write()` returns the driver's packet
   size (20) for a 12-byte Bmtp frame; `std::io::Write::write_all` panics.
   The driver uses a single-write loop that tolerates this (fixed in
-  `driver/src/serial.rs`).
-- With the vendor app stopped (`systemctl stop monitor-dog.service
-  monitor.service; pkill -x app`), the driver sent the read set and read
-  continuously. **No bytes arrived** — not even for the driver's own
-  open-time DIN version/status queries. An `mcu_rst` pulse (the vendor
-  recovery path) and a 3 s boot wait did not change that. The MCU sysfs
-  stayed `1 1 1`; `mcu_mode=release_app`.
-- The vendor app's own display at the same time showed **Solar 0 / Grid 0 /
-  Battery 2.6 kW / SOC 70 %**. The housekeeping MCU link does not carry
-  inverter telemetry on this unit; the inverter is reached over Modbus RTU
-  on the CH9344 ports instead.
+  `app/src/mcu.rs`).
 - Consequence: the MCU read set is implemented and bench-validated, but
   `hardware.mcu_protocol` stays **false** on live. The live read paths are
   the CAN/BMS bus and the b-sensor/meter.
@@ -391,7 +410,7 @@ layout/pclntab).
 | `--inv-bst-ac-addr` | `/dev/ttyCH9344USB7` | BST AC unit |
 | `--b-sensor-addr` | `/dev/ttyCH9344USB1` | B-sensor (grid CT/meter) |
 | `--ev-addr` | `/dev/ttyCH9344USB4` | EV charger |
-| `--mcu` | `/dev/ttymxc2` | housekeeping MCU (`/dev/mcu1`, `/sys/class/mcu/mcu1/*`) |
+| `--mcu` | `/dev/ttymxc2` | vendor default; on live nothing answers there. The real sidecar link is `/dev/mcu1` via `mcu_driver.ko` on UART2 (`serial@21e8000`, 115200, Din protocol) — see DRIVER_OPERATION.md "The MCU link (sidecar)" |
 | `--read-inv-data-quantity` | `0` | overrides the INVT read length (0 = use 0x61) |
 | `--support-battery-type` | `bst,emd,bak` | battery protocols the resolver will accept |
 | `--inv-battery-charging-voltage` | `56000` | written to INVT 0x3107 (mV) |

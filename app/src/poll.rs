@@ -37,6 +37,11 @@ pub struct Poller {
     /// enabled too (service mode): the MCU is polled once per bus tick
     /// instead of owning the poll thread.
     mcu: Mutex<Option<crate::mcu_proto::Client>>,
+    /// The kernel mcu driver drops every sysfs store with "no user open
+    /// driver" unless the device node is held open. In driver mode nothing
+    /// else opens it (the Bmtp client does, but only in mcu_protocol mode),
+    /// so hold this gate fd whenever we assert the inverter switches.
+    mcu_gate: Mutex<Option<std::fs::File>>,
     /// Set once the MCU poll loop has been given its own thread.
     mcu_started: std::sync::atomic::AtomicBool,
 }
@@ -50,6 +55,7 @@ impl Poller {
             bus,
             cmd_tx: tx,
             mcu: Mutex::new(None),
+            mcu_gate: Mutex::new(None),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
         });
         let p2 = p.clone();
@@ -319,6 +325,28 @@ impl Poller {
 
     fn poll_mcu(&self) {
         let cfg = self.cfg.get();
+        if cfg.hardware.inverter_switches && !cfg.hardware.mcu_protocol {
+            let base = std::path::Path::new(&cfg.hardware.mcu_sysfs);
+            let mut gate = self.mcu_gate.lock().unwrap();
+            if !base.is_dir() {
+                *gate = None;
+            } else if gate.is_none() {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&cfg.hardware.mcu_port)
+                {
+                    Ok(f) => *gate = Some(f),
+                    Err(e) => self.telem.add_event(
+                        "warn",
+                        "mcu",
+                        format!("gate open {}: {e}", cfg.hardware.mcu_port),
+                    ),
+                }
+            }
+        } else {
+            self.mcu_gate.lock().unwrap().take();
+        }
         let mut m = mcu::read_mcu(&cfg.hardware.mcu_sysfs);
         if cfg.hardware.inverter_switches && m.present {
             // Keep the three inverter outputs switched on (vendor app does
