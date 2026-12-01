@@ -146,7 +146,10 @@ The power electronics (three inverters, BMS, module) draw ~170–210 W
 from the battery around the clock at setpoint 0 (~5 kWh/day) — measured
 from CAN at idle, and the reason the battery sags whenever nothing is
 scheduled. It is not register-controllable: the HiSolar writable set
-0x0FD3..0x0FF6 has no sleep/standby. The policy engine tracks the bleed
+0x0FD3..0x0FF6 has no sleep/standby. Battery heating is ruled out as a
+contributor: the unit lives in a heated garage (pack temps 15–27 °C),
+so the heat films never run and no cold-weather capacity derating
+applies to planning. The policy engine tracks the bleed
 as an EMA (`policy.self_consumption_w`, overridable via
 `policy.optimizer.self_consumption_w`), and the optimizer's `Hold`
 intent buys it from the grid in slots priced below cheapest/η (and in

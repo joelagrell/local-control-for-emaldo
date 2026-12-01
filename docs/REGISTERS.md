@@ -135,8 +135,10 @@ one phase drove pack currents −1 A → **+10…+12 A**; `−1500` → −6…�
 restores verified. The register applies with ~1 s delay after the FC16
 echo. The `0x0FD8 x16` span reads (intermittently on first try — retry):
 `[0, 3600, 560, 3600, 0, 3000, 0, 10003, 1, 0, 0, 0, 0, 0, 0, 1000]`.
-The three ports are phases of one M3P3 system on one battery bank, and
-the bank discharges only up to house load because grid export is off.
+The three ports are phases of one M3P3 system on one battery bank.
+An early reading of the discharge test as "the bank discharges only up
+to house load because grid export is off" was wrong — the 0x0FDD cap
+was blocking discharge (see "Export / selling" below).
 
 **Charge cap (live-verified):** `0x0FDD` is a **signed hard cap** on battery
 power — the inverter clamps flow to the cap's direction and magnitude, so it
@@ -144,7 +146,7 @@ must mirror the setpoint's sign. `0x0FD8=+1500` with `0x0FDD=0` leaves
 battery current at −1.0 A on every port — charging is blocked. A single FC16
 with `0x0FD8=1500` AND `0x0FDD=3000` on the same port drives **+25.3 A /
 1.36 kW** into the bank (b-sensor 504→2021 W, CAN battery +1.22 kW,
-register echo `0x0FB1`→1500). Discharge is symmetric (live 2026-12-01):
+register echo `0x0FB1`→1500). Discharge is symmetric (live-verified):
 `0x0FD8=−3000` with `0x0FDD=+3000` produced **no discharge at all**; the
 same setpoint with `0x0FDD=−3000` **exported 2.66 kW** on the written phase
 (b-sensor phase A 310 W import → 2659 W export, phase voltage 232.8→235.4 V,
@@ -155,7 +157,7 @@ the *written* port's DC side — gauge registers on the other two ports barely
 move (only bank voltage rises), so register experiments must sample the same
 port they write.
 
-**Export / selling (live-verified 2026-12-01):** there is **no anti-reflux
+**Export / selling (live-verified):** there is **no anti-reflux
 lock** on this unit. The vendor binary has no HiSolar anti-reflux register
 (`inverterbus.SetAntiRefluxSettings` returns "To be implemented"; the INVT
 driver's anti-reflux registers do not apply); the vendor's M3P3 anti-reflux
@@ -171,6 +173,31 @@ Model string: `ToggleBoost` gates on the inverter model starting with
 `HS_1_5` — the hisolar driver reads a model string from the block (the
 `parseSlowFromCache` 'H' check). Our unit is `PC1-BAK15-HS10`, so the
 `HS_1_5` boost write and the `HS_2_0` ×10 rescales both do not apply.
+
+## Undocumented 0x1000..0x10FF region (live sweep)
+
+A read-only FC03 sweep of one inverter (16-register blocks, 0x0E00..0x1100)
+found the register space answers at 0x0FA0..0x0FFF (the known map) **and**
+at 0x1000..0x10FF — a region the vendor binary never references. Contents
+(read from inverter A; semantics unknown):
+
+| block | reads like |
+|---|---|
+| 0x1000..0x100F | config: 500, 5000, 30, **3600** (the max-power clamp), 2650, 1840, 1725, 515, 475, 6000, 20, 6000, 20, 8300 |
+| 0x1010..0x101F | battery: **531** (53.1 V), −9, 2840, 4499, 150, 2, 1500, **5050/5300** (V×100 limits), 5, 4980, 2 |
+| 0x1020..0x103F | power thresholds (6800, 1000, 2520, 2650, 2875, 2790), 30s, 1840, 1035/1100/1050; more 30s, 300/100/200/3000 |
+| 0x1040..0x105F | voltage curves: 2530/1950, **4750..5600** (charge), **4400..4750** (discharge cutoffs), 140/240, 20, 5 |
+| 0x1060..0x10CF | all zero |
+| 0x10D0..0x10DF | repeated struct ×2: 259, 8192, 0, 1, 800 |
+| 0x10E0..0x10FF | calibration/serial-looking data |
+
+Nothing in it is documented anywhere (vendor binary, community, OEM).
+It is the inverter's parameter space — the kind of region that in other
+inverters holds grid-code and standby settings — but identifying any
+register means write-and-observe experiments on live config, which is
+**not** safe to do remotely (a wrong write can trip grid-code settings
+or the inverter itself). Reads are safe; the region is recorded here for
+a future controlled session with physical access.
 
 ## INVT (other models — reference only)
 

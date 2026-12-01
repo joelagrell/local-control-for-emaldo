@@ -2,6 +2,28 @@
 
 Dated entries, newest first.
 
+## 2026-12-01 (night) — inverter firmware hunt: OTA types mapped, undocumented 0x1000 register region found
+
+Chasing the sleep-mode question into the vendor's OTA channel (live
+`get-latest-ver-url` with the module reg JWT, battery untouched):
+
+- The `inverter` OTA image for PC1-BAK15-HS10 (V115, open CDN) **is**
+  genuine inverter firmware — a 71 KB Cortex-M4F power-stage DSP image.
+  It does NOT contain the 0x0FA0 register map (no register constants in
+  any encoding): the Modbus map lives in the inverter's comms processor,
+  whose firmware is not distributed via OTA. The sleep-register question
+  cannot be settled from distributable firmware.
+- Two more OTA types discovered and captured: `cabinet` v1.1.11 (CAN/BMS
+  bridge) and `sidecar` v1.0.4 (housekeeping MCU, matches sysfs
+  mcu_version). Both speak Bmtp; no register map either. Images in
+  `emaldo-capture/firmware/ota/`.
+- Read-only FC03 sweep of the inverter found an **undocumented
+  0x1000..0x10FF register region** (config space: power limits, battery
+  voltage curves, grid thresholds) — recorded in REGISTERS.md. No
+  documented sleep register; write-probing it is unsafe remotely.
+- Vendor API still answers OTA queries (module reg JWT from the
+  November capture); `iot` and `inverter` types also still served.
+
 ## 2026-12-01 (evening) — 0x0FD3 "AC off" is a no-op on this unit; the bleed is not switchable
 
 Tested whether the ~170–210 W housekeeping bleed can be switched off by
