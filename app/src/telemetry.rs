@@ -23,6 +23,14 @@ pub struct PowerReading {
     /// readings are kept.
     #[serde(default)]
     pub derived: bool,
+    /// Who produced this value: "mcu" (inverter/MCU power path), "meter"
+    /// (b-sensor mirror), "sim". The meter only mirrors into `grid` while no
+    /// fresher MCU/inverter reading exists (meter.rs).
+    #[serde(default)]
+    pub source: String,
+    /// When `source` last wrote this value (UNIX s; 0 = never).
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -71,6 +79,10 @@ pub struct PolicyInfo {
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,
     pub reason: String,
+    /// Measured housekeeping bleed (W the battery loses at setpoint 0,
+    /// EMA). Feeds the optimizer's hold decisions; see policy.rs.
+    #[serde(default)]
+    pub self_consumption_w: f64,
     /// Cost-aware plan (present when mode = "optimize").
     pub plan: crate::optimizer::Plan,
 }
@@ -238,6 +250,13 @@ pub fn derive_load(st: &mut State) {
         return;
     }
     let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    // Sanity: the balance can only go this wrong when one input is stale or
+    // misdecoded (a frozen grid value plus an 8 kW charge spike produced
+    // -7.6 kW "load" live). Keep the previous value instead of publishing
+    // nonsense; the next consistent update recomputes.
+    if !(-2000.0..=50000.0).contains(&inv) {
+        return;
+    }
     st.load.net_w = inv;
     st.load.derived = true;
 }

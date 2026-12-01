@@ -56,6 +56,8 @@ pub fn state_from_bridge(b: &Bridge) -> Option<telemetry::State> {
         import_w: grid_w.max(0.0),
         export_w: (-grid_w).max(0.0),
         derived: false,
+        source: "e2e".into(),
+        updated_at: now,
     };
     st.pv = PvState {
         power_w: solar_w,
@@ -66,6 +68,8 @@ pub fn state_from_bridge(b: &Bridge) -> Option<telemetry::State> {
         import_w: load_w.max(0.0),
         export_w: 0.0,
         derived: false,
+        source: "e2e".into(),
+        updated_at: crate::telemetry::now_unix(),
     };
     st.battery = BatteryState {
         power_w: battery_w,

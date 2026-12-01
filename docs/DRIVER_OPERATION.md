@@ -66,7 +66,8 @@ but is a port conflict.
 Enabled at boot: `emaldo-access`, `emaldo-local`, `monitor`, `monitor-dog`.
 `emaldo-local-driver` is **not** enabled, so a reboot returns to the vendor
 stack. That is the safe default: the vendor app controls the inverter unless a
-person explicitly hands over.
+person explicitly hands over. The rationale and the condition for revisiting
+it are in `docs/DECISIONS.md` D4.
 
 ## Configuration the driver needs
 
@@ -117,15 +118,43 @@ optimizer's setpoint drives `0x0FD8 max_power` (signed watts, + = charge)
 through the FC16 setpoint block on all three inverters
 (`written+verified` in `state/writes.log`), and the **battery physically
 follows**: `mode=charge` (+3000 W) produced **+44/+47/+57 A** pack
-currents; `mode=discharge` (−3000 W) reversed them (settling at house
-load — grid export is off); `mode=optimize` returns them to idle.
-(`0x0FDD` is a hard charge cap — see `REGISTERS.md`.) What is still
+currents; `mode=discharge` (−3000 W) reversed them; `mode=optimize`
+returns them to idle. (`0x0FDD` is a signed hard cap that must mirror
+the setpoint's sign — see `REGISTERS.md`. Discharge setpoints
+physically discharge, and excess over house load exports at the meter —
+live-verified at 2.66 kW on one phase.) What is still
 open: the MQTT command handlers (`set_mode`, `set_charge_limit`), which
 reach the same validated write path but have not yet been exercised
 against hardware. Because the inverter **latches** the setpoint register,
 a stopped driver must not leave a live command behind: the unit runs
 `emaldo-local --zero-setpoint` as `ExecStopPost=` (between crash
 restarts too) and `ExecStartPre=`, verified live on all three inverters.
+
+**Setpoints are system watts, split per phase.** The FC16
+fan-out writes the same value to every phase inverter, so the bank
+delivers *phases × register value*. Policy setpoints go through
+`Controller::request_system` and are divided by the attached phase count
+(journal: "N W/phase x 3"); `charge_limit_w`/`discharge_limit_w` mean
+whole-bank watts. Raw `write_register` keeps per-register semantics.
+An unchanged setpoint is re-sent only every `control.keepalive_secs`
+(default 300), and the optimizer plan is recomputed per 15-min slot /
+input change instead of every policy tick.
+
+## Housekeeping bleed
+
+The power electronics (three inverters, BMS, module) draw ~170–210 W
+from the battery around the clock at setpoint 0 (~5 kWh/day) — measured
+from CAN at idle, and the reason the battery sags whenever nothing is
+scheduled. It is not register-controllable: the HiSolar writable set
+0x0FD3..0x0FF6 has no sleep/standby. The policy engine tracks the bleed
+as an EMA (`policy.self_consumption_w`, overridable via
+`policy.optimizer.self_consumption_w`), and the optimizer's `Hold`
+intent buys it from the grid in slots priced below cheapest/η (and in
+PV-surplus slots) instead of round-tripping it through the battery —
+see `docs/DECISIONS.md` D3. Whether `0x0FD3` (AC output off) stops the
+bleed is untested — do not try it before the house-feed topology is
+confirmed: if the house is fed through the inverter AC path, that test
+is a blackout.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

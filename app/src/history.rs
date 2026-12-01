@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// Rolling 48-hour history of the key energy signals, for the dashboard's
-// history chart. Samples are appended to `history.jsonl` (one JSON object per
-// 5-minute slot) and trimmed to 48 h. Cheap, append-only, crash-safe enough
-// (a torn last line is skipped on read).
+// Rolling history of the key energy signals, for the dashboard's history
+// chart and for offline analysis. Samples are appended to `history.jsonl`
+// (one JSON object per 5-minute slot) and trimmed to KEEP_SECS. Cheap,
+// append-only, crash-safe enough (a torn last line is skipped on read).
+// Retention is 8 days so a full week of driver behavior (charge/discharge
+// cycles, housekeeping bleed, hold slots) can be reviewed before tuning.
 
 use crate::telemetry::Store as TelemStore;
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const SAMPLE_SECS: u64 = 300; // 5 minutes
-pub const KEEP_SECS: i64 = 48 * 3600;
+pub const KEEP_SECS: i64 = 8 * 24 * 3600; // 8 days
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sample {
@@ -36,6 +38,10 @@ pub struct Sample {
     /// EV-gun load, W (0 while no gun answers).
     #[serde(default)]
     pub veh: f64,
+    /// Policy setpoint active at the time, W (+ = charge). Needed to tell
+    /// commanded flow apart from the housekeeping bleed in analysis.
+    #[serde(default)]
+    pub sp: f64,
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -116,6 +122,7 @@ pub fn start(dir: PathBuf, telem: Arc<TelemStore>) {
                     price: current_price(&telem),
                     keepon: st.keepon_w,
                     veh: st.vehicle_w,
+                    sp: st.policy.setpoint_w as f64,
                 };
                 append(&dir, &s);
             }
@@ -132,7 +139,7 @@ mod tests {
     fn append_dedup_trim_and_load() {
         let dir = std::env::temp_dir().join(format!("hist-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let mk = |t: i64, soc: f64| Sample { t, soc, bat: 0.0, grid: 0.0, pv: 0.0, load: 0.0, price: 0.0, keepon: 0.0, veh: 0.0 };
+        let mk = |t: i64, soc: f64| Sample { t, soc, bat: 0.0, grid: 0.0, pv: 0.0, load: 0.0, price: 0.0, keepon: 0.0, veh: 0.0, sp: 0.0 };
         append(&dir, &mk(1000, 10.0));
         append(&dir, &mk(1000, 20.0)); // same slot → replaced
         append(&dir, &mk(2000, 30.0));

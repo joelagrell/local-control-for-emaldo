@@ -53,7 +53,7 @@ it, and isolating the vendor (cloud + remote tunnel), with rollback, is in
 | `src/meter.rs` | b-sensor grid/load meter on `/dev/ttyCH9344USB1` + energy counters |
 | `src/prices.rs` | Nordpool day-ahead prices (keyless) + on-disk cache |
 | `src/solar.rs` | Open-Meteo PV forecast (own string model) |
-| `src/optimizer.rs` | deterministic cost-aware planner (prices × PV × SOC → 96×15-min slots) |
+| `src/optimizer.rs` | deterministic cost-aware planner (prices × PV × SOC → 96×15-min slots, plus `Hold` slots that buy the measured housekeeping bleed from the grid when cheap) |
 | `src/policy.rs` | policy engine (modes/reserve/limits/override/grid/watchdog) |
 | `src/control.rs` | write controller: gates, journal, snapshot/rollback (FC16 setpoints) |
 | `src/commands.rs` | shared REST/MQTT command dispatch |
@@ -164,6 +164,12 @@ example:
       "enabled": true,
       "mode": "optimize",               // auto | idle | charge | discharge | optimize
       "reserve_percent": 20,            // never discharge below this SOC
+      // charge_limit_w / discharge_limit_w are WHOLE-BANK watts; the
+      // controller splits them per phase inverter (3 phases -> /3).
+      "optimizer": {
+        "self_consumption_w": 0          // 0 = measure the housekeeping bleed
+                                         // live; >0 = fixed override (hold slots)
+      },
       "override_slots": []              // 96x15min, e2e semantics (PROTOCOL.md §8)
     }
   }

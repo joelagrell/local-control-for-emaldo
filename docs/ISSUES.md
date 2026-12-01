@@ -31,4 +31,5 @@ history lives in `CHANGES.md`.
 ## Notes
 - Load is derived when no direct reading exists: `load = PV + grid(net) −
   battery(+charge)` (`telemetry::derive_load`), recomputed on every CAN/grid
-  update so it never uses a stale battery value.
+  update so it never uses a stale battery value. Values outside
+  −2 kW..50 kW are rejected as stale-input artifacts.

@@ -382,6 +382,22 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
     })
 }
 
+/// Per-pack usable capacity in Wh. BAK record 4 (`full_charge`) is the
+/// pack capacity in 10 mAh units — the same unit family as the emd
+/// battery's 0x1008/0x1009 registers (docs/REGISTERS.md): ~9860 raw ≈
+/// 98.6 Ah ≈ 5.1 kWh at the ~52 V pack voltage, matching the 4938 Wh/pack
+/// the vendor reports. Treating the raw value as Wh overstated the bank
+/// 2x (29.6 kWh instead of ~15 kWh) and the optimizer planned discharge
+/// energy that does not exist.
+fn pack_capacity_wh(p: &CanBattery) -> f64 {
+    let v = if p.voltage_mv > 0 {
+        p.voltage_mv as f64 / 1000.0
+    } else {
+        51.2 // nominal: 16 cells x 3.2 V
+    };
+    p.full_charge as f64 * 0.01 * v
+}
+
 /// Aggregate the BAK packs into the driver's single battery bank. This is
 /// the live telemetry source until an inverter/MCU power path exists:
 /// SOC is capacity-weighted (as the vendor uses usable pack capacity),
@@ -392,13 +408,15 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
         return;
     }
     let n = packs.len() as f64;
-    let cap: u32 = packs.iter().map(|p| p.full_charge as u32).sum();
+    let caps: Vec<f64> = packs.iter().map(pack_capacity_wh).collect();
+    let cap: f64 = caps.iter().sum();
     let soc_sum: f64 = packs
         .iter()
-        .map(|p| p.soc_percent as f64 * p.full_charge as f64)
+        .zip(&caps)
+        .map(|(p, c)| p.soc_percent as f64 * c)
         .sum();
-    if cap > 0 {
-        b.soc_percent = soc_sum / cap as f64;
+    if cap > 0.0 {
+        b.soc_percent = soc_sum / cap;
     } else {
         b.soc_percent = packs.iter().map(|p| p.soc_percent as f64).sum::<f64>() / n;
     }
@@ -418,14 +436,12 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     b.soh_percent = soh;
     b.cycle_count = packs.iter().map(|p| p.discharges as u32).max().unwrap_or(0);
     b.modules = packs.len() as u32;
-    b.remaining_wh = if cap > 0 {
+    b.remaining_wh = if cap > 0.0 {
         soc_sum / 100.0
     } else {
-        packs.iter().map(|p| p.full_charge as f64).sum::<f64>()
-            * b.soc_percent
-            / 100.0
+        cap * b.soc_percent / 100.0
     };
-    b.capacity_wh = cap as f64;
+    b.capacity_wh = cap;
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -652,14 +668,15 @@ mod tests {
         ];
         let mut b = crate::telemetry::BatteryState::default();
         apply_bank(&mut b, &packs);
-        assert!((b.soc_percent - 65.98).abs() < 0.1, "soc {}", b.soc_percent);
+        assert!((b.soc_percent - 66.0).abs() < 0.1, "soc {}", b.soc_percent);
         assert!((b.voltage_v - 52.280).abs() < 0.01);
         assert!((b.current_a + 21.64).abs() < 0.01);
         assert!(b.power_w < -1000.0 && b.power_w > -1300.0, "p {}", b.power_w);
         assert!((b.temp_c - 15.0).abs() < 0.01);
         assert_eq!(b.modules, 3);
-        assert!((b.capacity_wh - 29592.0).abs() < 1.0);
-        assert!((b.remaining_wh - 19521.0).abs() < 15.0);
+        // 10 mAh units x measured pack voltage: ~5.15 kWh per pack.
+        assert!((b.capacity_wh - 15471.0).abs() < 20.0, "cap {}", b.capacity_wh);
+        assert!((b.remaining_wh - 10210.0).abs() < 20.0, "rem {}", b.remaining_wh);
     }
 
     #[test]

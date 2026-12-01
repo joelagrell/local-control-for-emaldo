@@ -52,6 +52,14 @@ impl Engine {
     fn run(&self) {
         let mut last_sent: Option<i32> = None;
         let mut ticks_since_send: u32 = u32::MAX;
+        // Measured housekeeping bleed (W the battery loses at setpoint 0),
+        // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
+        let mut bleed_ema: f64 = 0.0;
+        // Replan cache: the plan is recomputed only when its inputs move
+        // (slot boundary, new prices/forecast, SOC drift, config change),
+        // not on every 5 s tick — the per-tick recompute used to rewrite a
+        // slightly different setpoint every 30 s.
+        let mut plan_cache: Option<(PlanKey, crate::optimizer::Plan)> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -75,7 +83,21 @@ impl Engine {
                     self.act.apply(0, "watchdog: stale telemetry");
                 }
                 self.update_policy_state("watchdog", 0);
+                plan_cache = None;
                 continue;
+            }
+
+            // Bleed measurement: while our confirmed setpoint is 0, whatever
+            // the battery loses is the power electronics' own housekeeping.
+            if last_sent == Some(0) && st.battery.modules > 0 {
+                let bleed = -st.battery.power_w;
+                if (-50.0..1500.0).contains(&bleed) {
+                    bleed_ema = if bleed_ema <= 0.0 {
+                        bleed
+                    } else {
+                        bleed_ema * 0.95 + bleed * 0.05
+                    };
+                }
             }
 
             let setpoint_w;
@@ -86,13 +108,24 @@ impl Engine {
                 if st.battery.modules == 0 && st.battery.capacity_wh == 0.0 {
                     self.update_policy_state("warming up: no battery data yet", 0);
                     last_sent = None;
+                    plan_cache = None;
                     continue;
                 }
-                let (w, r, plan) = compute_optimized(&cfg, &st);
+                let key = PlanKey::new(&cfg, &st, now);
+                let plan = match &plan_cache {
+                    Some((k, p)) if *k == key => p.clone(),
+                    _ => {
+                        let (_, _, p) = compute_optimized(&cfg, &st);
+                        plan_cache = Some((key, p.clone()));
+                        p
+                    }
+                };
+                let (w, r) = current_action(&plan, &cfg, &st);
                 setpoint_w = w;
                 reason = r;
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
+                plan_cache = None;
                 let (w, r) = compute_setpoint(&cfg, &st);
                 setpoint_w = w;
                 reason = r;
@@ -102,6 +135,7 @@ impl Engine {
                 s.policy.mode = cfg.mode.clone();
                 s.policy.setpoint_w = setpoint_w;
                 s.policy.reason = reason.clone();
+                s.policy.self_consumption_w = bleed_ema;
                 s.control.writes_enabled = cs.writes_enabled;
                 s.control.write_count = cs.write_count;
                 s.control.last_result = cs.last_result.clone();
@@ -112,13 +146,14 @@ impl Engine {
                 continue;
             }
             let reg = setpoint_w;
-            // Send on change; refresh every ~30 s as a keepalive; and
-            // retry every ~10 s while writes are enabled but the last
+            // Send on change; refresh every keepalive_secs as a keepalive;
+            // and retry every ~10 s while writes are enabled but the last
             // attempt has not been verified (rate-limited, bus reconnect,
             // or externally changed hardware).
             let verified = cs.confirmed_w == Some(reg);
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
-            if last_sent != Some(reg) || ticks_since_send >= 6 || retry {
+            let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
+            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
                 last_sent = Some(reg);
                 ticks_since_send = 0;
                 self.act.apply(reg, &reason);
@@ -132,6 +167,58 @@ impl Engine {
             s.policy.setpoint_w = setpoint;
         });
     }
+}
+
+/// Cache key for the optimizer plan: replan only when an input that can
+/// change the plan has moved. SOC is bucketed to 2 % so normal drift inside
+/// a slot does not churn the setpoint; the per-tick reserve clamp in
+/// `current_action` still protects the floor between replans.
+#[derive(Clone, Copy, PartialEq)]
+struct PlanKey {
+    slot: i64,
+    prices_at: u64,
+    solar_at: u64,
+    soc_bucket: i32,
+    charge_limit_w: i32,
+    discharge_limit_w: i32,
+    reserve_milli: i32,
+}
+
+impl PlanKey {
+    fn new(cfg: &crate::config::PolicyConfig, st: &crate::telemetry::State, now: u64) -> PlanKey {
+        PlanKey {
+            slot: now as i64 / 900,
+            prices_at: st.prices.updated_at,
+            solar_at: st.solar.updated_at,
+            soc_bucket: (st.battery.soc_percent / 2.0) as i32,
+            charge_limit_w: cfg.charge_limit_w,
+            discharge_limit_w: cfg.discharge_limit_w,
+            reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
+        }
+    }
+}
+
+/// The cached plan's action for the current slot, with the reserve clamp
+/// applied fresh every tick (SOC may have crossed the floor since the plan
+/// was computed).
+fn current_action(
+    plan: &crate::optimizer::Plan,
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> (i32, String) {
+    let now = crate::telemetry::now_unix() as i64;
+    let cur = plan
+        .slots
+        .iter()
+        .find(|s| s.start <= now && s.start + 900 > now);
+    let mut w = match cur {
+        Some(s) => s.power_w as i32,
+        None => plan.now_power_w,
+    };
+    if w < 0 && st.battery.soc_percent <= policy.reserve_percent {
+        w = 0;
+    }
+    (w, plan.reason.clone())
 }
 
 /// Run the cost-aware optimizer and return (setpoint W, reason, plan).
@@ -196,6 +283,11 @@ pub fn compute_optimized(
         },
         round_trip_eff: o.round_trip_eff,
         min_spread: o.min_spread_eur_kwh,
+        self_consumption_w: if o.self_consumption_w > 0.0 {
+            o.self_consumption_w
+        } else {
+            st.policy.self_consumption_w
+        },
         now,
         slot_secs: 900,
     };

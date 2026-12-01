@@ -138,17 +138,34 @@ echo. The `0x0FD8 x16` span reads (intermittently on first try — retry):
 The three ports are phases of one M3P3 system on one battery bank, and
 the bank discharges only up to house load because grid export is off.
 
-**Charge cap (live-verified):** `0x0FDD` is a **hard cap**, not just an
-extra limit: `0x0FD8=+1500` with `0x0FDD=0` leaves battery current at
-−1.0 A on every port — charging is blocked. A single FC16 with
-`0x0FD8=1500` AND `0x0FDD=3000` on the same port drives **+25.3 A /
+**Charge cap (live-verified):** `0x0FDD` is a **signed hard cap** on battery
+power — the inverter clamps flow to the cap's direction and magnitude, so it
+must mirror the setpoint's sign. `0x0FD8=+1500` with `0x0FDD=0` leaves
+battery current at −1.0 A on every port — charging is blocked. A single FC16
+with `0x0FD8=1500` AND `0x0FDD=3000` on the same port drives **+25.3 A /
 1.36 kW** into the bank (b-sensor 504→2021 W, CAN battery +1.22 kW,
-register echo `0x0FB1`→1500). The driver's write paths raise 0x0FDD to
-the setpoint inside the same block (`bus::write_setpoint_all`,
-`control.rs` RMW). Charge current flows through the *written* port's DC
-side — gauge registers on the other two ports barely move (only bank
-voltage rises), so register experiments must sample the same port they
-write.
+register echo `0x0FB1`→1500). Discharge is symmetric (live 2026-12-01):
+`0x0FD8=−3000` with `0x0FDD=+3000` produced **no discharge at all**; the
+same setpoint with `0x0FDD=−3000` **exported 2.66 kW** on the written phase
+(b-sensor phase A 310 W import → 2659 W export, phase voltage 232.8→235.4 V,
+~16 s hold, block restored after). The driver's write paths therefore set
+0x0FDD = setpoint inside the same FC16 block on every setpoint write
+(`bus::write_setpoint_all`, `control.rs` RMW). Charge current flows through
+the *written* port's DC side — gauge registers on the other two ports barely
+move (only bank voltage rises), so register experiments must sample the same
+port they write.
+
+**Export / selling (live-verified 2026-12-01):** there is **no anti-reflux
+lock** on this unit. The vendor binary has no HiSolar anti-reflux register
+(`inverterbus.SetAntiRefluxSettings` returns "To be implemented"; the INVT
+driver's anti-reflux registers do not apply); the vendor's M3P3 anti-reflux
+is a software loop in `psyche` that simply never commands discharge beyond
+house load, and its selling modes (`fullEffortLoadAndSell`, manual selling)
+use the ordinary 0x0FD8/0x0FDD path with bigger discharge targets. The
+"bank discharges only up to house load" seen in earlier windows was the
+0x0FDD cap (0 or positive) blocking discharge — not export protection.
+With the cap mirrored, a discharge setpoint larger than house load exports
+the excess at the meter.
 
 Model string: `ToggleBoost` gates on the inverter model starting with
 `HS_1_5` — the hisolar driver reads a model string from the block (the
@@ -188,7 +205,7 @@ hardware:
   | 1 | cell voltages | `len` words, mV |
   | 2 | current | `(30000 - raw) * 10` mA, + = charge |
   | 3 | SOC | `raw / 100` % |
-  | 4 | full charge | raw |
+  | 4 | full charge | capacity in **10 mAh** (same unit family as the emd battery's 0x1008/9): ~9860 raw ≈ 98.6 Ah ≈ 5.1 kWh/pack at ~52 V. NOT Wh — treating it as Wh overstates the bank 2x (29.6 vs ~15.5 kWh); `can.rs::pack_capacity_wh` converts via measured pack voltage |
   | 5 | 6 temperatures | low byte of each word: `deciK = (b-50)*10+2731` |
   | 6 | state/error flags | vendor `checkBatteryStateAndErr` |
   | 7 | discharge count | raw |

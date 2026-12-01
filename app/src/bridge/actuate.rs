@@ -120,6 +120,10 @@ pub fn slots_from_plan(
         let target = soc + delta_pct;
         out[i] = match slot.intent {
             Intent::Idle => IDLE,
+            // Hold (buy the housekeeping bleed from the grid) has no E2E
+            // override encoding — the table steers by target SOC, not by
+            // power. Idle is the closest: no SOC target change.
+            Intent::Hold => IDLE,
             Intent::SelfUse | Intent::Charge if slot.power_w.abs() < 1.0 => IDLE,
             Intent::SelfUse => NO_OVERRIDE,
             Intent::Charge => {

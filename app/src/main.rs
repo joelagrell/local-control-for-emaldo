@@ -680,6 +680,7 @@ fn main() {
             discharge_limit_w: if c.policy.discharge_limit_w > 0 { c.policy.discharge_limit_w as f64 } else { 3000.0 },
             round_trip_eff: o.round_trip_eff,
             min_spread: o.min_spread_eur_kwh,
+            self_consumption_w: o.self_consumption_w,
             now: timectl::now_unix() as i64,
             slot_secs: 900,
         };

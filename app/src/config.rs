@@ -283,6 +283,13 @@ pub struct OptimizerConfig {
     pub max_soc_percent: f64,
     /// Prefer using PV surplus to charge before grid.
     pub prefer_solar: bool,
+    /// Housekeeping bleed of the power electronics (W the battery loses at
+    /// setpoint 0). 0 = measure it live (EMA of -battery power at setpoint
+    /// 0, shown as policy.self_consumption_w); >0 = fixed override. The
+    /// optimizer uses it to buy the bleed directly from the grid in cheap
+    /// slots ("hold") instead of round-tripping it through the battery.
+    #[serde(default)]
+    pub self_consumption_w: f64,
 }
 
 impl Default for OptimizerConfig {
@@ -294,6 +301,7 @@ impl Default for OptimizerConfig {
             reserve_margin_percent: 3.0,
             max_soc_percent: 100.0,
             prefer_solar: true,
+            self_consumption_w: 0.0,
         }
     }
 }
@@ -337,6 +345,16 @@ pub struct ControlConfig {
     /// are slower than the bench fakes; 1500 ms is generous for 9600 baud.
     #[serde(default = "default_inverter_timeout_ms")]
     pub inverter_timeout_ms: u64,
+    /// Re-send the current setpoint this often as a keepalive even when
+    /// unchanged (the register latches, but an external writer could
+    /// change it). Was a fixed 30 s, which produced ~2900 writes/day and
+    /// ~1 MB/day of journal for no benefit.
+    #[serde(default = "default_keepalive_secs")]
+    pub keepalive_secs: u64,
+}
+
+fn default_keepalive_secs() -> u64 {
+    300
 }
 
 fn default_inverter_timeout_ms() -> u64 {
@@ -397,6 +415,7 @@ impl Default for ControlConfig {
             watchdog_secs: default_watchdog(),
             skip_noop_writes: true,
             inverter_timeout_ms: default_inverter_timeout_ms(),
+            keepalive_secs: default_keepalive_secs(),
         }
     }
 }

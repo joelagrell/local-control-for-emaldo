@@ -52,6 +52,8 @@ pub fn start(telem: Arc<TelemStore>) {
                     st.grid.net_w = grid;
                     st.grid.import_w = grid.max(0.0);
                     st.grid.export_w = (-grid).max(0.0);
+                    st.grid.source = "sim".into();
+                    st.grid.updated_at = crate::telemetry::now_unix();
                     if st.inverters.is_empty() {
                         st.inverters.push(InverterState {
                             index: 0,

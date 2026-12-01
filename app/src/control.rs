@@ -61,6 +61,11 @@ pub struct WriteRequest {
     pub value: i32,
     pub source: String, // "policy" | "api" | "rollback"
     pub reason: String,
+    /// True when `value` is a SYSTEM-wide wattage that must be split across
+    /// the phase inverters (the vendor writes the same per-phase value to
+    /// every inverter; three phases therefore deliver 3x the register
+    /// value). False = raw register semantics (api write_register).
+    pub system_watts: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +141,21 @@ impl Controller {
             value,
             source: source.into(),
             reason: reason.into(),
+            system_watts: false,
+        });
+    }
+
+    /// Enqueue a write whose value is a SYSTEM-wide wattage: with several
+    /// phase inverters attached the fan-out divides it per phase (live
+    /// 2026-11-30: a "3000 W" charge written to all three inverters pulled
+    /// ~8 kW — the register is per-phase, so the bank delivered 3x).
+    pub fn request_system(&self, register: u16, watts: i32, source: &str, reason: &str) {
+        let _ = self.tx.send(WriteRequest {
+            register,
+            value: watts,
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
         });
     }
 
@@ -186,12 +206,26 @@ impl Controller {
             return rec;
         };
         rec.name = spec.name.into();
-        // Gate 2: range.
-        if req.value < spec.min || req.value > spec.max {
-            rec.result = format!("rejected: out of range {}..{}", spec.min, spec.max);
+        // The HiSolar inverter rejects FC06 writes to the 0x0FD8..0x0FDD
+        // setpoint block (verified live); it accepts the vendor's FC16 block
+        // write. Registers inside it fan out to every phase inverter.
+        const BLK_START: u16 = 0x0FD8;
+        const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
+        let in_block = req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
+        let fanout = in_block && self.bus.len() > 1;
+        // Gate 2: range. A system-wide wattage is checked against the
+        // per-phase limit x phase count; the fan-out below divides it.
+        let phases = if fanout { self.bus.len() as i32 } else { 1 };
+        let (lo, hi) = if req.system_watts {
+            (spec.min.saturating_mul(phases), spec.max.saturating_mul(phases))
+        } else {
+            (spec.min, spec.max)
+        };
+        if req.value < lo || req.value > hi {
+            rec.result = format!("rejected: out of range {lo}..{hi}");
             self.telem.add_event("warn", "control", format!(
-                "rejected write {}={} ({}): out of range {}..{}",
-                spec.name, req.value, req.source, spec.min, spec.max));
+                "rejected write {}={} ({}): out of range {lo}..{hi}",
+                spec.name, req.value, req.source));
             return rec;
         }
         // Gate 3: rate limits.
@@ -224,21 +258,20 @@ impl Controller {
         // inverters answer slower than the bench fakes.
         let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.clamp(200, 10_000));
         let raw = (req.value as i64 & 0xFFFF) as u16;
-        // The HiSolar inverter rejects FC06 writes to the 0x0FD8..0x0FDD
-        // setpoint block (verified live); it accepts the vendor's FC16 block
-        // write. Use read-modify-write on that 6-register block for any
+        // Use read-modify-write on the 6-register setpoint block for any
         // register inside it, FC06 for everything else.
-        const BLK_START: u16 = 0x0FD8;
-        const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
-        let in_block = req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
-        if in_block && self.bus.len() > 1 {
+        if fanout {
             // Fan out the setpoint to every inverter (vendor does the same).
             // Each port is written and read back inside the same quiet
             // window under the bus lock; no separate read pass.
+            // A system-wide wattage is divided per phase first: the bank
+            // delivers phases x register value otherwise.
+            let per = if req.system_watts { req.value / phases } else { req.value };
+            let per_raw = (per as i64 & 0xFFFF) as u16;
             let results = {
                 crate::modbus::probe(&format!("write_setpoint_all enter ports={:?}", self.bus.port_indices()));
                 self.bus.write_setpoint_all(
-                slave, BLK_START, BLK_LEN, req.register, raw, timeout, cfg.control.skip_noop_writes)
+                slave, BLK_START, BLK_LEN, req.register, per_raw, timeout, cfg.control.skip_noop_writes)
             };
             let mut ok = 0;
             let mut fails = Vec::new();
@@ -255,8 +288,13 @@ impl Controller {
             }
             if fails.is_empty() {
                 rec.result = "written+verified".into();
+                let split = if req.system_watts {
+                    format!(" ({} W/phase x {phases})", per)
+                } else {
+                    String::new()
+                };
                 self.telem.add_event("info", "control", format!(
-                    "write {}={} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, req.source, req.reason));
+                    "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
             } else if ok > 0 {
                 rec.result = format!("partial: {ok} ok, {fails:?}");
                 self.telem.add_event("warn", "control", format!(
@@ -276,10 +314,11 @@ impl Controller {
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     vals[(req.register - BLK_START) as usize] = raw;
-                    // Same cap rule as bus::write_setpoint_all: a positive
-                    // 0x0FD8 setpoint needs 0x0FDD (idx 5) >= it, or the
-                    // inverter blocks charging entirely (0x0FDD=0 hard cap).
-                    if req.register == 0x0FD8 && (raw as i16) > 0 && (vals[5] as i16) < (raw as i16) {
+                    // Same signed-cap rule as bus::write_setpoint_all:
+                    // 0x0FDD (idx 5) must equal the setpoint — a positive
+                    // cap blocks discharge entirely, 0 blocks charging
+                    // (live-verified 2026-11-29 / 2026-12-01).
+                    if req.register == 0x0FD8 && vals[5] != raw {
                         vals[5] = raw;
                     }
                     self.bus.write_block(slave, BLK_START, &vals, timeout)
@@ -617,15 +656,18 @@ impl RegisterActuator {
 impl Actuator for RegisterActuator {
     fn apply(&self, watts: i32, reason: &str) {
         let scale = self.cfg.get().control.power_scale.max(1);
+        // Watts here are SYSTEM-wide; the controller divides per phase and
+        // applies the exact per-phase-count range check. Clamp only against
+        // absurd values so an i32::MAX bug cannot wrap the u16 cast.
         let reg = (watts / scale).clamp(
-            -crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
-            crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
+            -4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
+            4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
         );
         // Live-verified 2026-11-29: 0x0FD8 (SetMaximumPower, signed watts,
         // + = charge) is the register that actually steers battery flow;
         // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
-            .request(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
+            .request_system(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
     }
 
     fn status(&self) -> Applied {
@@ -680,9 +722,9 @@ mod tests {
         assert!(!s.writes_enabled);
         assert_eq!(s.confirmed_w, None);
 
-        // Absurd watts: clamped to the register's signed range, not wrapped.
+        // Absurd watts: clamped to the coarse safety range, not wrapped.
         act.apply(i32::MAX, "test: absurd");
-        let clamped = format!("\"value\":{}", crate::regs::hs_control::POWER_LIMIT_ABS_MAX);
+        let clamped = format!("\"value\":{}", 4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX);
         let journal = loop {
             let j = std::fs::read_to_string(dir.join("writes.log")).unwrap_or_default();
             if j.contains(&clamped) {

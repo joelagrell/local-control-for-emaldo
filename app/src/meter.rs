@@ -215,12 +215,21 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             import_kwh: c.import_wh / 1000.0,
             export_kwh: c.export_wh / 1000.0,
         };
-        // When the meter is the only source of grid power (inverter path
-        // silent), mirror it into the main grid view.
-        if st.grid.import_w == 0.0 && st.grid.export_w == 0.0 {
+        // Mirror the meter into the main grid view while no fresher
+        // MCU/inverter power reading exists. This used to be gated on
+        // "import == 0 && export == 0", which froze st.grid at the FIRST
+        // mirrored value forever — the optimizer then steered with
+        // hours-old grid/load data (live 2026-11-30: grid pinned at 545 W
+        // through an 8 kW charge). Source-aware instead: the MCU path
+        // wins only while it is actually delivering.
+        let mcu_fresh = st.grid.source == "mcu"
+            && r.at.saturating_sub(st.grid.updated_at) < 60;
+        if !mcu_fresh {
             st.grid.import_w = r.import_w as f64;
             st.grid.export_w = r.export_w as f64;
             st.grid.net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+            st.grid.source = "meter".into();
+            st.grid.updated_at = r.at;
         }
         crate::telemetry::derive_load(st);
     });

@@ -431,6 +431,8 @@ impl Poller {
                 s.grid.net_w = p.grid_w as f64;
                 s.grid.import_w = p.grid_w.max(0) as f64;
                 s.grid.export_w = (-p.grid_w).max(0) as f64;
+                s.grid.source = "mcu".into();
+                s.grid.updated_at = crate::telemetry::now_unix();
                 s.load.net_w = p.load_w as f64;
                 s.load.derived = false; // direct inverter reading
                 s.mcu

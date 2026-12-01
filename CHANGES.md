@@ -2,6 +2,92 @@
 
 Dated entries, newest first.
 
+## 2026-12-01 — driver: grid-telemetry freeze, 2x capacity, 3x setpoint fixes; hold intent; week-monitoring retention
+
+A 48 h live-data review (history.jsonl + CAN probe + writes.log) found the
+driver steering with wrong numbers on four axes; all fixes are deployed on
+the unit and live-verified unless noted.
+
+- **Grid telemetry froze after the first meter reading.** `meter.rs`
+  mirrored the b-sensor into `st.grid` only while import/export were both
+  0 — false forever after the first publish — so grid (and the derived
+  load, history, and the optimizer's load input) sat hours stale (grid
+  pinned at 545 W through an 8 kW charge). `PowerReading` now carries
+  `source`/`updated_at`; the meter mirrors whenever no fresh (<60 s)
+  MCU/inverter reading exists. Live: history grid tracks the meter again.
+- **Battery capacity read 2x high.** BAK record 4 (`full_charge`, ~9860)
+  is 10 mAh units (98.6 Ah ≈ 5.1 kWh/pack at ~52 V — the emd battery's
+  0x1008/9 unit family), not Wh; the bank read 29.6 kWh instead of ~15.5
+  kWh and the optimizer planned up to 17.25 kWh of discharge at 79 % SOC.
+  `can.rs::pack_capacity_wh` converts via measured pack voltage. Live: the
+  plan at SOC 54 % now budgets 5.25 kWh instead of 9.00.
+- **Power limits applied per phase, not system-wide.** The FC16 fan-out
+  wrote the configured wattage to each of the 3 phase inverters, so
+  `charge_limit_w=3000` pulled ~8 kW (live history: 8.1 kW charge events —
+  on a 16 A / 11 kW subscription). `WriteRequest.system_watts` +
+  `Controller::request_system`: policy setpoints are divided per phase
+  (journal shows "N W/phase x 3"); the range gate checks system watts
+  against per-phase limit x phase count. Raw `write_register` keeps
+  per-register semantics.
+- **Setpoint write churn.** The 30 s keepalive rewrote an unchanged
+  setpoint ~2900x/day (~1 MB/day journal). Now `control.keepalive_secs`
+  (default 300), write-on-change otherwise. Additionally the optimizer
+  plan is cached per slot (`PlanKey`: slot boundary, price/solar update,
+  2 % SOC bucket, limits) instead of recomputed — and re-written — every
+  5 s tick; the reserve clamp still applies per tick.
+- **Housekeeping bleed is now measured and planned around ("hold").** The
+  battery loses a measured ~170-210 W at setpoint 0 around the clock
+  (power-electronics housekeeping, ~5 kWh/day — the "constant drain" seen
+  with the vendor app too). The policy engine keeps an EMA of it
+  (`policy.self_consumption_w`, MQTT/web-visible;
+  `policy.optimizer.self_consumption_w` overrides). The optimizer's new
+  `Hold` intent buys that energy directly from the grid in slots priced
+  below cheapest/eta (and in PV-surplus slots) with a small positive
+  setpoint ≈ battery net 0, instead of round-tripping it through the
+  battery at ~0.9 efficiency.
+- **`derive_load` sanity clamp** (-2 kW..50 kW): a frozen grid plus a
+  charge spike produced −7.6 kW "load" samples; inconsistent balances now
+  keep the previous value.
+- **History retention 48 h → 8 days** and samples carry the active
+  setpoint (`sp`), so a full week of driver behavior can be reviewed
+  before the next tuning round.
+- **RE lead for sell-back** (recorded in ISSUES.md at the time, since
+  closed): the vendor binary's anti-reflux is a closed loop over the
+  b-sensor (`M3P3F4 ConfigureAntiReflux`), and `BatchSetPowers` can
+  *disable* anti-reflux — export may be unlockable; untested.
+
+## 2026-12-01 (later) — 0x0FDD is a SIGNED cap: discharge fixed, export unlocked
+
+Follow-up to the entry above, same day. The morning's RE + live window
+rewrote the export story:
+
+- **RE (vendor binary v2.35.5, pclntab + capstone):** the anti-reflux
+  strings belong to the INVT driver; the HiSolar/centralized bus
+  `SetAntiRefluxSettings` returns "To be implemented"; the M3P3
+  anti-reflux is a software loop in `psyche`
+  (`actAccordingToModePolicyM3P3F4`, b-sensor based), and every selling
+  mode (`fullEffortLoadAndSell`, manual selling) actuates through the
+  ordinary 0x0FD8/0x0FDD setpoint path. There is no anti-reflux register
+  to unlock on this unit.
+- **Live window (write-probe, vendor app stopped, block restored after):**
+  `0x0FD8=−3000` with `0x0FDD=+3000` → no discharge at all. Same setpoint
+  with `0x0FDD=−3000` → **2.66 kW export** on the written phase (b-sensor
+  phase A 310 W import → 2659 W export, voltage 232.8→235.4 V). So 0x0FDD
+  is a *signed* hard cap: it must mirror the setpoint's sign. The old
+  "discharge settles at house load — grid export is off" was this cap,
+  not export protection.
+- **Driver fix:** `bus::write_setpoint_all` and the `control.rs` RMW now
+  write 0x0FDD = setpoint on every setpoint write (both signs), instead
+  of only raising it for positive setpoints. Until now every discharge
+  the optimizer planned was silently capped to ~0 — the 48 h history has
+  not a single discharge sample beyond −400 W despite discharge plans;
+  the battery has effectively been charge-only since takeover.
+- Consequence: discharge slots now really discharge, and any discharge
+  beyond house load exports at raw spot — selling is now a policy
+  decision (price threshold, `grid_limit_w` as export clamp), not an
+  unlock. Docs: REGISTERS.md (signed cap + export section),
+  DRIVER_OPERATION.md corrected, ISSUES.md #3 closed and removed.
+
 ## 2026-11-29 — display: userspace UC8276 spidev backend (busy-gated); the fb0 path cannot do full refreshes
 
 The same-session follow-up to the entry below, with the full RE record now

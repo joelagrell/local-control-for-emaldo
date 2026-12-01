@@ -32,6 +32,10 @@ pub enum Intent {
     Charge,
     Discharge,
     SelfUse,
+    /// Buy the housekeeping bleed directly from the grid (small positive
+    /// setpoint ≈ battery net 0) instead of letting the battery drain and
+    /// replacing the energy later at round-trip loss. Used in cheap slots.
+    Hold,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -75,6 +79,12 @@ pub struct Inputs<'a> {
     pub discharge_limit_w: f64,
     pub round_trip_eff: f64,
     pub min_spread: f64,
+    /// Housekeeping bleed of the power electronics, W (measured live or
+    /// configured; 0 = unknown → no hold slots). The battery loses this
+    /// much at setpoint 0 no matter what; the only choice is whether the
+    /// grid pays it directly (hold) or the battery pays and is recharged
+    /// later at round-trip loss.
+    pub self_consumption_w: f64,
     pub now: i64,
     pub slot_secs: i64,
 }
@@ -217,9 +227,25 @@ pub fn plan(inp: &Inputs) -> Plan {
         charged += p * slot_h;
     }
 
-    // ---- 3. everything else: self-use (PV covers load, no grid import) ----
+    // ---- 3. everything else: hold the battery in cheap slots, self-use
+    // otherwise ----------------------------------------------------------
+    // The bleed (self_consumption_w) drains the battery in every slot no
+    // matter what. In a slot priced below cheapest/eta, buying that energy
+    // directly from the grid is cheaper than letting the battery pay it and
+    // recharging later at round-trip loss — so hold the battery at net ~0
+    // with a small positive setpoint. In expensive slots the battery pays
+    // (the energy is already stored); PV-surplus slots hold for free.
+    let bleed = inp.self_consumption_w.clamp(0.0, inp.charge_limit_w.max(0.0));
+    let hold_bar = cheapest / eta;
     for s in slots.iter_mut() {
-        if s.intent == Intent::Idle {
+        if s.intent != Intent::Idle {
+            continue;
+        }
+        let surplus = inp.pv.len() > 0 && s.pv_w > inp.load_w;
+        if bleed > 0.0 && (surplus || s.price <= hold_bar) {
+            s.intent = Intent::Hold;
+            s.power_w = bleed;
+        } else {
             s.intent = if s.pv_w > 0.0 { Intent::SelfUse } else { Intent::Idle };
         }
     }
@@ -239,10 +265,12 @@ pub fn plan(inp: &Inputs) -> Plan {
         .map(|s| (s.price - median) * (-s.power_w) * slot_h / 1000.0)
         .sum();
     let reason = format!(
-        "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh",
+        "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh, hold {}x{:.0}W",
         inp.soc, floor, cap, slots.len(), charged / 1000.0,
         slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| -s.power_w * slot_h).sum::<f64>() / 1000.0,
-        discharge_bar
+        discharge_bar,
+        slots.iter().filter(|s| s.intent == Intent::Hold).count(),
+        bleed,
     );
     Plan {
         slots,
@@ -284,6 +312,7 @@ mod tests {
             discharge_limit_w: 3000.0,
             round_trip_eff: 0.9,
             min_spread: 0.03,
+            self_consumption_w: 0.0,
             now,
             slot_secs: 900,
         }
@@ -358,10 +387,38 @@ mod tests {
             discharge_limit_w: 1000.0,
             round_trip_eff: 0.9,
             min_spread: 0.03,
+            self_consumption_w: 0.0,
             now: 0,
             slot_secs: 900,
         };
         let p = plan(&inp);
         assert_eq!(p.now_power_w, 0);
+    }
+
+    #[test]
+    fn cheap_slots_hold_the_bleed() {
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.self_consumption_w = 200.0;
+        let p = plan(&inp);
+        // Cheapest slots (0.10 EUR, first 8h) must hold at +200 W, not idle.
+        let holds: Vec<_> = p.slots.iter().filter(|s| s.intent == Intent::Hold).collect();
+        assert!(!holds.is_empty(), "no hold slots: {}", p.reason);
+        assert!(holds.iter().all(|s| (s.power_w - 200.0).abs() < 1.0));
+        assert!(holds.iter().all(|s| s.price <= 0.10 / 0.9 + 1e-9));
+        // Expensive slots (0.30) must NOT hold: the battery pays the bleed.
+        assert!(!p.slots.iter().any(|s| s.intent == Intent::Hold && s.price > 0.20));
+        // A hold slot active now yields a small positive setpoint.
+        let now_slot = p.slots.iter().find(|s| s.start <= now && s.start + 900 > now).unwrap();
+        if now_slot.intent == Intent::Hold {
+            assert!(p.now_power_w > 0 && p.now_power_w <= 200);
+        }
+    }
+
+    #[test]
+    fn no_bleed_no_hold() {
+        let now = 1_000_000;
+        let p = plan(&base(now)); // self_consumption_w = 0
+        assert!(!p.slots.iter().any(|s| s.intent == Intent::Hold));
     }
 }
