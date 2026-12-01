@@ -255,7 +255,7 @@ poll cycle; values are raw — semantics of the flags still vendor-specific):
 |---|---|---|---|
 | `inverter_0..2` | `1` each | rw | all three read 1 |
 | `mcu_status` | `1 1 1` | rw | three space-separated flags |
-| `con_power` | `1` | rw | |
+| `con_power` | `1` | rw | writes return success but the value never changes — the kernel driver forwards to the sidecar over the MCU link, which is silent on this unit (dmesg: "no user open driver"). The sidecar firmware (OTA type `sidecar`, v1.0.4, RT-Thread) has the matching `con_pwr_power_on/off` handlers, so the function exists but is unreachable |
 | `temperature` | `-999.00` | r | -999 = unpopulated sensor |
 | `hardware_version` | `2` | r | |
 | `mcu_version` | `1.0.4` | r | |

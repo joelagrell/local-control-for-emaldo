@@ -2,6 +2,20 @@
 
 Dated entries, newest first.
 
+## 2026-12-01 (night, cont.) — con_power is unreachable: the last bleed switch is dead
+
+The sidecar firmware (OTA type `sidecar` v1.0.4, RT-Thread) revealed
+`con_pwr_power_on/off` handlers — converter power, exposed to Linux as
+`/sys/class/mcu/mcu1/con_power` (rw). Live test with a dead-man restore
+armed: `echo 0 > con_power` returns success but the value stays 1, the
+bleed (~178 W) and meter are unchanged, and dmesg shows the mcu_driver
+reporting "no user open driver". The write path forwards to the sidecar
+over the MCU link, which is silent on this unit — the function exists
+in firmware but is unreachable. This closes the last software avenue
+for switching the bleed: 0x0FD3 (no-op), LTE modem (not the cause),
+heat films (heated garage), con_power (dead link). The bleed is a
+hardware constant; Hold + arbitrage remains the mitigation.
+
 ## 2026-12-01 (night) — inverter firmware hunt: OTA types mapped, undocumented 0x1000 register region found
 
 Chasing the sleep-mode question into the vendor's OTA channel (live

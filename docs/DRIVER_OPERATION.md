@@ -159,8 +159,11 @@ see `docs/DECISIONS.md` D3. Turning the inverters off does not help:
 10 minutes — the bleed continued unchanged (~178 W) and a +1500 W
 charge command flowed identically with AC "off", so the register has
 no observable effect on this unit (it echoes and reads back, but gates
-nothing). The bleed is the always-on housekeeping of the power
-electronics, not something a register can switch off.
+nothing). The sidecar's converter-power switch (`con_power` sysfs) is
+equally unreachable: writes return success but never take effect
+because the MCU link is dead on this unit. The bleed is the always-on
+housekeeping of the power electronics, not something a register can
+switch off.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
