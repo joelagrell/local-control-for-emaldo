@@ -105,16 +105,50 @@ impl WebServer {
                             Err(_) => return,
                         }
                     }
-                    self.serve(&mut tls_stream);
+                    self.serve(&mut tls_stream, true);
                 }
                 Err(_) => {}
             }
         } else {
-            self.serve(&mut stream);
+            self.serve(&mut stream, false);
         }
     }
 
-    fn serve<S: Read + Write>(&self, stream: &mut S) {
+    /// Plain-HTTP listener for LAN use (`web.http_listen_addr`). Always
+    /// enforces the loopback/`lan_cidrs` boundary, whatever `lan_only`
+    /// says: a credential-carrying page without TLS stays on the LAN.
+    pub fn start_http(self: &Arc<Self>, addr: &str) -> Result<(), String> {
+        let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("web-http".into())
+            .spawn(move || loop {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let web = me.cfg.get().web.clone();
+                        if !crate::bridge::config::lan_allowed(&web.lan_cidrs, peer.ip()) {
+                            me.telem.add_event("warn", "web", format!("http: refused {peer}: outside lan_cidrs"));
+                            drop(stream);
+                            continue;
+                        }
+                        let me = me.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.set_nodelay(true);
+                            let mut s = stream;
+                            me.serve(&mut s, false);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// `secure` = the connection is TLS; it only controls the cookie's
+    /// `Secure` attribute (browsers refuse Secure cookies over HTTP).
+    fn serve<S: Read + Write>(&self, stream: &mut S, secure: bool) {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.is_empty() {
@@ -185,7 +219,7 @@ impl WebServer {
                 });
                 let _ = respond_json(stream, 200, &body);
             }
-            ("POST", "/api/v1/login") => self.handle_login(stream, &body),
+            ("POST", "/api/v1/login") => self.handle_login(stream, &body, secure),
             ("POST", "/api/v1/setup") => self.handle_setup(stream, &body),
             ("GET", "/api/v1/status") => {
                 if !self.check_auth(stream, &headers) {
@@ -299,7 +333,7 @@ impl WebServer {
                 }
                 self.handle_password(stream, &body);
             }
-            ("POST", "/api/v1/logout") => self.handle_logout(stream, &headers),
+            ("POST", "/api/v1/logout") => self.handle_logout(stream, &headers, secure),
             _ => {
                 let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#);
             }
@@ -415,7 +449,7 @@ impl WebServer {
         }
     }
 
-    fn handle_login(&self, stream: &mut impl Write, body: &[u8]) {
+    fn handle_login(&self, stream: &mut impl Write, body: &[u8], secure: bool) {
         let req: serde_json::Value = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(_) => {
@@ -437,8 +471,9 @@ impl WebServer {
             .unwrap()
             .insert(tok.clone(), Instant::now() + Duration::from_secs(30 * 24 * 3600));
         let body = format!(r#"{{"token":"{tok}"}}"#);
+        let sec = if secure { "; Secure" } else { "" };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: emaldo_sid={tok}; Path=/; HttpOnly; SameSite=Strict; Secure\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: emaldo_sid={tok}; Path=/; HttpOnly; SameSite=Strict{sec}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -488,7 +523,7 @@ impl WebServer {
     }
 
     /// Drop the caller's session (best effort; returns 200 regardless).
-    fn handle_logout(&self, stream: &mut impl Write, headers: &HashMap<String, String>) {
+    fn handle_logout(&self, stream: &mut impl Write, headers: &HashMap<String, String>, secure: bool) {
         let mut tok = String::new();
         if let Some(a) = headers.get("authorization") {
             tok = a.trim_start_matches("Bearer ").to_string();
@@ -505,7 +540,8 @@ impl WebServer {
         if !tok.is_empty() {
             self.sessions.lock().unwrap().remove(&tok);
         }
-        let resp = "HTTP/1.1 200 OK\r\nSet-Cookie: emaldo_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let sec = if secure { "; Secure" } else { "" };
+        let resp = format!("HTTP/1.1 200 OK\r\nSet-Cookie: emaldo_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{sec}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}");
         let _ = stream.write_all(resp.as_bytes());
     }
 

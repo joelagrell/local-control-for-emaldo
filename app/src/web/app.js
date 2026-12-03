@@ -133,12 +133,15 @@ function show(which) {
 
 function applyRolePanes() {
   document.querySelectorAll("[data-pane]").forEach((e) => {
+    // Nav buttons carry data-pane as a tab identifier, not a role marker;
+    // their visibility is decided below.
+    if (e.matches("nav button")) return;
     e.hidden = e.dataset.pane !== ROLE;
   });
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
-    // The plan and schedule/status panes exist in both roles; only the
+    // The history/plan/settings/system panes exist in both roles; only the
     // bridge-only tabs go away.
-    if (b.dataset.tab === "schedule" || b.dataset.tab === "logs") b.hidden = ROLE !== "bridge";
+    b.hidden = (b.dataset.tab === "schedule" || b.dataset.tab === "logs") && ROLE !== "bridge";
   });
 }
 

@@ -48,6 +48,13 @@ pub struct WebConfig {
     /// LAN-only by deployment; the server binds exactly this address.
     #[serde(default = "default_listen")]
     pub listen_addr: String,
+    /// Optional plain-HTTP listener for LAN use (e.g. "0.0.0.0:8080";
+    /// empty = off). Unlike `listen_addr` this one ALWAYS refuses peers
+    /// outside loopback/`lan_cidrs`, whatever `lan_only` says — a
+    /// credential-carrying page without TLS has no business leaving the
+    /// LAN. Note: service workers (PWA install) require the HTTPS port.
+    #[serde(default)]
+    pub http_listen_addr: String,
     /// PEM paths. Empty = generate a self-signed cert on first start and
     /// persist it next to the config file (web-cert.pem / web-key.pem).
     #[serde(default)]
@@ -681,6 +688,7 @@ impl Default for WebConfig {
     fn default() -> Self {
         WebConfig {
             listen_addr: default_listen(),
+            http_listen_addr: String::new(),
             lan_only: true,
             lan_cidrs: default_lan_cidrs(),
             tls_cert: String::new(),

@@ -2,6 +2,31 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (night) — Web UI: LAN HTTP port, `--reset-web-password`, nav fix; manual screenshots taken
+
+- **Plain-HTTP listener for the LAN** (`web.http_listen_addr`, e.g.
+  `0.0.0.0:8080`; empty = off, the default). Same app and API as the TLS
+  port, but without the self-signed-certificate warning. The HTTP
+  listener always refuses peers outside loopback/`lan_cidrs`, whatever
+  `lan_only` says — a credential-carrying page without TLS stays on the
+  LAN. The session cookie's `Secure` attribute is now emitted only on
+  TLS connections (browsers refuse Secure cookies over HTTP). Enabled on
+  the battery as `http://192.168.50.185:8080`.
+- **Password reset**: `--reset-web-password` clears the stored admin
+  hash/salt so the web UI offers first-run setup again (run with the
+  service stopped — a running driver would overwrite the file from
+  memory). Needed after the stored hash turned out not to match any
+  known password; procedure documented in the user manual.
+- **Nav fix**: `applyRolePanes` treated the nav buttons' `data-pane`
+  (a tab identifier) as a role marker and hid every tab except Overview
+  in both roles. Nav buttons are now exempt from the role filter; only
+  the bridge-only tabs (Schedule, Logs) hide in driver mode.
+- **User manual screenshots**: all six taken against the live driver
+  role via the browser (1280×900) and committed under
+  `docs/manual/images/`; the Schedule section was reworked into a
+  System-tab section (Schedule/Logs are bridge-only tabs) and the
+  manual documents the HTTP port and the password reset.
+
 ## 2026-12-03 (evening) — Three ISSUES.md items fixed: charge-MOS auto-recovery, MQTT commands, bleed-aware planning
 
 All three code-fixable open issues are resolved, tested (175 unit

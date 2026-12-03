@@ -147,7 +147,9 @@ example:
       "ha_discovery": true
     },
 
-    "web": { "listen_addr": "0.0.0.0:4443" },   // same port in both roles
+    "web": { "listen_addr": "0.0.0.0:4443",     // same port in both roles
+             "http_listen_addr": "" },          // optional plain-HTTP port for the LAN
+                                                // (always refuses non-LAN peers; "" = off)
 
     "hardware": {
       "simulate": false,                // synthetic telemetry; never on a real install

@@ -9,12 +9,16 @@ The web app runs on the battery unit itself and is reachable from the home
 network at:
 
 ```
-https://<battery-address>:4443
+http://<battery-address>:8080     plain HTTP, LAN only — no certificate warning
+https://<battery-address>:4443    HTTPS (self-signed certificate)
 ```
 
-The certificate is self-signed, so the browser shows a one-time warning —
-accept it and continue. The app also works as a phone "app": use the
-browser's *Add to home screen*.
+Both serve the same app. The HTTP port only accepts connections from the
+LAN (loopback and the configured `lan_cidrs`), so it is the convenient
+default at home. Use the HTTPS port if you want to install the app to a
+phone home screen (service workers require HTTPS) or if you have imported
+the certificate into your devices; its certificate is self-signed, so the
+browser shows a one-time warning there.
 
 ![Login screen](images/login.png)
 
@@ -107,17 +111,7 @@ electricity price on one timeline. This is the place to verify that the
 night looked the way the plan said it would — e.g. charging during the
 cheap hours and the SOC rising accordingly.
 
-## 6. Schedule tab
-
-![Schedule tab](images/schedule.png)
-
-A fixed day schedule of 96 quarter-hour slots that overrides the mode
-(for example: force idle during specific hours). Each slot is one of:
-no override, idle, *charge to N %*, or *discharge to N %*. Leave the table
-empty unless you have a specific reason — the optimizer already plans
-per-quarter-hour.
-
-## 7. Settings tab
+## 6. Settings tab
 
 ![Settings tab](images/settings.png)
 
@@ -138,6 +132,21 @@ The settings you are likely to touch:
   - *Optimizer: max charge to SOC (%)* — upper charge target.
 - **MQTT / Home Assistant** — broker address and credentials (§8).
 - **Password** — change the admin password.
+
+## 7. System tab
+
+![System tab](images/system.png)
+
+Which role the box runs (driver = this software owns the hardware;
+bridge = the vendor app owns it), the raw configuration, and the
+**Events** log — price fetches, plan changes, every write to the
+hardware, and warnings all show up here. This is the first place to look
+when something seems off.
+
+When the box runs the bridge role instead, two extra tabs appear:
+**Schedule** (a fixed 96-slot day plan that overrides the mode) and
+**Logs** (the raw log file). In driver mode the optimizer plans
+per-quarter-hour anyway, so a fixed schedule is rarely needed.
 
 ## 8. Home Assistant
 
@@ -173,9 +182,25 @@ within about a minute — watch `battery/charge_blocked` (MQTT) or the
 Events log. Details: [Charge path: the BAK charge MOS](../DRIVER_OPERATION.md).
 
 **Where are the logs?**
-The **Logs** tab shows events (price fetches, plan changes, writes to the
-hardware, warnings) and the raw log. On the box itself:
+The **Events** card on the System tab shows price fetches, plan changes,
+writes to the hardware and warnings. On the box itself:
 `/root/emaldo-local/driver-stderr.log`.
+
+**I forgot the web password — how do I reset it?**
+Over SSH on the battery (the reset needs shell access; there is
+deliberately no way to do it from the web):
+
+```
+systemctl stop emaldo-local-driver
+/root/emaldo-local/emaldo-local --config /root/emaldo-local/config.json --reset-web-password
+systemctl start emaldo-local-driver
+```
+
+The stored password is cleared and the web app offers the first-run
+setup screen again on the next visit, where you set a new one (min 10
+characters). Stop the service first: a running driver holds the config
+in memory and a later save would undo the reset. Your MQTT/prices/PV
+settings survive — only the password is cleared.
 
 **"no price data" in the reason line.**
 Transient after a restart, or the price feed is unreachable; the last good

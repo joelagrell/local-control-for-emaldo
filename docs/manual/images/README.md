@@ -1,24 +1,24 @@
-# Screenshot checklist for the user manual
+# Screenshots for the user manual
 
-Drop PNG files with these exact names into this folder; the manual
-(`../README.md`) already references them. Capture from a desktop browser
-at roughly 1280 px width unless noted.
+The manual (`../README.md`) references the PNG files in this folder.
+Captured at 1280×900 against the live driver role. To refresh one, log
+into the web app, open the matching tab and capture the viewport with the
+same file name.
 
-| file | what to capture |
+| file | what it shows |
 |---|---|
 | `login.png` | The login screen (logged out state). |
-| `overview.png` | Overview tab: realtime power-flow diagram + Battery/Power/Today/Connectivity cards. |
-| `plan.png` | Plan tab: planner chart with a day of prices visible and the reason line underneath. |
-| `history.png` | History tab: the 48 h chart showing a night with charging (SOC rising in cheap hours). |
-| `schedule.png` | Schedule tab: the 96-slot day schedule table. |
-| `settings.png` | Settings tab: the Battery / hardware section (Reserve, Absolute min SOC, optimizer fields). |
+| `overview.png` | Overview tab: realtime power-flow diagram + Battery/Power/Today cards. |
+| `plan.png` | Plan tab: policy & control card, reason line, 48 h price chart with the plan bars. |
+| `history.png` | History tab: the 48 h chart (SOC, grid, PV, load). |
+| `settings.png` | Settings tab: MQTT, Prices, PV array, Battery / hardware (Reserve, Absolute min SOC, optimizer). |
+| `system.png` | System tab: role, configuration, Events log. |
 
-Tips:
+Tips for re-capturing:
 
-- Log in first; the tabs are across the top.
-- Best moments to capture `plan.png`/`history.png` are after a cheap
-  night, when the chart shows real charge slots and a rising SOC.
-- Crop out anything you consider private (the app shows no credentials,
-  but the header shows the device name).
+- The bridge role adds the Schedule and Logs tabs; the manual describes
+  the driver role, so shots are taken with the driver running.
+- Best moments for `plan.png`/`history.png` are after a cheap night, when
+  the chart shows real charge slots and a rising SOC.
 - Keep files reasonably small (PNG, < 500 KB each) — they are served by
   GitHub Pages and rendered inline in the manual.

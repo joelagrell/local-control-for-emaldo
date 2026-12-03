@@ -209,6 +209,7 @@ fn main() {
     let mut plan_probe_soc: Option<f64> = None;
     let mut write_probe: Option<i32> = None;
     let mut zero_setpoint = false;
+    let mut reset_web_password = false;
     let mut switches_probe = false;
     let args: Vec<String> = std::env::args().collect();
     // `emaldo-local driver …` is equivalent to the bare driver invocation.
@@ -298,6 +299,7 @@ fn main() {
                 }
             }
             "--zero-setpoint" => zero_setpoint = true,
+            "--reset-web-password" => reset_web_password = true,
             "--plan-probe" => {
                 plan_probe_soc = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(50.0));
                 if args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).is_some() {
@@ -322,7 +324,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       emaldo-local --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)"
+                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       emaldo-local --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)\n       emaldo-local [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
             }
@@ -337,6 +339,30 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if reset_web_password {
+        // Forgotten admin password: clear the stored hash so the web UI
+        // offers first-run setup again. Run with the service STOPPED —
+        // a running driver holds the config in memory and a later save
+        // would undo the reset.
+        let mut c = store.get();
+        if c.admin.password_hash.is_empty() {
+            println!("reset-web-password: no password is set (setup already pending)");
+            return;
+        }
+        c.admin.password_hash.clear();
+        c.admin.password_salt.clear();
+        match store.save(&c) {
+            Ok(()) => println!(
+                "reset-web-password: cleared. Start the service and open the web UI to set a new password (first-run setup)."
+            ),
+            Err(e) => {
+                eprintln!("reset-web-password: save failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // Runtime-only overrides (not persisted).
     if mcu_port.is_some() || can_iface.is_some() {
         let mut c = store.get();
@@ -1251,6 +1277,13 @@ fn main() {
     if let Err(e) = server.start(&cfg0.web.listen_addr) {
         eprintln!("web: {e}");
         std::process::exit(1);
+    }
+    if !cfg0.web.http_listen_addr.is_empty() {
+        if let Err(e) = server.start_http(&cfg0.web.http_listen_addr) {
+            eprintln!("web http: {e}");
+        } else {
+            eprintln!("web: plain HTTP (LAN only) on {}", cfg0.web.http_listen_addr);
+        }
     }
 
     if store.get().admin.password_hash.is_empty() {
