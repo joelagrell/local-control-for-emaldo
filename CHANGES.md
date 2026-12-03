@@ -2,7 +2,7 @@
 
 Dated entries, newest first.
 
-## 2026-12-03 (evening) — Vendor low-power mode found: per-inverter MCU power switches
+## 2026-12-03 (evening) — Vendor low-power mode found and live-verified: the bleed is the inverters
 
 - Chasing the low-energy question through the OTA binaries paid off: the
   module's Go firmware (identical in iot v2.35.3 and v2.35.7) contains a
@@ -14,15 +14,26 @@ Dated entries, newest first.
 - The actuation chain resolves to
   `hermes.ToggleInverters` → `peripherals/sidecar.ToggleInverter(i, on)`
   → the housekeeping MCU. On the live box the switches are the kernel
-  sysfs nodes **`/sys/class/mcu/mcu1/inverter_0/1/2`** (all 1 = on here;
-  distinct from `con_power`, which gates pack-side comms power).
-- So the bleed question shifts from "does a switch exist" (yes) to "what
-  happens when the inverters are cut" — house-power continuity and bleed
-  drop are untested; the sysfs nodes are the experiment lever. Corrected
-  the DRIVER_OPERATION.md claim that Emaldo ships no standby feature.
-- Method note: iot v2.35.7 is UPX-packed (`upx -d`); pclntab diff +
-  capstone disassembly of the named functions (tooling: repo
-  `scripts/pclntab_dump.py`).
+  sysfs nodes **`/sys/class/mcu/mcu1/inverter_0/1/2`** (distinct from
+  `con_power`, which gates pack-side comms power).
+- **Live experiment (user-supervised, house confirmed grid-fed):**
+  - All three inverters off ⇒ every pack's CAN current goes to exactly
+    0.00 A, battery power 0 W, held for over a minute: **the entire
+    ~170–210 W housekeeping bleed is the three inverters**, nothing else
+    draws from the packs.
+  - The house never lost power; loads are grid-fed straight through.
+  - A single sysfs write auto-reverts after ~15–20 s; a 3 s re-write
+    cadence holds the inverters off indefinitely (which is why the
+    vendor controller is a `Run` loop).
+  - Wake is clean: inverters boot and answer Modbus within ~15–25 s,
+    the driver re-asserts its setpoint by itself; the box was returned
+    to optimize mode with the absolute-min defence active.
+- Next step (not yet implemented): a driver sleep mode that turns the
+  inverters off in scheduled/expensive/PV-less windows and wakes for
+  planned charge slots or SOC-floor defence — worth roughly 4–5 kWh/day
+  at the measured bleed. Full write-up in DRIVER_OPERATION.md
+  ("Housekeeping bleed"); method note: iot v2.35.7 is UPX-packed
+  (`upx -d`), analysis via `scripts/pclntab_dump.py` + capstone.
 
 ## 2026-12-03 (afternoon, later) — iot OTA v2.35.7 downloaded and diffed against v2.35.3
 

@@ -201,8 +201,8 @@ FoxESS H3 owners report 150–200 W when running vs 18 W cold standby
 ([foxess_modbus discussion](https://github.com/nathanmarlor/foxess_modbus/discussions/627)).
 Small single-phase hybrids are far lower (15–55 W typical, Victron ~18 W).
 
-**The vendor firmware does have a low-power mode — it has just never
-run on this unit.** The module's Go binary (present unchanged in iot
+**The vendor firmware does have a low-power mode, and its switches work
+on this unit.** The module's Go binary (present unchanged in iot
 v2.35.3 and v2.35.7) contains a full controller at
 `internal/inverter/lowpowermode`: a state machine
 (`Activate`/`Deactivate`/`Run`, statuses pending/activated/deactivated)
@@ -211,20 +211,36 @@ whose `turnOffInv`/`turnOnInv` call
 → a per-inverter write to the housekeeping MCU. On the live box those
 switches are exposed by the kernel driver as
 **`/sys/class/mcu/mcu1/inverter_0`, `inverter_1`, `inverter_2`**
-(1 = on; all three read 1 here, `mcu_status` mirrors them). The
-controller is gated by a per-product feature flag
-(`product.(*features).LowPowerMode` / `techspecs…LowPowerMode`), follows
-the reserve (work) mode (`updateByReserveMode`), and its log strings
-show the vendor's own preconditions: "need discharging", "enough time
-for preparing, postpone", "deactive low power mode before exit" — i.e.
-the vendor discharges/prepares before cutting the inverters and restores
-them on exit. Whether the PC1-BAK15-HS10 product flag enables the mode,
-and what the inverters-off state does to the bleed and to house power,
-is **untested** — the sysfs switches are the experiment lever. (The
-sidecar's `con_power` is a different switch: it gates pack-side comms
-power, not the inverters — see above. The measured pack-routing detail
-— the full bleed metered on pack 3's shunt alone, zero while its
-contactor was open — is documented in "The MCU link (sidecar)" above.)
+(1 = on; distinct from `con_power`, which gates pack-side comms power).
+The vendor controller is gated by a per-product feature flag
+(`product.(*features).LowPowerMode`) and the reserve mode, and its log
+strings show the vendor's own preconditions ("need discharging",
+"enough time for preparing, postpone") — it has never run here.
+
+Live-verified behaviour of the switches:
+
+- **The ~170–210 W bleed is 100 % the three inverters.** With all three
+  `inverter_*` nodes at 0, every pack's CAN current reads exactly
+  0.00 A and battery power is 0 W — held for over a minute. Nothing
+  else draws from the packs.
+- **The house does not lose power** with all inverters off; the loads
+  are grid-fed straight through. (Backup/KeepOn output is dead while
+  off — irrelevant on units without backup circuits.)
+- **A single write auto-reverts after ~15–20 s** (something re-powers
+  the inverters); keeping them off needs periodic re-writes — which is
+  exactly why the vendor controller is a `Run` loop with timers. A
+  3-second re-write cadence held them off indefinitely in the test.
+- **Wake is clean**: back to 1, the inverters boot, answer Modbus again
+  within ~15–25 s, and the driver re-asserts its setpoint by itself.
+- While off, no charge/discharge is possible and the b-sensor still
+  reports house load; the driver's Modbus polls simply show the
+  inverters gone and recover on their own.
+
+This makes a real driver sleep mode possible (turn the inverters off in
+scheduled/expensive/PV-less windows, re-assert every few seconds, wake
+for planned charge slots or when the SOC floor needs defence) — worth
+on the order of 4–5 kWh/day at the measured bleed. Not yet implemented;
+the experiment above is the proof of concept.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
