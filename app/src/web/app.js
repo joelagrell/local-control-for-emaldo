@@ -750,6 +750,7 @@ async function loadConfig() {
   $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 20;
+  $("cfg_absmin").value = po.absolute_min_percent ?? 20;
   const op = po.optimizer || {};
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
@@ -824,6 +825,7 @@ async function saveSettings() {
   c.solar = so;
   const pol = c.policy || {};
   pol.reserve_percent = n("cfg_reserve", 20);
+  pol.absolute_min_percent = n("cfg_absmin", 20);
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),

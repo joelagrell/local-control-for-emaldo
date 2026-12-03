@@ -24,9 +24,50 @@ Console: `ttymxc0` at **115200 8N1**; panel SE0420NQN23; kernel 5.4.70.
 | boot areas | `mmcblk1boot0` / `boot1`, 4 MiB each — u-boot 1.0.3 lives here |
 | partitions | p1 500 MiB FAT (kernel/DTB), p2 3.1 GiB ext3 root |
 
+The module board is labelled **PC1_MB-V1.1** ("WWGD-20250215-00002"). On
+its edges: **SW1 = BOOT0/BOOT1** (the boot-strap for the i.MX6 USB
+serial-download recovery below), SW2 = USER KEY, SW3 = SMS KEY, a
+red-glued **RECOVERY** pushbutton, **POWER ON**, and a TP1–TP12 test-pad
+row plus `GND`/`VC` pads. The front side carries the i.MX6 SoM
+("WMU6UL20230614-V2"), DDR, NAND, Wi-Fi and LTE modules; the back side
+has a **de-marked 100-pin LQFP (U40)** next to a PCB antenna, and a
+5-pin unpopulated header at the bottom-left corner labelled
+**VCC_LORA** (LoRa-radio power — the kernel DT names the housekeeping
+MCU's UART `fsl,lora-uart`).
+
+## Sidecar MCU (housekeeping) — SWD dump plan
+
+The complete sidecar firmware exists only in the MCU's flash (the OTA
+artifact is a delta prefix, see `DRIVER_OPERATION.md` "The MCU link
+(sidecar)"), and no protocol offers a readout. U40 — the sanded-off
+100-pin LQFP by the antenna — is the sidecar candidate (Bmtp/Din/LoRa
+housekeeping MCU, STM32F1-class). To dump it:
+
+1. Power the unit down as in the safety section; the module board
+   unplugs on ribbon cables once the housing is open.
+2. Attach a 3.3 V SWD debugger (ST-LINK etc.): SWDIO = PA13, SWCLK =
+   PA14, GND, VTref, optionally NRST. No SWD header is silkscreened —
+   the VCC_LORA 5-pin header is the LoRa radio's, not the MCU's — so
+   plan on probing the pins or finding test pads near U40.
+3. STM32CubeProgrammer → SWD connect → read the RDP option byte first.
+   RDP0 = full flash dump possible (the goal). RDP1 = reads return
+   zeros (do NOT downgrade to unprotect; it mass-erases). RDP2 = debug
+   port dead, close the box.
+4. A successful dump gives the full sidecar image (the missing ~25 KB:
+   Bmtp server, `con_pwr`/`iot_pwr` logic) and, with SWD attached, a
+   safe restore path for any future firmware experiment — the
+   "no remote recovery" blocker in `DECISIONS.md` D5-era reasoning
+   does not apply at the bench.
+
 ## Try in this order — cheapest and least destructive first
 
 ### 0. Serial console — three wires, no storage work (BEST FIRST TRY)
+
+*Status on this unit: the header could not be found.* A
+multimeter sweep of the TP1–TP12 row and the `GND`/`VC` pads found no
+obvious UART1 TX, and the board has no silkscreened `UART`/`DEBUG`
+header. Do not burn an evening on the hunt — go straight to §1, which
+is the route that actually worked here.
 
 The kernel command line is `console=ttymxc0,115200` and
 `serial-getty@.service` is **enabled**, so a working login prompt appears on
@@ -73,6 +114,14 @@ With the board in SDP mode and connected to a Linux host:
 
 If the board enumerates, it can be booted from `imx_usb_loader` into the
 vendored u-boot and the image re-flashed without opening the storage.
+
+This is the **proven recovery route on this unit**: with no console
+header found (§0), the working approach was SW1 both on (SDP), then
+`imx_usb` loading a custom u-boot that carries the console **over the
+same USB-C cable** (CDC-ACM gadget, see `sources/u-boot/`) or exposes
+the eMMC as USB mass storage (`u-boot-2024.01-ums.imx`,
+`docs/TAKEOVER_RUNBOOK.md`). From that u-boot, `bootp`/tftp boots a
+rescue system with no local storage writes at all.
 
 ### 2. eMMC image restore (fastest certain route)
 

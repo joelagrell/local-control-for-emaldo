@@ -187,10 +187,73 @@ at ~560 W while the remaining packs keep discharging ~1.6 A each. The
 bleed is the always-on housekeeping of the power electronics, not
 something a register or the sidecar can switch off.
 
+The magnitude is a vendor-specified, industry-wide pattern, not a
+defect of this unit: Emaldo's own help center states "approximately
+**150 W** throughout the day" as normal self-consumption (plus up to
+200 W per battery briefly for heat films in cold weather), and markets
+the battery-side draw as transparency compared to brands that hide the
+same draw on the grid side ([Emaldo help center](https://help.emaldo.com/hc/en-150/articles/23831086382876-What-is-the-self-consumption-of-the-Emaldo-unit)).
+Comparable 3-phase all-in-one systems land in the same band: Sigenergy
+owners measure ~60 W inverter + 35 W per 8 kWh module (~165–170 W for
+inverter + 3 modules, i.e. the same as this unit's 166 W) and ~300 W on
+a 20 kW stack ([Whirlpool thread](https://forums.whirlpool.net.au/archive/988lww5y));
+FoxESS H3 owners report 150–200 W when running vs 18 W cold standby
+([foxess_modbus discussion](https://github.com/nathanmarlor/foxess_modbus/discussions/627)).
+Small single-phase hybrids are far lower (15–55 W typical, Victron ~18 W).
+What separates the vendors is not the hot-state draw but whether a
+low-power state exists: Sigenergy has a dormancy mode (battery sleeps
+at ~0 W when house load is low, Modbus-commandable standby at 85 W)
+and FoxESS added a standby threshold (register 41014), while Emaldo
+ships no standby/deep-sleep feature at all — its only converter-power
+concepts are the unreachable-in-effect `con_pwr` strings in the sidecar
+firmware, and `con_power` itself gates pack-side comms power, not this
+draw (D5). The measured pack-routing detail (the full bleed metered on
+pack 3's shunt alone, zero while its contactor was open) is documented
+in "The MCU link (sidecar)" above.
+
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3
 port(s)`, snapshot and write events are readable there without the web
 login.
+
+## Charge path: the BAK charge MOS
+
+The packs' BMS has separate charge and discharge MOSFETs, and **the
+charge MOS does not survive a pack power cycle**: after the 2026-12-01
+physical power cycle (the pack-3 contactor rescue) all three packs sat
+with the charge path open for two days while discharge kept working.
+The vendor canapp closes the MOS with the BAK control frame
+`7E 00 D3 01 05 <chk> 0D` (`D3 06` opens it — see
+`emulator/fake_bak.py`); the driver never sends MOS commands, so nothing
+re-closed it. Every optimizer charge setpoint in that window was
+written+verified yet charged 0 W.
+
+Symptoms, in the order they were observed (2026-12-03):
+
+- Setpoint +3000 W `written+verified`, but battery power reads exactly
+  0 W (not even the bleed — the electronics run off the grid) and SOC
+  stays flat through the whole charge window.
+- Discharge setpoints work normally (the discharge MOS is separate).
+- Inverter register `0x0FB4` (battery V ×10) reads the **charger
+  open-circuit voltage ≈ 55.6–55.8 V** (charging-voltage register
+  `0x0FDA` = 560) instead of the pack voltage (~52.4 V) — the charger
+  sits at its set voltage behind an open switch. This register is the
+  cheapest charge-path diagnostic; no CAN needed.
+- CAN truth: BAK basic-data **block 6 (state), byte[2] = 0x10**
+  ("ChargeMOS −1" in the app's decode; bit map in `emulator/README.md`).
+  Protection block 10 stays clean, cells balanced, temps normal.
+
+Recovery (verified live 2026-12-03): send the tunnel frame
+`7E 00 D3 01 05 FE 0D` (type-7 DIN, single page, src 0) to each pack
+address (17/18/19). The packs answer with an echo, block 6 byte[2]
+flips to 0x40 (charging), and a +3000 W setpoint immediately drew
+~48 A (~2.5 kW). There is no `cansend` on the box; a 40-line
+SocketCAN C program compiled with the on-box gcc did the job.
+
+Open follow-up (tracked in `ISSUES.md`): the driver should decode
+block 6, alarm when the charge MOS reads open, and re-assert
+`D3 05` the way the vendor app does — otherwise every pack power
+cycle silently disables charging again.
 
 ## The MCU link (sidecar)
 
@@ -242,11 +305,14 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
   stays flat — it gates pack-side comms/AUX power, not the converter
   bleed. It also made pack 3 open its contactor; the BAK BMS did not
   reclose it on its own (not on module reboot either) but a full
-  physical power cycle did. On reclose the high-SOC pack shows a
-  sustained multi-amp equalization current into its parallel siblings
-  (~3 A at ~150 mV difference) that tapers only as the voltages
-  converge — hours, not seconds — and is visible with the driver at
-  `max_power=0`; it is normal, not a fault.
+  physical power cycle did. The watcher's 10-min samples then pinned
+  down the bleed's supply path: zero drain on all packs while pack 3
+  was open, and the full ~165 W (3.0–3.1 A, matching the battery
+  display's own reading) flowing **through pack 3 alone** from the
+  moment it reclosed (packs 1–2 idle). Pack 3's contactor gates the
+  converter's DC feed. Note this invalidates the "equalization current"
+  first read of those samples: a flat multi-amp value for 45+ minutes
+  is the bleed, not pack balancing.
 - **OTA path.** Two channels exist: the kernel module embeds a full
   **ymodem sender** (`ymodem_send`, `ymodem_updata`) over the Din UART,
   plus `Din_updata_mode` / `Din_poweroff` commands; and the vendor
@@ -262,7 +328,17 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
   rail). Flashing anything requires a physical-access recovery plan.
   For the original goal this is moot: `con_power` does not gate the
   bleed (see `DECISIONS.md` D5), so a custom "scheduled power-down"
-  firmware cannot reduce the housekeeping draw.
+  firmware cannot reduce the housekeeping draw. The artifact being
+  partial is **by vendor design, not a bad download** (re-verified
+  2026-12-01: the manifest only ever serves `latest`, `sidecar` is
+  1.0.4 over `min_version 1.0.3`, the R2 bucket has no listing, the box
+  caches no images, and `/root/bin/ota` is push-only) — the missing
+  ~25 KB exists only in the MCU's flash, and no Din/Bmtp/ymodem command
+  offers a memory readout. The one remaining way to the full image is
+  physical: an SWD debug connection to the sidecar MCU (subject to
+  STM32 readout protection). The `cabinet` image is the same RT-Thread
+  codebase (identical reset vector) and is the best available reference
+  for what the missing region implements.
 
 The sidecar firmware (`sidecar-1.0.4.bin`, md5-matched to the vendor
 CDN) is itself only the **first 36.6 KB of the real image**: its
@@ -310,6 +386,10 @@ incremental image over whatever the chip already holds.
 
 ## Known faults
 
+- **Battery silently stops charging after a pack power cycle** — the BAK
+  charge MOS stays open until someone sends `7E D3 01 05`; see "Charge
+  path: the BAK charge MOS" above. Diagnostic: `0x0FB4` reads ~55.8 V
+  (charger open-circuit) instead of pack voltage.
 - **`monitor` fails** if stopped directly rather than through `monitor-dog`;
   `systemctl reset-failed monitor` before starting it again.
 - **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the

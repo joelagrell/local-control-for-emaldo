@@ -86,7 +86,7 @@ as the driver's TOML sections:
 
 | section | what it does here |
 | --- | --- |
-| `policy` | `enabled`, `mode` (`optimize` / `charge` / `discharge` / `idle`), `reserve_percent`, charge/discharge limits, and the `[policy.optimizer]` block the planner uses |
+| `policy` | `enabled`, `mode` (`optimize` / `charge` / `discharge` / `idle`), `reserve_percent`, `absolute_min_percent`, charge/discharge limits, and the `[policy.optimizer]` block the planner uses |
 | `control` | `writes_enabled` - dry-run by default: the table is computed, journaled as `WOULD-WRITE` and never sent; `power_scale` is unused here (no register), `watchdog_secs` is not |
 | `prices` | Nordpool feed the planner plans against (`area`, `currency`, `tz_offset_secs`); a failed fetch keeps the cached days in the state dir (`prices-<AREA>-<DATE>.json`) |
 | `solar` | PV forecast feed (`enabled`, latitude/longitude, strings) |

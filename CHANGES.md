@@ -2,23 +2,144 @@
 
 Dated entries, newest first.
 
-## 2026-12-01 (afternoon) — Physical power cycle: pack 3 reclosed, bleed not flowing (under observation), one probe-wedge incident
+## 2026-12-03 (later) — `absolute_min_percent`: a hard SOC floor the system defends under all circumstances
+
+Follow-up to the morning's finding that the ~170 W housekeeping bleed
+silently drains the battery below the configured reserve (ISSUES §7).
+New `policy.absolute_min_percent` (default **20**, editable in the web
+UI under Settings → Battery / hardware):
+
+- At or below it, **no discharge is ever commanded** — the discharge
+  clamps (optimize, discharge mode, override slots) now use
+  `max(reserve_percent, absolute_min_percent)`, and the optimizer's
+  planning floor is raised so the plan never schedules discharges the
+  defence would refuse.
+- And — the part no clamp can do — any **non-charging setpoint is
+  raised to a hold** (+measured bleed, config override, or 200 W while
+  unmeasured), buying the housekeeping bleed from the grid so the
+  battery stops losing energy at the floor. Applies in every mode
+  except `auto` (hands off); the stale-telemetry watchdog still wins.
+  Reason string: `absolute-min defence: soc=… hold +…W (was: …)`.
+- Implemented as `policy.rs defend_absolute_min` + `discharge_floor`,
+  three new unit tests (172 total green). Deployed to the battery; with
+  SOC at ~25 % and tonight's charge slots ~23:15, the defence is
+  expected to engage ~14:30 and hold 20 % until the cheap slots —
+  previously the bleed would have taken it to ~12 %.
+- Also today: `0x0FD9` restored (morning entry) and the issue list
+  renumbered/updated (`ISSUES.md` §5–§7).
+
+## 2026-12-03 — "Optimizer drains instead of charging" traced to open BAK charge MOS on all packs; charge path restored
+
+Two cheap nights passed with the battery at 26 % and no charging, looking
+like an optimizer misdecision. The logs exonerated the optimizer and
+exposed a hardware-state fault:
+
+- **The optimizer was right all along.** `state/history.jsonl` +
+  `state/writes.log` show it planned and commanded night charges
+  (+3000 W in the cheapest slots, 22:45–01:40), each
+  `written+verified` — but battery power sat at exactly 0 W through
+  every charge window (grid import = load; not even the bleed on the
+  battery). Last successful charge: 2026-12-01 05:10; every attempt
+  after the 12-01 afternoon pack power cycle failed, while discharge
+  kept working.
+- **Live isolation** (driver stopped, `--write-probe` + `--can-poll`):
+  +3000 W setpoint/cap in every combination → 0 mA pack current;
+  −1500 W → −34 A instantly. Inverter register `0x0FB4` read 55.8 V
+  (charger open-circuit, `0x0FDA`=560) instead of the Nov-29 idle
+  baseline 52.3 V (pack voltage) → open switch between charger and
+  pack. CAN BAK state block 6 byte[2] = **0x10 ("ChargeMOS −1") on all
+  three packs**, protection block clean, cells balanced 3.275–3.279 V,
+  16–26 °C, SOH 100 %.
+- **Root cause:** the packs re-open their charge MOS on power cycle;
+  the vendor canapp closes it (`7E D3 01 05`), the driver sends no MOS
+  commands — so the 12-01 power cycle silently disabled charging.
+- **Fix applied live:** sent `7E 00 D3 01 05 FE 0D` over the type-7
+  CAN tunnel to packs 17/18/19 (one-off SocketCAN C program; the box
+  has gcc but no cansend). Block 6 flipped to 0x40 (charging), a probe
+  setpoint drew +48 A, and a driver `mode=charge` run charged
+  +2.65 kW end-to-end. Full write-up incl. the recovery frame:
+  `DRIVER_OPERATION.md` "Charge path: the BAK charge MOS".
+- **Side findings:** `0x0FD9` (SetMPPTMaximumPower) was 0 on all three
+  inverters (3600 in the 11-29 verified block; cause unknown) —
+  restored to 3600. MQTT `cmd/#` messages are swallowed by a routing
+  bug (no-op subscription handler shadows the dispatcher) — commands
+  have never actually fired. And the optimizer's reserve floor is not
+  defended against the ~170 W bleed, which is why SOC sagged to 26 %
+  (heading for ~12 %) across the expensive day instead of holding
+  25 %. All three are now tracked in `ISSUES.md` (§5–§7).
+
+## 2026-12-01 (night) — Board photos mapped; SW1 = i.MX6 boot straps; U40 identified as the sidecar SWD target
+
+The board photos from the Nov 27/28 opening are now mapped in
+`docs/RECOVERY_HARDWARE.md`: module board PC1_MB-V1.1; **SW1 = BOOT0/BOOT1**
+(the "USB + both switches on" recovery is the i.MX6 serial-download path —
+module Linux recovery, not the sidecar); SW2/SW3 = USER/SMS keys; red-glued
+RECOVERY button; TP1–TP12 pads. The sidecar candidate is the **de-marked
+100-pin LQFP U40** by the back-side antenna (the kernel DT's `fsl,lora-uart`
+names its UART); the 5-pin VCC_LORA header is the LoRa radio's, not SWD.
+Added the step-by-step SWD dump plan (CubeProgrammer, RDP check first) —
+a dump would recover the missing ~25 KB of sidecar firmware and give a
+bench restore path for firmware experiments. Also corrected
+§0/§1 against what actually happened during the Nov 27/28 rescue: the
+serial-console header hunt (multimeter sweep of the TP pads) found
+nothing, and the route that worked was SW1 → USB-SDP → custom u-boot
+with the CDC-ACM USB console (`sources/u-boot/`) / UMS — that tooling is
+the unit's proven recovery path.
+
+## 2026-12-01 (evening, late) — Thorough hunt for the full sidecar image: the delta is by design; no remote full image exists
+
+Re-verified every delivery channel after questioning whether the
+partial `sidecar-1.0.4.bin` was a capture defect: the manifest API only
+ever serves `latest` (no version parameter; `sidecar` 1.0.4 over
+`min_version 1.0.3`, re-queried live); the R2 bucket is private (no
+listing); the box caches no firmware images (`/root/bin/ota` takes a
+local file and pushes; the vendor db dirs are app state); and no
+Din/Bmtp/ymodem command offers a memory readout, so the complete image
+sitting in the MCU's flash cannot be pulled remotely. The `cabinet`
+image (min == latest, same reset vector `0x0800823D`) is the same
+RT-Thread codebase and also references beyond its EOF — these artifacts
+are prefix-style updates over factory flash, not whole images. The one
+remaining route to the full sidecar image is physical: SWD on the
+sidecar MCU, subject to STM32 readout protection. Documented in
+`DRIVER_OPERATION.md` "The MCU link (sidecar)".
+
+## 2026-12-01 (evening) — The bleed is a vendor-specified industry pattern, not a unit defect
+
+External comparison: Emaldo's own help center documents ~**150 W** normal
+self-consumption (plus ≤200 W per battery for heat films in the cold)
+and frames the battery-side draw as transparency vs brands that hide it
+on the grid side. Comparable 3-phase all-in-one systems measure the
+same: Sigenergy ~60 W inverter + 35 W per 8 kWh module (~165–170 W for
+a 3-module stack — this unit's display reads 166 W), ~300 W on a 20 kW
+stack; FoxESS H3 150–200 W hot vs 18 W cold standby. Single-phase
+hybrids are 15–55 W. The differentiator is a standby/dormancy feature
+(Sigenergy dormancy ≈ 0 W / standby 85 W via Modbus; FoxESS standby
+register 41014), which Emaldo does not ship. Folded into
+`DRIVER_OPERATION.md` "Housekeeping bleed".
+
+## 2026-12-01 (afternoon) — Physical power cycle: pack 3 reclosed; bleed confirmed flowing through pack 3 only
 
 - **Pack 3 contactor reclosed after the physical power cycle** (issue
-  closed; a module reboot alone had NOT sufficed). On reclose the pack
-  showed a sustained ~3 A discharge into its parallel siblings — the
-  expected equalization current for a ~150 mV higher pack joining the
-  string, tapering only as voltages converge (hours), visible with the
-  driver at `max_power=0`. Voltage drift confirmed the story (pack 3
-  53.27→52.99 V while packs 1–2 rose slightly). Documented in
-  `DRIVER_OPERATION.md` "The MCU link (sidecar)".
-- **The housekeeping bleed is not flowing since the power cycle**: all
-  three packs at 0 mA and `policy.self_consumption_w` EMA 0.0 for
-  30+ minutes, where the pre-test baseline was a constant ~1.1 A per
-  pack. If this holds it is a major finding — the bleed state appears
-  to be reset by a full power cycle. Under observation: the pack
-  watcher (`/root/pack3-watch.log`) now logs all three pack currents
-  every 10 min with the pre-2026-12-01 baseline in its header.
+  closed; a module reboot alone had NOT sufficed). The reclose also
+  answers "when did the bleed resume": the watcher's 10-min samples show
+  zero drain on all packs from the power cycle (~15:58) until the
+  sample at 16:07, and ~3 A on pack 3 from that sample on — the drain
+  resumed the moment pack 3 reclosed, drawn **through pack 3 only**
+  (packs 1–2 read 0), at 3.0–3.1 A ≈ 165 W matching the battery
+  display's own 166 W. The earlier "equalization current" reading of
+  these samples was wrong: a flat multi-amp value for 45+ minutes is
+  the converter bleed, not balancing. The pre-test baseline was the
+  same total (~1.1 A × 3 packs ≈ 175 W) split across all three; the
+  routing through one pack is new since the con_power event. Empirical
+  lever confirmed twice now: **pack 3's contactor gates the converter's
+  DC feed** — open (by con_power test or by power-cycle re-sequencing)
+  = zero bleed; closed = full bleed.
+- **The housekeeping bleed paused for the ~1 h that pack 3's contactor
+  was open after the power cycle, then resumed at full ~165 W through
+  pack 3 alone** — see the pack-3 bullet above; the "major finding"
+  hope (power cycle curing the bleed) did not hold. The pack watcher
+  (`/root/pack3-watch.log`) now logs all three pack currents every
+  10 min with the pre-2026-12-01 baseline in its header.
 - **Probe wedge incident:** running `--state-dump` while the driver
   owned the serial ports wedged `/dev/ttyCH9344USB0` (second open of a
   live CH9344 node), the driver's hot re-probe timed out and it dropped

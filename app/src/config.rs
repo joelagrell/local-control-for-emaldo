@@ -241,6 +241,15 @@ pub struct PolicyConfig {
     /// Never discharge below this SOC %.
     #[serde(default = "default_reserve")]
     pub reserve_percent: f64,
+    /// Absolute minimum SOC %, defended under all circumstances: at or
+    /// below it no discharge is ever commanded (whatever the mode, plan
+    /// or price) and any non-charging setpoint is raised to a hold that
+    /// buys the housekeeping bleed from the grid, so the battery stops
+    /// losing energy. Only mode "auto" (hands off) and the stale-
+    /// telemetry watchdog override it. Unlike `reserve_percent` this
+    /// also covers the bleed, which no discharge clamp can stop.
+    #[serde(default = "default_absolute_min")]
+    pub absolute_min_percent: f64,
     /// Charge power limit in watts (0 = vendor default / no policy limit).
     #[serde(default)]
     pub charge_limit_w: i32,
@@ -368,6 +377,9 @@ fn default_mode() -> String {
 fn default_reserve() -> f64 {
     20.0
 }
+fn default_absolute_min() -> f64 {
+    20.0
+}
 fn default_marker_high() -> u8 {
     72
 }
@@ -393,6 +405,7 @@ impl Default for PolicyConfig {
             enabled: true,
             mode: default_mode(),
             reserve_percent: default_reserve(),
+            absolute_min_percent: default_absolute_min(),
             charge_limit_w: 0,
             discharge_limit_w: 0,
             grid_limit_w: 0,

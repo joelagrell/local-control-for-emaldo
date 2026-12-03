@@ -16,6 +16,10 @@
 //                     0 idle, 1..100 charge-to-N%, 129..255 discharge-to-
 //                     (256-N)%; 96 slots x 15 min, local time
 //   reserve        -> discharge clamped to 0 at/below reserve_percent
+//   absolute min   -> at/below absolute_min_percent the battery is defended
+//                     under all circumstances: discharge clamps to 0 and any
+//                     non-charging setpoint becomes a hold (+bleed) so the
+//                     housekeeping drain stops too (mode auto excepted)
 //   grid_limit     -> basic anti-reflux: discharge reduced by export excess
 //   watchdog       -> telemetry stale while non-auto: setpoint 0 + alarm
 
@@ -130,6 +134,14 @@ impl Engine {
                 setpoint_w = w;
                 reason = r;
             }
+            // Absolute-minimum defence, applied to whatever the mode/plan
+            // produced. Mode "auto" is hands-off (no writes at all); the
+            // watchdog above still wins with setpoint 0.
+            let (setpoint_w, reason) = if cfg.mode == "auto" {
+                (setpoint_w, reason)
+            } else {
+                defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
+            };
             let cs = self.act.status();
             self.telem.update(|s| {
                 s.policy.mode = cfg.mode.clone();
@@ -198,6 +210,46 @@ impl PlanKey {
     }
 }
 
+/// The SOC floor no discharge may cross: the user reserve, but never
+/// below the absolute minimum.
+fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
+    p.reserve_percent.max(p.absolute_min_percent)
+}
+
+/// Absolute-minimum defence: at/below `absolute_min_percent` the battery
+/// must not lose another watt, whatever the mode or plan produced. The
+/// bleed is not register-controllable, so the only way to stop the drain
+/// is a hold setpoint that buys it from the grid — any non-charging
+/// setpoint is therefore raised to +bleed (measured EMA, config override,
+/// or a conservative 200 W while unmeasured). Called for every mode
+/// except "auto" (hands off); the watchdog wins before this is reached.
+fn defend_absolute_min(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    bleed_ema: f64,
+    w: i32,
+    reason: String,
+) -> (i32, String) {
+    let floor = p.absolute_min_percent;
+    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+    if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor || w > 0 {
+        return (w, reason);
+    }
+    let bleed = if p.optimizer.self_consumption_w > 0.0 {
+        p.optimizer.self_consumption_w
+    } else {
+        bleed_ema
+    };
+    let hold = (if bleed > 0.0 { bleed.ceil() as i32 } else { 200 }).max(50);
+    (
+        hold,
+        format!(
+            "absolute-min defence: soc={:.1}% <= {floor:.0}%, hold +{hold}W (was: {reason})",
+            st.battery.soc_percent
+        ),
+    )
+}
+
 /// The cached plan's action for the current slot, with the reserve clamp
 /// applied fresh every tick (SOC may have crossed the floor since the plan
 /// was computed).
@@ -215,7 +267,7 @@ fn current_action(
         Some(s) => s.power_w as i32,
         None => plan.now_power_w,
     };
-    if w < 0 && st.battery.soc_percent <= policy.reserve_percent {
+    if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
     (w, plan.reason.clone())
@@ -268,7 +320,12 @@ pub fn compute_optimized(
         load_w,
         soc: st.battery.soc_percent,
         capacity_wh,
-        reserve_percent: policy.reserve_percent,
+        // The planner's floor (reserve + margin) must never sit below the
+        // defended absolute minimum, or the plan would schedule discharges
+        // the per-tick defence then refuses.
+        reserve_percent: policy
+            .reserve_percent
+            .max(policy.absolute_min_percent - o.reserve_margin_percent),
         reserve_margin_percent: o.reserve_margin_percent,
         max_soc_percent: o.max_soc_percent,
         charge_limit_w: if policy.charge_limit_w > 0 {
@@ -294,7 +351,7 @@ pub fn compute_optimized(
     let plan = crate::optimizer::plan(&inputs);
     let mut w = plan.now_power_w;
     // Reserve clamp always wins.
-    if w < 0 && st.battery.soc_percent <= policy.reserve_percent {
+    if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
     (w, plan.reason.clone(), plan)
@@ -338,7 +395,7 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             }
         }
         "discharge" => {
-            if soc <= p.reserve_percent {
+            if soc <= discharge_floor(p) {
                 0
             } else {
                 -p.discharge_limit_w.max(0)
@@ -349,7 +406,7 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
     };
 
     // Reserve clamp applies to any discharge.
-    if w < 0 && soc <= p.reserve_percent {
+    if w < 0 && soc <= discharge_floor(p) {
         w = 0;
     }
     // Basic anti-reflux: exporting more than grid_limit while discharging
@@ -434,6 +491,59 @@ mod tests {
         assert_eq!(compute_setpoint(&c, &s).0, -800);
         s.grid.export_w = 200.0;
         assert_eq!(compute_setpoint(&c, &s).0, -1500);
+    }
+
+    fn state_with_battery(soc: f64) -> State {
+        let mut s = state_with_soc(soc);
+        s.battery.modules = 3;
+        s.battery.capacity_wh = 15000.0;
+        s
+    }
+
+    #[test]
+    fn absolute_min_defends_with_hold() {
+        let c = cfg_with("idle"); // absolute_min defaults to 20
+        // Below the floor an idle setpoint becomes a hold at the measured bleed.
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, 0, "idle".into());
+        assert_eq!(w, 170);
+        assert!(r.contains("absolute-min defence"), "{r}");
+        // A discharge setpoint is raised too (clamp zeroes it, defence holds).
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, -1500, "discharge".into());
+        assert_eq!(w, 170);
+        // Bleed not yet measured: conservative fallback.
+        assert_eq!(defend_absolute_min(&c, &state_with_battery(15.0), 0.0, 0, "idle".into()).0, 200);
+        // Config override beats the EMA.
+        let mut c2 = cfg_with("idle");
+        c2.optimizer.self_consumption_w = 250.0;
+        assert_eq!(defend_absolute_min(&c2, &state_with_battery(15.0), 170.0, 0, "idle".into()).0, 250);
+    }
+
+    #[test]
+    fn absolute_min_leaves_charge_and_above_floor_alone() {
+        let c = cfg_with("idle");
+        // Charging setpoints pass through untouched.
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, 3000, "charge".into());
+        assert_eq!((w, r.as_str()), (3000, "charge"));
+        // Above the floor nothing changes.
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(50.0), 170.0, 0, "idle".into());
+        assert_eq!((w, r.as_str()), (0, "idle"));
+        // No battery data: never invent a hold.
+        let (w, _) = defend_absolute_min(&c, &state_with_soc(0.0), 170.0, 0, "idle".into());
+        assert_eq!(w, 0);
+        // Floor 0 disables the defence.
+        let mut c3 = cfg_with("idle");
+        c3.absolute_min_percent = 0.0;
+        assert_eq!(defend_absolute_min(&c3, &state_with_battery(0.0), 170.0, 0, "idle".into()).0, 0);
+    }
+
+    #[test]
+    fn discharge_floor_is_the_higher_of_reserve_and_absolute_min() {
+        let mut c = cfg_with("discharge");
+        c.reserve_percent = 10.0; // absolute_min stays 20
+        assert_eq!(compute_setpoint(&c, &state_with_soc(15.0)).0, 0);
+        assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, -1500);
+        c.reserve_percent = 30.0; // reserve above absolute_min still wins
+        assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, 0);
     }
 }
 
