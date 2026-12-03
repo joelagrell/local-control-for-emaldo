@@ -9,3 +9,4 @@ bridge/target/
 docs/boot0.img
 emulator/logs/
 bucket/
+__pycache__/

@@ -88,7 +88,7 @@ and `docs/API.md` for the REST API.
      login server. Running our own login server + relay is what the takeover
      bridge (`bridge/`) does.
 
-4. **Working relay emulator** (`scripts/e2e_relay.py`) — blind UDP relay with
+4. **Working relay emulator** (`emulator/e2e_relay.py`) — blind UDP relay with
    byte-accurate session behaviour: real alive-ACK (158B template, echo
    end/group/nonce/msgid), receiver-id rewrite to the module's live session,
    forwarding of app `d9` frames verbatim (the real relay does the same),
@@ -116,7 +116,7 @@ and `docs/API.md` for the REST API.
 * BLE: fixed AES key/IV (`bleredir.py`), service `156df971-…`, write char
   `156df971…`/notify `1c7d885f…`; commands are JSON `{"cmd":…}`; full table
   in API.md. BLE MAC from `bluetoothctl scan`.
-* The DNAT hairpin trick (`arp_relay.py`/`run_stack.sh`) intercepts the
+* The DNAT hairpin trick (`arp_relay.py`) intercepts the
   module's UDP to the real relay without touching its HTTP config.
 * The fake API is reachable from the module as `emaldo.lund.fiduswriter.org`
   (Let's Encrypt wildcard on the Synology reverse proxy → local port 8199).

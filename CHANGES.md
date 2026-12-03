@@ -9,7 +9,11 @@ The original FW-1 Go skeleton (`cmd/emaldo-local`, `cmd/manifest-tool`,
 `scripts/build.sh`) is deleted. It had been superseded by the Rust driver
 and bridge for a long time and was kept only as a readable reference; it
 remains in the git history for that purpose. Source comments that cited it
-now point at git history instead of live paths.
+now point at git history instead of live paths. The pre-bridge live-capture
+tooling went with it (`scripts/run_stack.sh`, the capture variant of
+`e2e_relay.py`, `mitm/probe_tls.py`, and the capture-session log that was
+misfiled as `scripts/README.md`) — all superseded by the emulator bench and
+the bridge.
 
 Also unreleased: the HA MQTT discovery device block now carries
 `sw_version` (from `CARGO_PKG_VERSION`), and the bridge workspace version

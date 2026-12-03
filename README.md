@@ -120,9 +120,9 @@ docs/                shared docs — index in docs/README.md
 emulator/            shared QEMU bench (runs the stock firmware + fake cloud)
 sources/             vendored build recipes for third-party sources
   u-boot/            SDP/UMS rescue bootloader (CDC-ACM console patch, configs)
-scripts/             shared RE + bench helpers (pclntab, ghidra, e2e relay, …)
+scripts/             shared RE + bench helpers (pclntab, ghidra, e2e tools, …)
 emaldo_re/           shared Python E2E/RE library
-mitm/  learn/        shared MITM/learning helpers
+learn/               learning-server helper
 CHANGES.md           dated changelog
 LICENSE              GPL-3.0-only
 ```
@@ -138,7 +138,7 @@ LICENSE              GPL-3.0-only
   `docs/API.md` (vendor REST), `docs/FINDINGS.md` (RE findings),
   `docs/BLE-GATT.md`, `docs/VENDOR-CONFIG.md`, `docs/EMALDO_STATE_GATE.md`.
 - **Tooling** — `scripts/` (pclntab/Ghidra/callgraph, e2e relay, ARP relay),
-  `emaldo_re/` (Python E2E client + crypto), `mitm/`, `learn/`.
+  `emaldo_re/` (Python E2E client + crypto), `learn/`.
 - Firmware RE artifacts live **outside** this repo at
   `~/src/homeassistant/emaldo-capture/firmware`.
 

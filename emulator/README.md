@@ -561,7 +561,7 @@ What it took before the app called the sandbox API and kept a relay session:
   captured body, which the app cannot decrypt, so it logged in again every
   10 s. The relay now seals `{"__time":...}` with the device's secret from
   `sandbox_e2e.json`; the session is stable (alive every 10 s, no re-login).
-  `e2e_relay.py` here is `scripts/e2e_relay.py` with paths from `E2E_BASE`.
+  The `e2e_relay.py` here takes its paths from `E2E_BASE`.
 
 Calls seen once it works: `e2e-bmt-login`, `iot-online`, `get-global-config`,
 `get_master_switch`, `get-sync-24h`, `submit-sync-24h`,
