@@ -12,6 +12,16 @@ roles** — it either keeps the vendor app and takes over its cloud, or it
 replaces the vendor app on the buses — plus shared reverse-engineering and
 test bench tooling. The roles differ in what they keep and what they give up.
 
+## Documentation & screenshots
+
+Curious what this looks like before installing anything? The
+**[user manual](https://johanneswilm.github.io/emaldo-local/manual/)** walks
+through the web app with screenshots — the live dashboard, the cost
+optimizer's plan, the day schedule and the settings. The full documentation
+(installation, access, protocol internals, recovery) is published at
+**[johanneswilm.github.io/emaldo-local](https://johanneswilm.github.io/emaldo-local/)**
+and lives in the [`docs/`](docs/) folder of this repository.
+
 ## One binary, two roles
 
 The two approaches are **one Rust package** (`app/`, binary
