@@ -107,7 +107,7 @@ pub fn slots_from_plan(
     let mut soc = soc_now;
     let filler = fallback.map(fallback_slot).unwrap_or(NO_OVERRIDE);
     let mut out = vec![filler; SLOTS_PER_DAY];
-    for i in 0..SLOTS_PER_DAY {
+    for (i, o) in out.iter_mut().enumerate() {
         let t = day + (i as i64) * SLOT_SECS;
         let Some(slot) = plan
             .slots
@@ -118,7 +118,7 @@ pub fn slots_from_plan(
         };
         let delta_pct = slot.power_w * (SLOT_SECS as f64 / 3600.0) * 100.0 / cap;
         let target = soc + delta_pct;
-        out[i] = match slot.intent {
+        *o = match slot.intent {
             Intent::Idle => IDLE,
             // Hold (buy the housekeeping bleed from the grid) has no E2E
             // override encoding — the table steers by target SOC, not by

@@ -510,7 +510,7 @@ fn apply_display_timezone(tz: &str) {
         unsafe {
             // localtime_r specifically does NOT refresh the timezone
             // cache; tzset() does (absent from the libc crate, so declared).
-            libc::setenv(b"TZ\0".as_ptr() as *const libc::c_char, c.as_ptr(), 1);
+            libc::setenv(c"TZ".as_ptr() as *const libc::c_char, c.as_ptr(), 1);
             tzset();
         }
     }
@@ -664,7 +664,7 @@ impl<'a> Canvas<'a> {
                             // otherwise the gaps between strokes keep whatever
                             // was underneath and the character reads as a blob.
                             self.set_ink(
-                                cx + col as i32 * scale + sx,
+                                cx + col * scale + sx,
                                 cy + row as i32 * scale + sy,
                                 on,
                             );

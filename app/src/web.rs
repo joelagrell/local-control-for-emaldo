@@ -25,13 +25,17 @@ static MANIFEST: &[u8] = include_bytes!("../static/manifest.webmanifest");
 static SW_JS: &[u8] = include_bytes!("../static/sw.js");
 static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
 
+/// Command handler shared by the REST API and MQTT cmd topics.
+pub type CmdHandler =
+    Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
+
 pub struct WebServer {
     cfg: Arc<ConfigStore>,
     telem: Arc<TelemStore>,
     sessions: Mutex<HashMap<String, Instant>>,
     started: Instant,
     on_config_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    on_cmd: Mutex<Option<Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>>>,
+    on_cmd: Mutex<Option<CmdHandler>>,
     tls: Option<Arc<rustls::ServerConfig>>,
 }
 
@@ -56,10 +60,7 @@ impl WebServer {
         *self.on_config_change.lock().unwrap() = Some(f);
     }
 
-    pub fn set_on_cmd(
-        &self,
-        f: Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>,
-    ) {
+    pub fn set_on_cmd(&self, f: CmdHandler) {
         *self.on_cmd.lock().unwrap() = Some(f);
     }
 
@@ -94,20 +95,17 @@ impl WebServer {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_nodelay(true);
         if let Some(tls_cfg) = &self.tls {
-            match rustls::ServerConnection::new(tls_cfg.clone()) {
-                Ok(conn) => {
-                    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-                    // Drive the handshake explicitly so a broken client
-                    // doesn't hang the reader.
-                    while tls_stream.conn.is_handshaking() {
-                        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
-                            Ok(_) => {}
-                            Err(_) => return,
-                        }
+            if let Ok(conn) = rustls::ServerConnection::new(tls_cfg.clone()) {
+                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                // Drive the handshake explicitly so a broken client
+                // doesn't hang the reader.
+                while tls_stream.conn.is_handshaking() {
+                    match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+                        Ok(_) => {}
+                        Err(_) => return,
                     }
-                    self.serve(&mut tls_stream, true);
                 }
-                Err(_) => {}
+                self.serve(&mut tls_stream, true);
             }
         } else {
             self.serve(&mut stream, false);
@@ -651,8 +649,7 @@ impl WebServer {
             .prices
             .next_slots
             .iter()
-            .filter(|s| (s.start as i64) <= now + 900)
-            .last()
+            .rfind(|s| (s.start as i64) <= now + 900)
             .map(|s| s.eur_kwh);
         serde_json::json!({
             "timestamp": now,

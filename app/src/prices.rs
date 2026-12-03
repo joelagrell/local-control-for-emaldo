@@ -213,16 +213,6 @@ pub fn prune_cache(dir: &Path, area: &str, today: &str, keep_days: u64) {
     }
 }
 
-pub fn refresh(
-    dir: &Path,
-    area: &str,
-    currency: &str,
-    offset_secs: i64,
-    mut fetcher: impl FnMut(&str) -> Result<String, String>,
-) -> Result<Prices, String> {
-    refresh_keep(dir, area, currency, offset_secs, 3, &mut fetcher)
-}
-
 /// Like `refresh` but with an explicit price-cache retention in days.
 pub fn refresh_keep(
     dir: &Path,
@@ -506,7 +496,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         // Make "tomorrow" relative to the clock so the test is date-stable.
         let tomorrow = crate::timectl::date_string(crate::timectl::now_unix() + 86400, 3600);
-        let p = refresh(&dir, "SE4", "EUR", 3600, |url| {
+        let p = refresh_keep(&dir, "SE4", "EUR", 3600, 3, |url| {
             if url.contains(&format!("date={tomorrow}")) {
                 Err("http: 400".into())
             } else {

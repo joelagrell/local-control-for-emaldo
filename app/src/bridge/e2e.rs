@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::{aes_cbc_decrypt, aes_cbc_decrypt_raw, aes_cbc_encrypt, unix_s};
+use emaldo_proto::codec::{aes_cbc_decrypt, aes_cbc_decrypt_raw, unix_s};
 use emaldo_proto::cmds;
 use emaldo_proto::msct::{self, Frame};
 
@@ -279,7 +279,7 @@ fn decrypt_with(
     starts.extend(
         (40..raw.len())
             .rev()
-            .filter(|o| (raw.len() - o) % 16 == 0 && Some(*o) != strict),
+            .filter(|o| (raw.len() - o).is_multiple_of(16) && Some(*o) != strict),
     );
 
     for key in keys {
@@ -563,9 +563,4 @@ pub fn write_setting(
             Err(e)
         }
     }
-}
-
-/// Encrypted body helper for callers that build their own frames.
-pub fn encrypt(chat: &str, nonce: &str, pt: &[u8]) -> Vec<u8> {
-    aes_cbc_encrypt(chat.as_bytes(), nonce.as_bytes(), pt)
 }

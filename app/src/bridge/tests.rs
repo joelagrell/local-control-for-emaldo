@@ -44,24 +44,26 @@ fn scratch(tag: &str) -> PathBuf {
 pub(crate) fn fixture(tag: &str) -> (PathBuf, Arc<Bridge>) {
     let dir = scratch(tag);
     let cfg_path = dir.join("config.json");
-    let mut cfg = Config::default();
-    cfg.state_dir = dir.to_string_lossy().into_owned();
-    cfg.log_dir = dir.join("logs").to_string_lossy().into_owned();
-    cfg.api_bind = "127.0.0.1".into();
-    cfg.api_port = 0;
-    cfg.relay_bind = "127.0.0.1".into();
-    // Advertised ports: the relay tests bind ephemeral ones (0) but the login
-    // answer must name the configured pair.
-    cfg.relay_port = 1050;
-    cfg.util_port = 1051;
-    cfg.ui_bind = "127.0.0.1".into();
-    cfg.ui_port = 0;
-    cfg.control_port = 0;
-    cfg.relay_advertise_host = Some("203.0.113.10".into());
-    cfg.hosts_file = dir.join("hosts").to_string_lossy().into_owned();
-    cfg.app_config_file = dir.join("config.toml").to_string_lossy().into_owned();
-    cfg.backup_dir = dir.join("backups").to_string_lossy().into_owned();
-    cfg.vendor_db_dir = dir.join("fakedb").to_string_lossy().into_owned();
+    let cfg = Config {
+        state_dir: dir.to_string_lossy().into_owned(),
+        log_dir: dir.join("logs").to_string_lossy().into_owned(),
+        api_bind: "127.0.0.1".into(),
+        api_port: 0,
+        relay_bind: "127.0.0.1".into(),
+        // Advertised ports: the relay tests bind ephemeral ones (0) but the
+        // login answer must name the configured pair.
+        relay_port: 1050,
+        util_port: 1051,
+        ui_bind: "127.0.0.1".into(),
+        ui_port: 0,
+        control_port: 0,
+        relay_advertise_host: Some("203.0.113.10".into()),
+        hosts_file: dir.join("hosts").to_string_lossy().into_owned(),
+        app_config_file: dir.join("config.toml").to_string_lossy().into_owned(),
+        backup_dir: dir.join("backups").to_string_lossy().into_owned(),
+        vendor_db_dir: dir.join("fakedb").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     std::fs::create_dir_all(&cfg.log_dir).unwrap();
 
@@ -164,7 +166,7 @@ fn relay_stores_the_module_schedule_and_answers_reads() {
     let ch = cmds::slot_action("charge-high", 20, 72).unwrap();
     let blob = {
         let mut b = vec![72u8, 20, 1, 96];
-        b.extend(std::iter::repeat(ch).take(96));
+        b.extend(std::iter::repeat_n(ch, 96));
         b
     };
     let frame = msct::subscribe(
@@ -588,7 +590,7 @@ fn ui_schedule_write_maps_to_the_module_command() {
 
     // The module is not online, so the write must fail with a clear reason
     // rather than silently storing a schedule the module never saw.
-    let slots: Vec<String> = std::iter::repeat("charge-high".to_string()).take(96).collect();
+    let slots: Vec<String> = std::iter::repeat_n("charge-high".to_string(), 96).collect();
     let body = body_json(&json!({"high": 80, "low": 25, "enable": 1, "slots": slots}));
     let r = ui.handle(&req(
         "POST",
@@ -614,7 +616,7 @@ fn ui_schedule_write_maps_to_the_module_command() {
     assert!(out["error"].as_str().unwrap().contains("markers"));
 
     // A schedule with the wrong slot count is refused too.
-    let short: Vec<String> = std::iter::repeat("idle".to_string()).take(48).collect();
+    let short: Vec<String> = std::iter::repeat_n("idle".to_string(), 48).collect();
     let body = body_json(&json!({"high": 80, "low": 25, "slots": short}));
     let out = handle_json(
         &ui,
@@ -653,7 +655,7 @@ fn mode_switch_rewrites_only_the_managed_hosts_block() {
     mode::pin_hosts(&bridge, "203.0.113.10").unwrap();
     let text = std::fs::read_to_string(&hosts).unwrap();
     for h in emaldo_proto::params::VENDOR_API_HOSTS {
-        assert!(text.contains(&format!("203.0.113.10")), "{h} not pinned: {text}");
+        assert!(text.contains("203.0.113.10"), "{h} not pinned: {text}");
         assert!(text.contains(h), "{h} missing from the pin line");
     }
     assert!(text.contains("printer.local"), "operator lines were lost");

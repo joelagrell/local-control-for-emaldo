@@ -177,7 +177,7 @@ pub fn plan(inp: &Inputs) -> Plan {
 
     let bleed_w = inp.self_consumption_w.max(0.0);
     let forced = |t: i64| inp.forced_idle.contains(&t);
-    let surplus = |s: &PlanSlot| inp.pv.len() > 0 && s.pv_w > inp.load_w;
+    let surplus = |s: &PlanSlot| !inp.pv.is_empty() && s.pv_w > inp.load_w;
     // A slot may sell only when it clearly beats buying: at/above the
     // discharge bar AND strictly above the charge bar, so energy bought in
     // one slot is never re-sold at the same price in the next (that would
@@ -237,19 +237,19 @@ pub fn plan(inp: &Inputs) -> Plan {
         }
         // Discharge amounts within the block, in time order.
         let mut avail = (proj_wh + added - floor_wh).max(0.0);
-        for k in i..j {
+        for sp in sale_p[i..j].iter_mut() {
             let p = inp.discharge_limit_w.min(avail / slot_h);
             if p > 1.0 {
-                sale_p[k] = p;
+                *sp = p;
                 avail -= p * slot_h;
             }
         }
         // Advance the projection across the block (charges are accounted
         // lumped at the block start; they all land before it).
         proj_wh += added;
-        for k in i..j {
+        for sp in &sale_p[i..j] {
             proj_wh = (proj_wh - bleed_slot).max(0.0);
-            proj_wh = (proj_wh - sale_p[k] * slot_h).max(0.0);
+            proj_wh = (proj_wh - sp * slot_h).max(0.0);
         }
         i = j;
     }
@@ -326,7 +326,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         if s.intent != Intent::Idle || forced(s.start) {
             continue;
         }
-        let surplus = inp.pv.len() > 0 && s.pv_w > inp.load_w;
+        let surplus = !inp.pv.is_empty() && s.pv_w > inp.load_w;
         if bleed > 0.0 && (surplus || s.price <= hold_bar) {
             s.intent = Intent::Hold;
             s.power_w = bleed;
@@ -547,7 +547,7 @@ mod tests {
         // Every discharge comes after a charge (no time travel), and the
         // trajectory stays inside [floor, cap].
         let t = trajectory(&p, inp.soc, inp.capacity_wh);
-        assert!(t.iter().all(|&x| x >= 12.0 - 1e-6 && x <= 100.0 + 1e-6), "{t:?}");
+        assert!(t.iter().all(|&x| (12.0 - 1e-6..=100.0 + 1e-6).contains(&x)), "{t:?}");
         let first_dis = p.slots.iter().position(|s| s.intent == Intent::Discharge).unwrap();
         assert!(p.slots[..first_dis].iter().any(|s| s.intent == Intent::Charge));
     }

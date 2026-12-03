@@ -38,13 +38,11 @@ pub fn publish_state(c: &Client, base: &str, st: &State) {
         p("prices/area", st.prices.area.clone().into());
         p("prices/currency", st.prices.currency.clone().into());
         p("prices/today", st.prices.today.clone().into());
-        match st.prices.today_mean_eur_mwh {
-            Some(v) => p("prices/today_mean_eur_kwh", (v / 1000.0).into()),
-            None => {}
+        if let Some(v) = st.prices.today_mean_eur_mwh {
+            p("prices/today_mean_eur_kwh", (v / 1000.0).into());
         }
-        match st.prices.tomorrow_mean_eur_mwh {
-            Some(v) => p("prices/tomorrow_mean_eur_kwh", (v / 1000.0).into()),
-            None => {}
+        if let Some(v) = st.prices.tomorrow_mean_eur_mwh {
+            p("prices/tomorrow_mean_eur_kwh", (v / 1000.0).into());
         }
         if let Some(next) = st.prices.next_slots.first() {
             p("prices/next_eur_kwh", next.eur_kwh.into());

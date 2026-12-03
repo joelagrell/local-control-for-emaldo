@@ -157,7 +157,7 @@ fn run(bridge: Arc<Bridge>, relay: Arc<Relay>) {
         }
 
         if cfg.poll_power_flow_s > 0 && now >= next_power {
-            next_power = now + Duration::from_secs(cfg.poll_power_flow_s as u64);
+            next_power = now + Duration::from_secs(cfg.poll_power_flow_s);
             match e2e::read_power_flow(&bridge, &relay) {
                 // read_power_flow records the daily series itself.
                 Ok(_) => note_recovery(&bridge, &mut last_error, &mut errors),
@@ -166,7 +166,7 @@ fn run(bridge: Arc<Bridge>, relay: Arc<Relay>) {
         }
 
         if cfg.poll_settings_s > 0 && now >= next_settings {
-            next_settings = now + Duration::from_secs(cfg.poll_settings_s as u64);
+            next_settings = now + Duration::from_secs(cfg.poll_settings_s);
             match e2e::read_settings(&bridge, &relay) {
                 Ok(_) => note_recovery(&bridge, &mut last_error, &mut errors),
                 Err(e) => note_error(&bridge, &mut last_error, &mut errors, "settings", &e.to_string()),

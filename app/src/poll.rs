@@ -800,8 +800,7 @@ pub(crate) fn line_out_w(b: &[u8]) -> f64 {
 
 fn hex_to_bytes(h: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut it = h.split_whitespace();
-    while let Some(tok) = it.next() {
+    for tok in h.split_whitespace() {
         if let Ok(b) = u8::from_str_radix(tok, 16) {
             out.push(b);
         }

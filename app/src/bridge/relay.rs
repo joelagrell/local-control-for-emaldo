@@ -93,6 +93,12 @@ impl Override {
     }
 }
 
+/// group id -> accepted chat secrets with their capture time (most recent first).
+type ChatSecrets = HashMap<String, Vec<(String, u64)>>;
+
+/// cmd (type, mode) -> last device frame and its capture time.
+type SubCache = HashMap<[u8; 2], (Vec<u8>, u64)>;
+
 pub struct Relay {
     pub bridge: Arc<Bridge>,
     sock: UdpSocket,
@@ -104,9 +110,9 @@ pub struct Relay {
     msg_route: Mutex<HashMap<String, (SocketAddr, u64)>>,
     /// cmd (type, mode) -> last frame the device sent, for replay when the
     /// requesting peer has no live device session.
-    sub_cache: Mutex<HashMap<[u8; 2], (Vec<u8>, u64)>>,
+    sub_cache: Mutex<SubCache>,
     /// group id -> chat secrets currently accepted (most recent first).
-    chats: Mutex<HashMap<String, Vec<(String, u64)>>>,
+    chats: Mutex<ChatSecrets>,
     /// group id -> override table.
     overrides: Mutex<HashMap<String, Override>>,
     /// Ring of recent device frames for the control socket and the UI.
@@ -484,7 +490,7 @@ impl Relay {
         let Some(group) = group else { return };
         let Some(iv) = f.iv() else { return };
         let ct = body_after_content_type(f);
-        if ct.is_empty() || ct.len() % 16 != 0 {
+        if ct.is_empty() || !ct.len().is_multiple_of(16) {
             return;
         }
         for (chat, _) in self.chat_for(group.as_bytes()) {
@@ -577,7 +583,7 @@ impl Relay {
         }
         let Some(iv) = f.iv() else { return };
         let ct = body_after_content_type(f);
-        if ct.is_empty() || ct.len() % 16 != 0 {
+        if ct.is_empty() || !ct.len().is_multiple_of(16) {
             return;
         }
         for (chat, _) in self.chat_for(group.as_bytes()) {
@@ -755,19 +761,6 @@ impl Relay {
             .lock()
             .unwrap()
             .insert(msgid.to_string(), (addr, unix_s()));
-    }
-
-    /// Register a peer's address for reply routing (the internal E2E client
-    /// uses its own UDP socket and wants replies back on it).
-    pub fn watch(&self, end: &str, addr: SocketAddr, msgids: &[String]) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(end.to_string(), (addr, unix_s()));
-        let mut routes = self.msg_route.lock().unwrap();
-        for m in msgids {
-            routes.insert(m.clone(), (addr, unix_s()));
-        }
     }
 
     pub fn override_for_group(&self, group: &str) -> Option<Override> {

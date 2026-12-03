@@ -621,7 +621,7 @@ impl Default for PathsConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(default)]
@@ -901,23 +901,6 @@ impl Default for HardwareConfig {
         };
         hw.resolve();
         hw
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            mqtt: MqttConfig::default(),
-            web: WebConfig::default(),
-            hardware: HardwareConfig::default(),
-            device: DeviceConfig::default(),
-            admin: AdminConfig::default(),
-            policy: PolicyConfig::default(),
-            control: ControlConfig::default(),
-            prices: PricesConfig::default(),
-            solar: SolarConfig::default(),
-            paths: PathsConfig::default(),
-        }
     }
 }
 
@@ -1318,10 +1301,12 @@ mod profile_tests {
         // both must produce three inverters and one meter from what exists.
         for base in [0u32, 4] {
             let nodes: Vec<String> = (base..base + 4).map(|i| format!("/dev/ttyCH9344USB{i}")).collect();
-            let mut hw = HardwareConfig::default();
-            hw.inverter_ports = nodes[..3].to_vec();
-            hw.meter_port = nodes[3].clone();
-            hw.serial_port = nodes[0].clone();
+            let mut hw = HardwareConfig {
+                inverter_ports: nodes[..3].to_vec(),
+                meter_port: nodes[3].clone(),
+                serial_port: nodes[0].clone(),
+                ..Default::default()
+            };
             hw.resolve();
             assert_eq!(hw.inverter_ports.len(), 3);
             assert_eq!(hw.meter_port, nodes[3], "the meter is its own node");
@@ -1330,10 +1315,12 @@ mod profile_tests {
 
     #[test]
     fn absent_ch9344_ports_fall_back_to_the_present_ones() {
-        let mut hw = HardwareConfig::default();
-        hw.inverter_ports = vec!["/dev/ttyCH9344USB3".into(), "/dev/ttyCH9344USB0".into()];
-        hw.serial_port = "/dev/ttyCH9344USB3".into();
-        hw.meter_port = "/dev/ttyCH9344USB1".into();
+        let mut hw = HardwareConfig {
+            inverter_ports: vec!["/dev/ttyCH9344USB3".into(), "/dev/ttyCH9344USB0".into()],
+            serial_port: "/dev/ttyCH9344USB3".into(),
+            meter_port: "/dev/ttyCH9344USB1".into(),
+            ..Default::default()
+        };
         hw.resolve();
         // On a host without the CH9344 nothing is invented; where the nodes
         // exist the mapping is re-derived from what is present.
@@ -1347,16 +1334,20 @@ mod profile_tests {
 
     #[test]
     fn explicit_override_wins() {
-        let mut hw = HardwareConfig::default();
-        hw.inverter_ports = vec!["/tmp/ttyW".into()];
+        let mut hw = HardwareConfig {
+            inverter_ports: vec!["/tmp/ttyW".into()],
+            ..Default::default()
+        };
         hw.resolve(); // must not clobber the explicit single-port bench setup
         assert_eq!(hw.inverter_ports, vec!["/tmp/ttyW"]);
     }
 
     #[test]
     fn unknown_profile_ignored() {
-        let mut hw = HardwareConfig::default();
-        hw.profile = "mystery".into();
+        let mut hw = HardwareConfig {
+            profile: "mystery".into(),
+            ..Default::default()
+        };
         hw.inverter_ports.clear();
         hw.resolve();
         assert!(hw.inverter_ports.is_empty());

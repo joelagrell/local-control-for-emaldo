@@ -67,13 +67,10 @@ pub fn start(
         let bridge = bridge.clone();
         let map = map.clone();
         std::thread::spawn(move || {
+            // The threads end with the process; the resolver is not part of
+            // the graceful-relay-shutdown path.
             let mut buf = [0u8; 1024];
-            loop {
-                // The threads end with the process; the resolver is not part of
-                // the graceful-relay-shutdown path.
-                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                    break;
-                };
+            while let Ok((n, peer)) = sock.recv_from(&mut buf) {
                 let query = buf[..n].to_vec();
                 let bridge = bridge.clone();
                 let map = map.clone();
@@ -89,7 +86,6 @@ pub fn start(
 
     let tcp = {
         let bridge = bridge.clone();
-        let map = map;
         std::thread::spawn(move || {
             let Ok(listener) = std::net::TcpListener::bind((cfg.dns_bind.as_str(), cfg.dns_port))
             else {

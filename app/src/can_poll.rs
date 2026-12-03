@@ -49,7 +49,7 @@ fn din_id(typ: u8, complete: bool, page: u8, src: u8, dst: u8) -> u32 {
 
 /// Send a payload as one or more DIN pages (page 1 carries the count).
 fn send_paged(sock: &CanSocket, typ: u8, src: u8, dst: u8, data: &[u8]) -> Result<(), String> {
-    let pages = ((data.len() + 7) / 8).max(1);
+    let pages = data.len().div_ceil(8).max(1);
     let p = pages as u8;
     let mut off = 0;
     for page in 1..=pages {
@@ -327,14 +327,12 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                             b.cabinet, b.position));
                     }
                     let due = mos_asserted.get(&id).map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
-                    if due {
-                        if cfg.get().control.writes_enabled {
-                            let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, (b.cabinet << 4) | (b.position & 0x0F), &charge_mos_on_frame());
-                            mos_asserted.insert(id, Instant::now());
-                            telem.add_event("warn", "can", format!(
-                                "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
-                                b.cabinet, b.position));
-                        }
+                    if due && cfg.get().control.writes_enabled {
+                        let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, (b.cabinet << 4) | (b.position & 0x0F), &charge_mos_on_frame());
+                        mos_asserted.insert(id, Instant::now());
+                        telem.add_event("warn", "can", format!(
+                            "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
+                            b.cabinet, b.position));
                     }
                 } else {
                     if mos_alarmed.remove(&id) {

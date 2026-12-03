@@ -36,7 +36,7 @@ pub fn extract_frames(buf: &[u8]) -> (Vec<BmsFrame>, usize) {
     let mut consumed = 0usize;
     while i + 2 <= buf.len() {
         let len = buf[i] as usize;
-        if len < 2 || len > 128 {
+        if !(2..=128).contains(&len) {
             i += 1; // implausible length: garbage byte, resync
             consumed = i;
             continue;

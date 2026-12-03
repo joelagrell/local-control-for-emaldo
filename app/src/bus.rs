@@ -17,6 +17,9 @@ use crate::serial::SerialPort;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Per-port decoded blocks plus per-port errors from one poll sweep.
+pub type SweepResult = (Vec<(String, String)>, Vec<(usize, String)>);
+
 pub struct Bus {
     ports: Mutex<Vec<Option<SerialPort>>>,
 }
@@ -94,16 +97,6 @@ impl Bus {
         f(port).map_err(|e| e.to_string())
     }
 
-    pub fn read_input(
-        &self,
-        slave: u8,
-        addr: u16,
-        count: u16,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, String> {
-        self.with_port(|p| modbus::read_input_registers(p, slave, addr, count, timeout))
-    }
-
     pub fn read_holding(
         &self,
         slave: u8,
@@ -143,7 +136,7 @@ impl Bus {
         slow: (u16, u16),
         fast: (u16, u16),
         timeout: Duration,
-    ) -> (Vec<(String, String)>, Vec<(usize, String)>) {
+    ) -> SweepResult {
         let mut guard = self.ports.lock().unwrap();
         let mut out = Vec::new();
         let mut errs = Vec::new();
@@ -307,6 +300,7 @@ impl Bus {
     /// on the same port. The per-port verify read doubles as the next
     /// port's "line is quiet" settle. Returns per-port results
     /// (index, ok|error).
+    #[allow(clippy::too_many_arguments)]
     pub fn write_setpoint_all(
         &self,
         slave: u8,
@@ -334,7 +328,7 @@ impl Bus {
                     return Err(format!("short block {}B", b.len()));
                 }
                 let mut vals: Vec<u16> =
-                    b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                 if idx >= vals.len() {
                     return Err("reg outside block".into());
                 }

@@ -49,30 +49,32 @@ pub fn state_from_bridge(b: &Bridge) -> Option<telemetry::State> {
     let solar_w = num(p, "solar_w");
     let load_w = num(p, "addition_load_w") + num(p, "other_load_w") + num(p, "ev_w");
 
-    let mut st = telemetry::State::default();
-    st.updated_at = now;
-    st.grid = PowerReading {
-        net_w: grid_w,
-        import_w: grid_w.max(0.0),
-        export_w: (-grid_w).max(0.0),
-        derived: false,
-        source: "e2e".into(),
+    let mut st = telemetry::State {
         updated_at: now,
-    };
-    st.pv = PvState {
-        power_w: solar_w,
-        mppts: 0,
-    };
-    st.load = PowerReading {
-        net_w: load_w,
-        import_w: load_w.max(0.0),
-        export_w: 0.0,
-        derived: false,
-        source: "e2e".into(),
-        updated_at: crate::telemetry::now_unix(),
-    };
-    st.battery = BatteryState {
-        power_w: battery_w,
+        grid: PowerReading {
+            net_w: grid_w,
+            import_w: grid_w.max(0.0),
+            export_w: (-grid_w).max(0.0),
+            derived: false,
+            source: "e2e".into(),
+            updated_at: now,
+        },
+        pv: PvState {
+            power_w: solar_w,
+            mppts: 0,
+        },
+        load: PowerReading {
+            net_w: load_w,
+            import_w: load_w.max(0.0),
+            export_w: 0.0,
+            derived: false,
+            source: "e2e".into(),
+            updated_at: crate::telemetry::now_unix(),
+        },
+        battery: BatteryState {
+            power_w: battery_w,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -228,7 +230,7 @@ fn run(bridge: Arc<Bridge>) {
             bridge.note(
                 Level::Info,
                 "mqtt",
-                &format!("MQTT publisher connecting to {}", m.broker_url),
+                format!("MQTT publisher connecting to {}", m.broker_url),
             );
             client = Some(c);
         }

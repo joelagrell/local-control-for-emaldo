@@ -432,6 +432,7 @@ pub fn parse_reserve_schedule(p: &[u8]) -> Option<ReserveSchedule> {
 
 /// `0x19` set_reservemode (54 bytes). The battery range rides along on every
 /// write, so callers must pass it back even when unchanged.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_reserve_mode(
     mode: u8,
     clear_flag: u8,

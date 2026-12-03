@@ -480,8 +480,8 @@ impl Ui {
         // the battery range).
         let current = self.current_reserve();
         let mode = body.get("mode").and_then(|v| v.as_u64()).unwrap_or(current.2) as u8;
-        let smart = body.get("smart").and_then(|v| v.as_u64()).unwrap_or(current.0 as u64) as u8;
-        let emergency = body.get("emergency").and_then(|v| v.as_u64()).unwrap_or(current.1 as u64) as u8;
+        let smart = body.get("smart").and_then(|v| v.as_u64()).unwrap_or(current.0) as u8;
+        let emergency = body.get("emergency").and_then(|v| v.as_u64()).unwrap_or(current.1) as u8;
         let weekday = arr(body, "weekday");
         let weekend = arr(body, "weekend");
         let sync = body.get("sync").and_then(|v| v.as_u64()).unwrap_or(0) as u8;

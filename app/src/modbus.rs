@@ -344,10 +344,7 @@ fn read_registers_inner(
     let mut req = vec![slave, fc, (addr >> 8) as u8, addr as u8, (count >> 8) as u8, count as u8];
     req.extend_from_slice(&crc16(&req));
     let tx = send(port, &req, settle)?;
-    let frame = match expect_frame(port, slave, fc, count, timeout, tx) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
-    };
+    let frame = expect_frame(port, slave, fc, count, timeout, tx)?;
     if frame[1] & 0x80 != 0 {
         return Err(ModbusError::Exception(frame[2]));
     }
@@ -406,6 +403,7 @@ pub fn read_registers_fast(
     read_registers_inner(port, fc, slave, addr, count, timeout, false)
 }
 
+#[cfg(test)]
 pub fn read_input_registers(
     port: &mut SerialPort,
     slave: u8,

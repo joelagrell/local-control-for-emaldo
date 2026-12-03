@@ -402,7 +402,7 @@ fn main() {
                     for _ in 0..3 {
                         if let Ok(d) = modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
                             if d.len() >= 12 {
-                                blk = Some(d.chunks_exact(2).map(|x| u16::from_be_bytes([x[0], x[1]])).collect());
+                                blk = Some(d.as_chunks::<2>().0.iter().map(|x| u16::from_be_bytes([x[0], x[1]])).collect());
                                 break;
                             }
                         }
@@ -571,7 +571,7 @@ fn main() {
                 }
                 if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, 0x0FD8, 16, to) {
                     if d.len() >= 32 {
-                        return Some(d.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect());
+                        return Some(d.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect());
                     }
                 }
             }
@@ -675,7 +675,7 @@ fn main() {
         let so = if c.solar.enabled { solar::refresh(&dir, &c.solar).ok() } else { None };
         let (price_slots, pv_slots) = match pr {
             Ok(p) => {
-                let now = timectl::now_unix() as i64;
+                let now = timectl::now_unix();
                 let ps: Vec<(i64, f64)> = p
                     .slots
                     .iter()
@@ -710,7 +710,7 @@ fn main() {
             self_consumption_w: o.self_consumption_w,
             forced_idle: &[],
             sleep_min_slots: if c.policy.sleep.enabled { c.policy.sleep.min_slots } else { 0 },
-            now: timectl::now_unix() as i64,
+            now: timectl::now_unix(),
             slot_secs: 900,
         };
         let plan = optimizer::plan(&inputs);

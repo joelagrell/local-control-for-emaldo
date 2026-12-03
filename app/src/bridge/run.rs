@@ -465,7 +465,7 @@ fn run(config_path: &Path, state_override: Option<&str>) -> std::process::ExitCo
         n += 1;
         // Chat rotation: the module re-logs in every few minutes and the relay
         // keys sessions by group, so a rotation is issued on its own timer.
-        if cfg.chat_rotate_s > 0 && n % (cfg.chat_rotate_s / 2).max(1) == 0 {
+        if cfg.chat_rotate_s > 0 && n.is_multiple_of((cfg.chat_rotate_s / 2).max(1)) {
             if let (_, true) = api::rotate_chat(&bridge) {
                 bridge.log.write(log::Level::Info, "e2e", "chat secret rotated");
             }
@@ -743,14 +743,6 @@ fn parse_value_for(existing: &serde_json::Value, raw: &str) -> serde_json::Value
     }
 }
 
-/// JSON typing for `config key=value`: booleans, integers, comma lists, string.
-fn parse_value(raw: &str) -> serde_json::Value {
-    if raw.contains(',') {
-        return serde_json::Value::Array(raw.split(',').map(|p| parse_scalar(p.trim())).collect());
-    }
-    parse_scalar(raw)
-}
-
 fn parse_scalar(raw: &str) -> serde_json::Value {
     match raw {
         "true" => return serde_json::Value::Bool(true),
@@ -771,7 +763,7 @@ fn parse_scalar(raw: &str) -> serde_json::Value {
 fn config_show_cli(config_path: &Path) -> std::process::ExitCode {
     match config::Store::<config::Config>::load(config_path) {
         Ok(c) => {
-            let mut v = serde_json::to_value(&c.get()).unwrap_or_default();
+            let mut v = serde_json::to_value(c.get()).unwrap_or_default();
             if let Some(users) = v.get_mut("users").and_then(|u| u.as_object_mut()) {
                 for (_k, u) in users.iter_mut() {
                     if let Some(o) = u.as_object_mut() {

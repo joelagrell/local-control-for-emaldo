@@ -110,7 +110,7 @@ impl SerialPort {
         // "nothing arrived": re-poll until the deadline is spent.
         let deadline = std::time::Instant::now() + timeout;
         let mut rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
-        while rc >= 0 && rc > 0 && pfd.revents & libc::POLLIN != 0 {
+        while rc > 0 && pfd.revents & libc::POLLIN != 0 {
             use std::io::Read;
             match self.file.read(buf) {
                 Ok(n) if n > 0 => return Ok(n),

@@ -918,7 +918,7 @@ pub fn read_inverter_registers(
 #[allow(dead_code)]
 pub fn registers_u16(data: &[u8], len: u8) -> Vec<u16> {
     if data.len() == len as usize * 2 {
-        data.chunks_exact(2)
+        data.as_chunks::<2>().0.iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect()
     } else {

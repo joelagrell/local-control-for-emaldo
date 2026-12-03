@@ -265,10 +265,8 @@ impl Api {
         }
         // The registration token also rides in the URL tail.
         let tail = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-        if tail.len() >= 16 && tail.matches('.').count() <= 2 {
-            if self.bridge.ident.get().reg_token != tail {
-                let _ = self.bridge.ident.update(|i| i.reg_token = tail.clone());
-            }
+        if tail.len() >= 16 && tail.matches('.').count() <= 2 && self.bridge.ident.get().reg_token != tail {
+            let _ = self.bridge.ident.update(|i| i.reg_token = tail.clone());
         }
 
         let (chat, rotated) = self.rotate_chat();

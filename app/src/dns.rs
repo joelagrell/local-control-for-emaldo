@@ -17,7 +17,7 @@ fn nameservers() -> Vec<IpAddr> {
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("nameserver") {
-                if let Some(ip) = rest.trim().split_whitespace().next() {
+                if let Some(ip) = rest.split_whitespace().next() {
                     if let Ok(a) = ip.parse::<IpAddr>() {
                         out.push(a);
                     }
@@ -106,8 +106,7 @@ fn query(server: IpAddr, name: &str, qtype: u16) -> io::Result<Option<IpAddr>> {
     sock.set_read_timeout(Some(Duration::from_secs(2)))?;
     let id = (std::process::id() as u16) ^ 0x5A5A;
     let q = encode_query(id, name, qtype);
-    let port = if server.is_ipv4() { 53 } else { 53 };
-    sock.send_to(&q, SocketAddr::new(server, port))?;
+    sock.send_to(&q, SocketAddr::new(server, 53))?;
     let mut buf = [0u8; 512];
     match sock.recv(&mut buf) {
         Ok(n) => Ok(parse_answers(&buf[..n], qtype == 28)),
@@ -122,13 +121,11 @@ pub fn resolve(host: &str) -> io::Result<IpAddr> {
         return Ok(ip);
     }
     for ns in nameservers() {
-        match query(ns, host, 1) {
-            Ok(Some(ip)) => return Ok(ip),
-            _ => {}
+        if let Ok(Some(ip)) = query(ns, host, 1) {
+            return Ok(ip);
         }
-        match query(ns, host, 28) {
-            Ok(Some(ip)) => return Ok(ip),
-            _ => {}
+        if let Ok(Some(ip)) = query(ns, host, 28) {
+            return Ok(ip);
         }
     }
     use std::net::ToSocketAddrs;

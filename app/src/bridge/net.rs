@@ -35,10 +35,11 @@ impl Req {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
-    pub fn form(&self) -> Vec<(String, String)> {
-        emaldo_proto::codec::form_decode(&self.body)
-    }
 }
+
+/// SSE connection writer: when set, the response has no length and the
+/// writer runs until the client goes away or it returns.
+pub type StreamWriter = Box<dyn FnOnce(&mut dyn std::io::Write) + Send>;
 
 pub struct Resp {
     pub status: u16,
@@ -46,12 +47,12 @@ pub struct Resp {
     pub body: Vec<u8>,
     /// Server-sent events: when set, the response has no length and the writer
     /// runs until the client goes away or it returns.
-    pub stream: Option<Box<dyn FnOnce(&mut dyn std::io::Write) + Send>>,
+    pub stream: Option<StreamWriter>,
 }
 
 impl Resp {
     /// An open-ended `text/event-stream`: the closure owns the connection.
-    pub fn stream(writer: Box<dyn FnOnce(&mut dyn std::io::Write) + Send>) -> Resp {
+    pub fn stream(writer: StreamWriter) -> Resp {
         Resp {
             status: 200,
             headers: vec![
@@ -95,10 +96,6 @@ impl Resp {
             body: vec![],
             stream: None,
         }
-    }
-    pub fn status(mut self, code: u16) -> Resp {
-        self.status = code;
-        self
     }
     pub fn header(mut self, k: &str, v: &str) -> Resp {
         self.headers.push((k.into(), v.into()));
@@ -173,10 +170,10 @@ fn serve_conn(tcp: TcpStream, cfg: Arc<ServerConfig>, handler: Arc<dyn Handler>)
             Ok(r) => r,
             Err(_) => Resp::text(500, "internal error"),
         };
-        let mut io = rd.get_mut();
+        let io = rd.get_mut();
         // A streamed response owns the connection until the client leaves.
         let streaming = resp.stream.is_some();
-        write_response(&mut io, resp)?;
+        write_response(io, resp)?;
         if !keep || streaming {
             return Ok(());
         }

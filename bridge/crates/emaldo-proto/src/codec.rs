@@ -42,7 +42,7 @@ pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, Decr
 /// padded (the reference implementation strips 0x00..0x08 by hand). Returns the
 /// raw block-decrypted bytes.
 pub fn aes_cbc_decrypt_raw(key: &[u8], iv: &[u8], ct: &[u8]) -> Vec<u8> {
-    let mut buf = if ct.len() % 16 == 0 {
+    let mut buf = if ct.len().is_multiple_of(16) {
         Aes256Dec::new(&key32(key).into(), &iv16(iv).into())
             .decrypt_padded_vec_mut::<NoPadding>(ct)
             .unwrap_or_default()
@@ -86,7 +86,7 @@ pub fn hex_encode(d: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let b = s.as_bytes();

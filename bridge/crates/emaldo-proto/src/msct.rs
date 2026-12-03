@@ -669,7 +669,8 @@ mod tests {
         // session frames carry the time body; the command frames carry exactly
         // the payload handed to the builder.
         let slots96 = [0x80u8; 96];
-        let cases: [(&str, Vec<u8>, usize, &[u8], &[u8]); 6] = [
+        type Case<'a> = (&'a str, Vec<u8>, usize, &'a [u8], &'a [u8]);
+        let cases: [Case<'_>; 6] = [
             ("alive", alive_with(&c, &nonce, mid), 141, key_end.as_bytes(), b"{\"__time\":"),
             ("heartbeat", heartbeat(&c, &device, &nonce, mid), 216, key_chat.as_bytes(), b"{\"__time\":"),
             ("wake", wake(&c, &device, &nonce, mid), 193, key_chat.as_bytes(), b"{\"__time\":"),

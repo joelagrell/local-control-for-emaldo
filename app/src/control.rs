@@ -351,7 +351,7 @@ impl Controller {
             match self.bus.read_holding(slave, BLK_START, BLK_LEN, timeout) {
                 Ok(b) if b.len() as u16 >= BLK_LEN * 2 => {
                     let mut vals: Vec<u16> = b
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     vals[(req.register - BLK_START) as usize] = raw;
@@ -453,7 +453,7 @@ impl Controller {
         if (blk.len() as u16) < blk_len * 2 {
             return Err(format!("short block read: {}B", blk.len()));
         }
-        let words: Vec<u16> = blk.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let words: Vec<u16> = blk.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         for spec in HS_WRITABLE {
             if spec.addr >= blk_start && spec.addr < blk_start + blk_len {
                 let v = words[(spec.addr - blk_start) as usize];
@@ -507,7 +507,7 @@ impl Controller {
         // block with one FC16 per port and everything else with FC06.
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
-        let in_block = |a: u16| a >= BLK_START && a < BLK_START + BLK_LEN;
+        let in_block = |a: u16| (BLK_START..BLK_START + BLK_LEN).contains(&a);
         let want: Vec<(u16, u16)> = snap
             .as_object()
             .ok_or("bad snapshot format")?
@@ -543,7 +543,7 @@ impl Controller {
                     })
                     .map_err(|e| format!("read block: {e}"))?;
                     let mut vals: Vec<u16> =
-                        b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                        b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                     if vals.len() < BLK_LEN as usize {
                         return Err(format!("short block {}B", b.len()));
                     }
@@ -579,7 +579,7 @@ impl Controller {
                         self.bus.read_block_at_retry(i, slave, BLK_START, BLK_LEN, timeout)
                     })
                     .map_err(|e| format!("verify read: {e}"))?;
-                    b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+                    b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
                 };
                 for &(addr, val) in &verified {
                     let got = if in_block(addr) {

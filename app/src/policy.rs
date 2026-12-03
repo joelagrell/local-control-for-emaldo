@@ -611,7 +611,7 @@ pub fn compute_optimized(
     let forced_idle: Vec<i64> = prices
         .iter()
         .map(|(s, _)| *s)
-        .filter(|s| schedule_slot(&policy, *s) == Some(0x00))
+        .filter(|s| schedule_slot(policy, *s) == Some(0x00))
         .collect();
     let inputs = crate::optimizer::Inputs {
         prices: &prices,
@@ -741,12 +741,13 @@ mod tests {
     use crate::telemetry::State;
 
     fn cfg_with(mode: &str) -> PolicyConfig {
-        let mut c = PolicyConfig::default();
-        c.mode = mode.into();
-        c.charge_limit_w = 2000;
-        c.discharge_limit_w = 1500;
-        c.reserve_percent = 20.0;
-        c
+        PolicyConfig {
+            mode: mode.into(),
+            charge_limit_w: 2000,
+            discharge_limit_w: 1500,
+            reserve_percent: 20.0,
+            ..Default::default()
+        }
     }
 
     fn state_with_soc(soc: f64) -> State {
@@ -956,13 +957,14 @@ mod opt_tests {
     }
 
     fn cfg_opt() -> PolicyConfig {
-        let mut c = PolicyConfig::default();
-        c.enabled = true;
-        c.mode = "optimize".into();
-        c.reserve_percent = 20.0;
-        c.charge_limit_w = 3000;
-        c.discharge_limit_w = 3000;
-        c
+        PolicyConfig {
+            enabled: true,
+            mode: "optimize".into(),
+            reserve_percent: 20.0,
+            charge_limit_w: 3000,
+            discharge_limit_w: 3000,
+            ..Default::default()
+        }
     }
 
     #[test]

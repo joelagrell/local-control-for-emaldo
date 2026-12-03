@@ -91,7 +91,7 @@ pub fn probe_custom(
             match res {
                 Ok(d) => {
                     let regs = d
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     out.push(Observation {
@@ -200,7 +200,7 @@ pub fn probe_port(port: &str, baud: u32, slaves: &[u8], timeout: Duration) -> Ve
             match res {
                 Ok(d) => {
                     let regs = d
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     out.push(Observation {

@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard};
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -390,7 +390,7 @@ fn stamp_of(path: &Path) -> u64 {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            (secs << 20) ^ (m.len() & 0xffff_f)
+            (secs << 20) ^ (m.len() & 0x000f_ffff)
         })
         .unwrap_or(0)
 }
@@ -450,10 +450,6 @@ impl<T: serde::de::DeserializeOwned + Serialize + Default> Store<T> {
         T: Clone,
     {
         self.value.read().unwrap().clone()
-    }
-
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.value.read().unwrap()
     }
 
     pub fn update<F: FnOnce(&mut T) -> R, R>(&self, f: F) -> std::io::Result<R> {

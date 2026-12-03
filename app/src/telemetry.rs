@@ -298,6 +298,7 @@ pub fn derive_load(st: &mut State) {
 /// load, charge is a sink): Addition = PV + Grid − Battery − Vehicle −
 /// KeepOn. With `load` derived by `derive_load` this is
 /// load − vehicle − keepon.
+#[cfg(test)]
 pub fn addition_w(st: &State) -> f64 {
     st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w - st.keepon_w
 }

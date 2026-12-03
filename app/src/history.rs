@@ -95,8 +95,7 @@ fn current_price(t: &TelemStore) -> f64 {
     st.prices
         .next_slots
         .iter()
-        .filter(|s| s.start as i64 <= now + 900)
-        .last()
+        .rfind(|s| s.start as i64 <= now + 900)
         .map(|s| s.eur_kwh)
         .unwrap_or(0.0)
 }
