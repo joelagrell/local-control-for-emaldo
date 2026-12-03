@@ -2,7 +2,14 @@
 
 Dated entries, newest first.
 
-## 2026-12-03 — Go legacy skeleton removed
+## v0.5.2 — 2026-12-03
+
+Housekeeping release: the superseded Go skeleton and the pre-bridge
+live-capture tooling are removed (both stay in git history), and the
+software version is now visible everywhere — the HA MQTT discovery device
+block carries `sw_version`, the web API's `/api/v1/status` answers with a
+`version` field in both roles, and the bridge workspace version is aligned
+with the app so the single binary reports one number.
 
 The original FW-1 Go skeleton (`cmd/emaldo-local`, `cmd/manifest-tool`,
 `internal/{config,web,mqtt,hermes,telemetry,bled,ota,display}`, `go.mod`,
@@ -14,11 +21,6 @@ tooling went with it (`scripts/run_stack.sh`, the capture variant of
 `e2e_relay.py`, `mitm/probe_tls.py`, and the capture-session log that was
 misfiled as `scripts/README.md`) — all superseded by the emulator bench and
 the bridge.
-
-Also unreleased: the HA MQTT discovery device block now carries
-`sw_version` (from `CARGO_PKG_VERSION`), and the bridge workspace version
-was aligned with the app at 0.5.1 so both halves of the single binary
-report the same number.
 
 ## v0.5.1 — 2026-12-03
 
