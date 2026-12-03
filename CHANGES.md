@@ -2,6 +2,17 @@
 
 Dated entries, newest first.
 
+## v0.4.0 — 2026-12-03
+
+Sleep mode grows up: the optimizer now plans the **full horizon** —
+sale blocks funded by the cheapest preceding slots, so a cheap night
+buys tomorrow's peak even from an empty battery — and the plan chart
+tells the whole story: projected battery-% line, labelled sleep bands,
+and a note that the plan is a living prediction. Sleep now also defends
+the battery below the absolute-min floor (a sleeping battery loses
+nothing), and the bleed estimate heals itself when the hold is
+undersized. Details in the dated entries below.
+
 ## 2026-12-03 (night, later) — Full-trajectory planning; plan chart shows battery % and sleep
 
 - **The optimizer plans the whole horizon, not just the current charge.**
