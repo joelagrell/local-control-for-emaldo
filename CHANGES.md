@@ -2,6 +2,17 @@
 
 Dated entries, newest first.
 
+## v0.5.1 — 2026-12-03
+
+Patch release for the deploy path: updating a driver-mode box no longer
+switches it to the bridge role (the installer restarts whichever role was
+running; fresh installs default to the driver), and a bridge-side
+`config key=value` write no longer wipes the driver role's settings —
+UI password, plain-HTTP listener, hardware — from the shared config.json.
+Also the clippy-clean baseline (zero warnings across both crates, one real
+bug fixed in the serial poll loop) and a pre-commit hook that gates on
+clippy + tests. Details in the dated entries below.
+
 ## 2026-12-03 (late, deploy fixes) — Updates keep the running role and the whole config
 
 Two deploy-path bugs that together took the box down on a routine update:
