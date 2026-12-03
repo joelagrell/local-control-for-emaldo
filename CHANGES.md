@@ -2,6 +2,42 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (night, latest) — Plain-language web UI, Advanced toggle, labelled schedule slots
+
+- **The web UI now speaks plain language.** The policy engine generates a
+  one-sentence summary alongside the technical reason
+  (`policy.summary`, built in `policy.rs::plain_summary`): "Cost
+  optimizer: charging at 3.0 kW — electricity is cheap right now (0.05
+  EUR/kWh)" instead of "optimize: soc=47% floor=28% …". The write
+  controller does the same for its last command
+  (`control.last_plain`, `control.rs::plain_write_result`): "Battery
+  power target set to 0 W (idle) — confirmed by the inverter" instead of
+  "0x0fd8 max_power=0 -> written+verified". The raw strings stay
+  available in a "Technical details" fold (advanced view), the logs and
+  MQTT. Both are unit-tested.
+- **Advanced toggle in the nav bar.** Day-to-day operation (overview,
+  history, plan mode auto/optimize, schedule, settings, password) is
+  always visible; technical panes are hidden until the operator opts in
+  (persisted in localStorage): the System and Logs tabs, the Diagnostics
+  card (slave walk + raw registers), the raw register/sources cards, the
+  optimizer tuning knobs and hardware toggles in Settings, the raw
+  config view, the write counter, and the manual idle/charge/discharge
+  modes in the mode selector (the active mode always stays selectable).
+- **Schedule tab labelled.** A line above the grid states which day(s)
+  the table applies to ("repeats every day — today is …"; two dates when
+  the bridge role serves a 2-day table), every slot shows its exact
+  quarter-hour range (00:00–00:15 …), the action names are spelled out
+  ("no override", "charge to high %", …), the markers say what they mean
+  (charge/discharge target), and the grid is 8 columns so the labels
+  don't truncate.
+- **Diagnostics explained.** The slave-walk card now says what a slave
+  walk is (a read-only probe of each RS-485 device address) and when to
+  use it.
+- Header padding fixed (the "emaldo-local" title no longer sits flush
+  against the left edge).
+- Manual updated for all of the above; overview/plan/schedule/settings/
+  system screenshots retaken.
+
 ## 2026-12-03 (night, later) — Day schedule in driver mode (hard constraints, honored by optimize); read-only is the flagged exception
 
 - **Schedule tab and `/api/v1/schedule` now exist in the driver role.**

@@ -250,6 +250,7 @@ impl Actuator for E2eActuator {
             self.set(|a| {
                 a.writes_enabled = false;
                 a.last_result = format!("WOULD-WRITE override ({} slots): {reason}", slots.len());
+                a.last_plain = "Your schedule would be sent to the module — read-only mode, nothing was sent.".into();
                 a.confirmed_w = None;
             });
             return;
@@ -266,6 +267,7 @@ impl Actuator for E2eActuator {
                         "override written ({} slots, high {high} low {low}): {reason}",
                         slots.len()
                     );
+                    a.last_plain = "Your schedule was sent to the module and is active.".into();
                     a.confirmed_w = if verified { Some(watts) } else { None };
                 });
                 *self.last_table.lock().unwrap() = Some(slots);
@@ -273,6 +275,7 @@ impl Actuator for E2eActuator {
             Err(e) => self.set(|a| {
                 a.writes_enabled = true;
                 a.last_result = format!("override write failed: {e}");
+                a.last_plain = format!("Sending your schedule to the module failed: {e}");
                 a.confirmed_w = None;
             }),
         }

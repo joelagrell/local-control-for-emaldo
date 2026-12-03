@@ -115,7 +115,7 @@
 .mono { font-family:ui-monospace,monospace; }
 .chart { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
 .chart:fullscreen { width:100vw; height:100vh; border-radius:0; }
-.slots { display:grid; grid-template-columns:repeat(12,1fr); gap:4px; margin:8px 0; }
+.slots { display:grid; grid-template-columns:repeat(8,1fr); gap:6px 4px; margin:8px 0; }
 .slots select { width:100%; font-size:11px; padding:2px; }
 label { display:block; margin:8px 0 2px; color:var(--mut); font-size:12px; }
 /* Tables inside a grid card must fit the card, not the viewport: a fixed
@@ -134,13 +134,21 @@ input, select { background:#0d1117; color:var(--fg); border:1px solid #30363d; b
 button { background:var(--acc); color:#04140f; border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
 button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
-header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; max-width:860px; margin:0 auto; padding:16px 16px 0; }
 header nav { display:flex; gap:6px; flex-wrap:wrap; }
 header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
 header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
 .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#ffffff14; }
 .badge.ok { background:#28c7a633; color:var(--acc2); }
 .badge.warn { background:#ff6b6b22; color:#ff9d9d; }
+
+/* Advanced mode: technical panes stay hidden until the operator opts in. */
+body:not(.adv) [data-adv] { display:none !important; }
+#adv-toggle.on { background:var(--acc); color:#04140f; font-weight:700; }
+
+/* Schedule grid: each slot shows its quarter-hour range above the select. */
+.slots > div { min-width:0; }
+.slot-time { font-size:9px; color:var(--mut); text-align:center; white-space:nowrap; margin-bottom:1px; }
 
 </style>
 </head>
@@ -153,8 +161,9 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
     <button data-tab="plan" data-pane="plan">Plan</button>
     <button data-tab="schedule" data-pane="schedule">Schedule</button>
     <button data-tab="settings" data-pane="settings">Settings</button>
-    <button data-tab="system" data-pane="system">System</button>
-    <button data-tab="logs" data-pane="logs">Logs</button>
+    <button data-tab="system" data-pane="system" data-adv>System</button>
+    <button data-tab="logs" data-pane="logs" data-adv>Logs</button>
+    <button id="adv-toggle" title="Show technical panes and options">Advanced</button>
   </nav>
   <div id="mode" class="badge">…</div>
 </header>
@@ -248,7 +257,7 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
     <h2>Device tree</h2>
     <div class="tree" id="s_tree">–</div>
   </div>
-  <div class="card" data-pane="driver">
+  <div class="card" data-pane="driver" data-adv>
     <h2>Battery registers</h2>
     <div id="d_sources" class="small"></div>
   </div>
@@ -276,12 +285,16 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
     <h2>Policy &amp; control <span class="pill" id="c_writes">…</span></h2>
     <div class="row">
       <div><div class="muted small">Mode</div><div class="big" id="c_mode">–</div></div>
-      <div><div class="muted small">Setpoint</div><div class="big" id="c_setpoint">–</div></div>
-      <div><div class="muted small">Writes</div><div class="big" id="c_wcount">–</div></div>
+      <div><div class="muted small">Battery power target</div><div class="big" id="c_setpoint">–</div></div>
+      <div data-adv><div class="muted small">Commands sent</div><div class="big" id="c_wcount">–</div></div>
     </div>
-    <p class="muted small" id="c_modehelp"></p>
-    <p class="muted small" id="c_reason"></p>
+    <p class="small" id="c_reason"></p>
     <p class="muted small" id="c_last"></p>
+    <p class="muted small" id="c_modehelp"></p>
+    <details data-adv><summary class="muted small">Technical details</summary>
+      <p class="muted small mono" id="c_reason_raw"></p>
+      <p class="muted small mono" id="c_last_raw"></p>
+    </details>
     <div id="planner_wrap">
       <div class="legend">
         <span>48-hour cost plan</span>
@@ -321,10 +334,15 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
       this installation's config and the plan is what reaches the module.</p>
     <p class="muted small" id="c_links"></p>
   </div>
-  <div class="card" data-pane="driver">
+  <div class="card" data-pane="driver" data-adv>
     <h2>Diagnostics</h2>
-    <p class="muted small">Read-only bus scan: walks slave ids 1–10 and 240–250 with a 1-register read.</p>
+    <p class="muted small"><b>Slave walk</b> — a read-only scan of the RS-485 bus. Every device on that bus
+      (each inverter, and any meter or sensor) answers to a numeric address called a <i>slave id</i>. The walk
+      asks each address in a fixed list (1–10 and 240–250) a harmless one-register question and records which
+      ones answer. Use it after rewiring or when a device seems to be missing; it never writes anything.
+      The result appears under Events (System tab).</p>
     <button id="do-walk">Run slave walk</button> <span id="walk-msg" class="muted small"></span>
+    <p class="muted small" style="margin-top:10px">Raw register values as last read (hex) — for troubleshooting:</p>
     <table id="s_raw"><tr><th>block</th><th>value</th></tr></table>
   </div>
 </section>
@@ -342,10 +360,11 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
       optimizer's charge/discharge planning entirely. Discharge slots respect the reserve and absolute-min floors.
       Slots set to <i>none</i> leave the quarter-hour to the optimizer.</p>
     <div class="row">
-      <label>High marker % <input id="ov-high" type="number" min="0" max="100" value="72"></label>
-      <label>Low marker % <input id="ov-low" type="number" min="0" max="100" value="20"></label>
+      <label>High marker % (charge target) <input id="ov-high" type="number" min="0" max="100" value="72"></label>
+      <label>Low marker % (discharge target) <input id="ov-low" type="number" min="0" max="100" value="20"></label>
       <label>Enabled <input id="ov-enable" type="checkbox"></label>
     </div>
+    <p class="small" id="sched-days"></p>
     <div class="row">
       <select id="bulk"></select>
       <button id="apply-bulk">Apply to all slots</button>
@@ -392,7 +411,7 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
     </div>
     <p><button id="save-ec">Write emergency charge</button> <span id="ec-msg" class="muted small"></span></p>
   </div>
-  <div class="card" data-pane="bridge">
+  <div class="card" data-pane="bridge" data-adv>
     <h2>Read-only in this protocol</h2>
     <ul id="readonly" class="muted small"></ul>
   </div>
@@ -435,25 +454,25 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
     <button id="add-string" class="ghost">+ add string</button>
     <h3>Battery / hardware</h3>
     <div class="row">
-      <div><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
+      <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
       <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="20"></div>
       <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="20"></div>
-      <div><label>Optimizer: min price spread (EUR/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
-      <div><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>
-      <div><label>Optimizer: max charge to SOC (%)</label><input id="cfg_opt_max" type="number" value="100"></div>
-      <div><label>CAN listen (BMS)</label><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label>CAN active poll (takeover)</label><select id="cfg_can_poll"><option value="false">off</option><option value="true">on</option></select></div>
-      <div><label>Grid meter</label><select id="cfg_meter"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label>Poll interval (s)</label><input id="cfg_poll" type="number" value="5"></div>
+      <div data-adv><label>Optimizer: min price spread (EUR/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
+      <div data-adv><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>
+      <div data-adv><label>Optimizer: max charge to SOC (%)</label><input id="cfg_opt_max" type="number" value="100"></div>
+      <div data-adv><label>CAN listen (BMS)</label><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div>
+      <div data-adv><label>CAN active poll (takeover)</label><select id="cfg_can_poll"><option value="false">off</option><option value="true">on</option></select></div>
+      <div data-adv><label>Grid meter</label><select id="cfg_meter"><option value="true">on</option><option value="false">off</option></select></div>
+      <div data-adv><label>Poll interval (s)</label><input id="cfg_poll" type="number" value="5"></div>
       <div><label>Device name</label><input id="cfg_device_name"></div>
-      <div><label>Display enabled</label><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
+      <div data-adv><label>Display enabled</label><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div>
+      <div data-adv><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
     </div>
-    <p class="muted small">Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
+    <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
       for a different model.</p>
     <p><button id="save-settings" class="primary">Save settings</button>
       <button id="reload-config">Reload</button> <span id="cfg_msg" class="muted small"></span></p>
-    <details><summary class="muted small">Raw configuration (read-only)</summary><pre id="s_cfg" class="mono small">–</pre></details>
+    <details data-adv><summary class="muted small">Raw configuration (read-only)</summary><pre id="s_cfg" class="mono small">–</pre></details>
   </div>
 
   <div class="card">

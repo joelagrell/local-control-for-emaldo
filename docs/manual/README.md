@@ -22,6 +22,13 @@ browser shows a one-time warning there.
 
 ![Login screen](images/login.png)
 
+The web app keeps day-to-day operation simple: the tabs and fields you need
+to choose between cost optimization and automatic mode, and to override
+individual quarter-hours, are always visible. Everything technical —
+diagnostics, raw registers, tuning knobs, the System and Logs tabs — sits
+behind the **Advanced** toggle in the navigation bar (the choice is
+remembered by the browser).
+
 ## 1. Logging in
 
 Enter the admin username and password on the login screen. The first time
@@ -56,10 +63,13 @@ The system always runs one of five modes, set on the **Plan** tab under
 | Mode | What it does |
 |---|---|
 | **optimize** | Recommended. Plans the day using electricity prices and the PV forecast: charges when energy is cheap, discharges when it is expensive. Everything below about the planner applies to this mode. |
-| auto | Hands off — the hardware is left entirely alone. |
-| idle | Battery held at 0 W (it still loses its ~170 W housekeeping draw). |
-| charge | Charge at the configured limit until 72 % SOC. |
-| discharge | Discharge at the configured limit down to the reserve. |
+| auto | Hands off — the hardware is left entirely alone (any schedule overrides still apply). |
+| idle *(advanced)* | Battery held at 0 W (it still loses its ~170 W housekeeping draw). |
+| charge *(advanced)* | Charge at the configured limit until 72 % SOC. |
+| discharge *(advanced)* | Discharge at the configured limit down to the reserve. |
+
+The three manual modes appear in the mode selector only with the
+**Advanced** toggle on.
 
 Two floors protect the battery in every mode except `auto`:
 
@@ -77,19 +87,32 @@ Two floors protect the battery in every mode except `auto`:
 The chart shows the day-ahead electricity price per quarter hour together
 with the plan: which slots the battery will charge in, discharge in, or
 sit out. The plan is recomputed whenever an input changes (new prices, new
-PV forecast, a 15-minute boundary, SOC drift), and the **reason line**
-under the chart states the current decision in plain numbers, e.g.:
+PV forecast, a 15-minute boundary, SOC drift). Under the chart, the
+**status line** states the current decision in plain language, e.g.:
+
+> Cost optimizer: charging at 3.0 kW — electricity is cheap right now
+> (0.05 EUR/kWh).
+
+or, below the protected minimum:
+
+> The battery is at its protected minimum (20%). It is held there with
+> 176 W from the grid so it cannot drain any further.
+
+The last command sent to the hardware is translated the same way ("Battery
+power target set to 0 W (idle) — confirmed by the inverter"). With the
+**Advanced** toggle on, a *Technical details* fold under the status line
+shows the raw planner numbers behind the decision, e.g.:
 
 ```
 optimize: soc=47% floor=28% cap=100%, 96 slots, charge 3.75 kWh,
 discharge 3.75 kWh, bar 0.302 EUR/kWh, hold 3x167W
 ```
 
-Reading it: with the battery at 47 %, the planner will buy 3.75 kWh in the
-cheapest slots and sell 3.75 kWh back in slots above 0.302 EUR/kWh; in 3
-cheap slots it holds the battery at +167 W (buying the housekeeping draw
-from the grid because that is cheaper than draining the battery and
-recharging later at a loss).
+Reading the raw line: with the battery at 47 %, the planner will buy
+3.75 kWh in the cheapest slots and sell 3.75 kWh back in slots above
+0.302 EUR/kWh; in 3 cheap slots it holds the battery at +167 W (buying the
+housekeeping draw from the grid because that is cheaper than draining the
+battery and recharging later at a loss).
 
 Things worth knowing:
 
@@ -120,15 +143,17 @@ cheap hours and the SOC rising accordingly.
 ![Schedule tab](images/schedule.png)
 
 A fixed daily schedule of 96 quarter-hour slots (slot 0 = 00:00 local,
-repeating every day) that acts as **hard constraints** on top of whatever
+repeating every day — a line above the grid states which day(s) the table
+applies to, and every slot is labelled with its exact time range, e.g.
+`14:00–14:15`) that acts as **hard constraints** on top of whatever
 mode is active. Each slot is one of:
 
-- **none** — leave the quarter-hour to the mode/optimizer (the default);
-- **idle** — battery held at 0 W;
-- **charge-low / charge-high / charge-100** — charge until the SOC reaches
-  the low marker, the high marker, or 100 %;
-- **discharge-low / discharge-high** — discharge until the SOC falls to
-  the low/high marker.
+- **no override** — leave the quarter-hour to the mode/optimizer (the default);
+- **idle (0 W)** — battery held at 0 W;
+- **charge to low % / charge to high % / charge to 100 %** — charge until
+  the SOC reaches the low marker, the high marker, or 100 %;
+- **discharge to low % / discharge to high %** — discharge until the SOC
+  falls to the low/high marker.
 
 In **optimize** mode the active slot beats the plan, and slots forced to
 *idle* are excluded from the optimizer's charge/discharge planning
@@ -154,25 +179,31 @@ The settings you are likely to touch:
 - **Battery / hardware**
   - *Reserve (%)* — the discharge floor (§3).
   - *Absolute min SOC (%)* — the always-defended floor (§3). Default 20.
-  - *Optimizer: min price spread* — minimum price difference (EUR/kWh)
-    between charge and discharge before the optimizer bothers cycling the
-    battery; protects against trading for pennies and losing to
-    conversion losses.
-  - *Optimizer: round-trip efficiency* — used to price in conversion
-    losses; leave at the default unless you have measured your own.
-  - *Optimizer: max charge to SOC (%)* — upper charge target.
+  - *(advanced)* *Optimizer: min price spread* — minimum price difference
+    (EUR/kWh) between charge and discharge before the optimizer bothers
+    cycling the battery; protects against trading for pennies and losing
+    to conversion losses.
+  - *(advanced)* *Optimizer: round-trip efficiency* — used to price in
+    conversion losses; leave at the default unless you have measured your
+    own.
+  - *(advanced)* *Optimizer: max charge to SOC (%)* — upper charge target.
 - **MQTT / Home Assistant** — broker address and credentials (§8).
 - **Password** — change the admin password.
 
-## 8. System tab
+## 8. System tab (advanced)
 
 ![System tab](images/system.png)
 
-Which role the box runs (driver = this software owns the hardware;
-bridge = the vendor app owns it), the raw configuration, and the
-**Events** log — price fetches, plan changes, every write to the
-hardware, and warnings all show up here. This is the first place to look
-when something seems off.
+Visible with the **Advanced** toggle on. Which role the box runs (driver =
+this software owns the hardware; bridge = the vendor app owns it), the raw
+configuration, and the **Events** log — price fetches, plan changes, every
+write to the hardware, and warnings all show up here. This is the first
+place to look when something seems off.
+
+The Plan tab's **Diagnostics** card is likewise advanced: its *slave walk*
+is a read-only scan of the RS-485 bus that probes each device address
+("slave id") to see which inverters/meters answer — useful after rewiring
+or when a device seems missing.
 
 When the box runs the bridge role instead, one extra tab appears:
 **Logs** (the raw log file of the vendor-facing bridge).

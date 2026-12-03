@@ -82,6 +82,10 @@ pub struct PolicyInfo {
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,
     pub reason: String,
+    /// Plain-language version of `reason` for the web UI ("Charging —
+    /// electricity is cheap right now"). Generated in policy.rs.
+    #[serde(default)]
+    pub summary: String,
     /// Measured housekeeping bleed (W the battery loses at setpoint 0,
     /// EMA). Feeds the optimizer's hold decisions; see policy.rs.
     #[serde(default)]
@@ -96,6 +100,9 @@ pub struct ControlInfo {
     pub writes_enabled: bool,
     pub write_count: u64,
     pub last_result: String,
+    /// Plain-language version of `last_result` for the web UI.
+    #[serde(default)]
+    pub last_plain: String,
     pub snapshot_taken: bool,
 }
 

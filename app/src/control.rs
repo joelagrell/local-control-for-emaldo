@@ -80,6 +80,43 @@ pub struct WriteRecord {
     pub reason: String,
 }
 
+/// Plain-language version of a write record for the web UI ("Battery power
+/// target set to 0 W (idle) — confirmed by the inverter"). The technical
+/// `register name=value -> result` form stays in `last_result`.
+fn plain_write_result(rec: &WriteRecord) -> String {
+    if matches!(rec.name.as_str(), "max_power" | "bat_max_power" | "mppt_max_power") {
+        let w = rec.value.abs();
+        let dir = if rec.value > 0 {
+            "charging"
+        } else if rec.value < 0 {
+            "discharging"
+        } else {
+            "idle"
+        };
+        return match rec.result.as_str() {
+            "written+verified" => {
+                format!("Battery power target set to {w} W ({dir}) — confirmed by the inverter")
+            }
+            "would-write" => {
+                format!("Battery power target would be set to {w} W ({dir}) — read-only mode, nothing was sent")
+            }
+            r if r.starts_with("rejected") => format!("Power target change refused: {r}"),
+            r => format!("Setting the power target failed: {r}"),
+        };
+    }
+    let what = match rec.name.as_str() {
+        "ac_on_off" | "boost_on_off" => "inverter switch",
+        "bat_charge_voltage" | "bat_charge_voltage2" => "charge voltage",
+        other => other,
+    };
+    match rec.result.as_str() {
+        "written+verified" => format!("{what} set to {} — confirmed by the hardware", rec.value),
+        "would-write" => format!("{what} would be set to {} — read-only mode, nothing was sent", rec.value),
+        r if r.starts_with("rejected") => format!("{what} change refused: {r}"),
+        r => format!("Setting {what} failed: {r}"),
+    }
+}
+
 pub struct Controller {
     cfg: Arc<ConfigStore>,
     telem: Arc<TelemStore>,
@@ -100,6 +137,8 @@ pub struct WorkerStatus {
     pub writes_enabled: bool,
     pub write_count: u64,
     pub last_result: String,
+    /// Plain-language version of `last_result` for the web UI.
+    pub last_plain: String,
     pub snapshot_taken: bool,
     /// Last verified value per register (what the hardware confirmed).
     #[serde(skip)]
@@ -171,6 +210,7 @@ impl Controller {
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
             st.last_result = format!("{} {}={} -> {}", rec.register, rec.name, rec.value, rec.result);
+            st.last_plain = plain_write_result(&rec);
             st.write_count += 1;
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
@@ -182,6 +222,7 @@ impl Controller {
                 s.control.writes_enabled = self.cfg.get().control.writes_enabled;
                 s.control.write_count = snap.write_count;
                 s.control.last_result = snap.last_result.clone();
+                s.control.last_plain = snap.last_plain.clone();
                 s.control.snapshot_taken = snap.snapshot_taken;
             });
         }
@@ -636,6 +677,8 @@ pub struct Applied {
     pub writes_enabled: bool,
     pub write_count: u64,
     pub last_result: String,
+    /// Plain-language version of `last_result` (see control.rs).
+    pub last_plain: String,
     pub snapshot_taken: bool,
     /// Setpoint the actuator has confirmed, in watts (+ = charging).
     pub confirmed_w: Option<i32>,
@@ -677,6 +720,7 @@ impl Actuator for RegisterActuator {
             writes_enabled: st.writes_enabled,
             write_count: st.write_count,
             last_result: st.last_result.clone(),
+            last_plain: st.last_plain.clone(),
             snapshot_taken: st.snapshot_taken,
             confirmed_w: st
                 .verified
@@ -734,5 +778,28 @@ mod tests {
         };
         assert!(journal.contains(&clamped), "{journal}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_write_result_translates_the_record() {
+        let rec = |name: &str, value: i32, result: &str| WriteRecord {
+            ts: 0,
+            source: "policy".into(),
+            register: "0x0fd8".into(),
+            name: name.into(),
+            value,
+            result: result.into(),
+            reason: String::new(),
+        };
+        let p = plain_write_result(&rec("max_power", 0, "written+verified"));
+        assert!(p.contains("0 W") && p.contains("idle") && p.contains("confirmed"), "{p}");
+        let p = plain_write_result(&rec("max_power", 2000, "written+verified"));
+        assert!(p.contains("2000 W") && p.contains("charging"), "{p}");
+        let p = plain_write_result(&rec("max_power", -1500, "would-write"));
+        assert!(p.contains("1500 W") && p.contains("discharging") && p.contains("read-only"), "{p}");
+        let p = plain_write_result(&rec("max_power", 9000, "rejected: out of range -3600..3600"));
+        assert!(p.contains("refused"), "{p}");
+        let p = plain_write_result(&rec("ac_on_off", 1, "written+verified"));
+        assert!(p.contains("inverter switch"), "{p}");
     }
 }

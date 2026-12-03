@@ -206,7 +206,7 @@ async function doLogout() {
 
 async function startApp() {
   show("overview");
-  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("on", x.dataset.tab === "overview"));
+  document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === "overview"); });
   await loadStatus();
   startStream();
   loadHistory();
@@ -262,14 +262,40 @@ function startStream() {
 
 // ---------------------------------------------------------------- bridge
 
-const MODE_NAME = { auto: "Limits & schedule", optimize: "Cost Optimizer", idle: "Idle", charge: "Charge", discharge: "Discharge" };
+const MODE_NAME = { auto: "Auto (limits & schedule)", optimize: "Cost optimizer", idle: "Idle", charge: "Charge", discharge: "Discharge" };
 const MODE_HELP = {
-  "auto": "Limits & schedule — applies your charge/discharge limits and reserve, and any 96-slot override schedule. No price or forecast logic.",
-  "optimize": "Cost Optimizer — plans quarter-hours using the day-ahead prices and PV forecast: charges when energy is cheap or PV is abundant, discharges when it is expensive, within your reserve and limits.",
+  "auto": "Auto — applies your charge/discharge limits and reserve, and any 96-slot override schedule. No price or forecast logic.",
+  "optimize": "Cost optimizer — plans quarter-hours using the day-ahead prices and PV forecast: charges when energy is cheap or PV is abundant, discharges when it is expensive, within your reserve and limits.",
   "idle": "Idle — battery held at 0 W (no charge, no discharge).",
   "charge": "Charge — charge at the charge limit (up to the max SOC), regardless of price.",
   "discharge": "Discharge — discharge at the discharge limit (down to the reserve), regardless of price.",
 };
+// Modes an operator needs day to day; the manual override modes appear with
+// the Advanced toggle.
+const MODES_BASIC = ["auto", "optimize"];
+const MODES_ALL = ["auto", "optimize", "idle", "charge", "discharge"];
+
+// ---------------------------------------------------------------- advanced
+
+function advOn() { return document.body.classList.contains("adv"); }
+function setAdv(on) {
+  document.body.classList.toggle("adv", on);
+  try { localStorage.setItem("emaldo_adv", on ? "1" : "0"); } catch (e) {}
+  const t = $("adv-toggle");
+  if (t) t.classList.toggle("on", on);
+  fillModeSelect($("p_mode") && $("p_mode").value);
+}
+/// Rebuild the mode select for the current level: basic shows the two
+/// everyday modes; the current mode is always kept selectable so the display
+/// never lies about what is active.
+function fillModeSelect(current) {
+  const sel = $("p_mode");
+  if (!sel) return;
+  let modes = advOn() ? MODES_ALL.slice() : MODES_BASIC.slice();
+  if (current && !modes.includes(current)) modes.push(current);
+  sel.innerHTML = modes.map((m) => `<option value="${m}">${MODE_NAME[m]}</option>`).join("");
+  if (current) sel.value = current;
+}
 
 function renderBridge(s) {
   snap = s;
@@ -474,9 +500,16 @@ function renderDriverState(st) {
 
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
-  $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Limits & schedule";
+  $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Auto (limits & schedule)";
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
-  $("c_reason").textContent = pol.reason || "";
+  // Plain language first; the technical strings live in the advanced
+  // "Technical details" fold.
+  $("c_reason").textContent = pol.summary || pol.reason || "";
+  $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
+  const rr = $("c_reason_raw");
+  if (rr) rr.textContent = pol.reason ? "reason: " + pol.reason : "";
+  const lr = $("c_last_raw");
+  if (lr) lr.textContent = ctl.last_result ? "last write: " + ctl.last_result : "";
   // Writing is the normal state; only read-only mode is worth a banner.
   // (style.display, not .hidden: the .pill class sets display and would
   // override the hidden attribute.)
@@ -484,12 +517,11 @@ function renderPolicy(o, bridgeSnap) {
   $("c_writes").textContent = "READ-ONLY (writes disabled)";
   $("c_writes").style.background = "#7a2e2e";
   $("c_wcount").textContent = ctl.write_count ?? 0;
-  $("c_last").textContent = ctl.last_result ? ("last: " + ctl.last_result) : "";
   $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
   const wrap = $("planner_wrap");
   if (wrap) wrap.hidden = pol.mode !== "optimize";
   renderPlanner(bridgeSnap && bridgeSnap.policy ? bridgeSnap : { policy: pol });
-  if (document.activeElement !== $("p_mode")) $("p_mode").value = pol.mode || "auto";
+  if (document.activeElement !== $("p_mode")) fillModeSelect(pol.mode || "auto");
   const links = $("c_links");
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
@@ -584,7 +616,21 @@ function renderHistory() {
 // ---------------------------------------------------------------- scheduler / settings (bridge)
 
 const ACTIONS = ["none", "idle", "charge-low", "charge-high", "charge-100", "discharge-low", "discharge-high"];
+const ACTION_LABEL = {
+  "none": "no override",
+  "idle": "idle (0 W)",
+  "charge-low": "charge to low %",
+  "charge-high": "charge to high %",
+  "charge-100": "charge to 100 %",
+  "discharge-low": "discharge to low %",
+  "discharge-high": "discharge to high %",
+};
 function slotSelects() { return Array.from($("slots").querySelectorAll("select")); }
+
+function hhmm(slotIdx) {
+  const i = slotIdx % 96;
+  return String(Math.floor(i / 4)).padStart(2, "0") + ":" + String((i % 4) * 15).padStart(2, "0");
+}
 
 async function loadSchedule() {
   const r = await call("/api/v1/schedule");
@@ -594,16 +640,32 @@ async function loadSchedule() {
   $("ov-low").value = j.low;
   $("ov-enable").checked = !!j.enable;
   const slots = j.slots && j.slots.length ? j.slots : new Array(96).fill(0x80);
+  const twoDays = slots.length > 96;
+  const today = new Date();
+  const tomorrow = new Date(today.getTime() + 86400000);
+  const dstr = (d) => d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+  const days = $("sched-days");
+  if (days) {
+    days.textContent = twoDays
+      ? `Day 1 = ${dstr(today)}, day 2 = ${dstr(tomorrow)}.`
+      : `This schedule repeats every day. Today is ${dstr(today)}.`;
+  }
   const wrap = $("slots");
   wrap.innerHTML = "";
   slots.forEach((code, i) => {
+    const cell = document.createElement("div");
+    const lab = document.createElement("div");
+    lab.className = "slot-time";
+    lab.textContent = hhmm(i) + "–" + hhmm(i + 1);
     const sel = document.createElement("select");
-    ACTIONS.forEach((a) => { const o = document.createElement("option"); o.value = a; o.textContent = a; sel.appendChild(o); });
+    ACTIONS.forEach((a) => { const o = document.createElement("option"); o.value = a; o.textContent = ACTION_LABEL[a] || a; sel.appendChild(o); });
     sel.value = (j.labels || [])[i] || "none";
-    sel.title = `slot ${i} (${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}) code 0x${code.toString(16)}`;
-    wrap.appendChild(sel);
+    sel.title = `slot ${i} (${hhmm(i)}–${hhmm(i + 1)}) code 0x${code.toString(16)}`;
+    cell.appendChild(lab);
+    cell.appendChild(sel);
+    wrap.appendChild(cell);
   });
-  msg("sched-msg", `${slots.length} slots · source ${j.source || "bridge"}${slots.length === 192 ? " (2 days)" : ""}`);
+  msg("sched-msg", `${slots.length} slots · source ${j.source || "bridge"}${twoDays ? " (2 days)" : ""}`);
 }
 
 async function saveSchedule() {
@@ -656,7 +718,7 @@ function wireBridgeSettings() {
   $("save-schedule").addEventListener("click", saveSchedule);
   $("reload-schedule").addEventListener("click", loadSchedule);
   $("apply-bulk").addEventListener("click", () => { const a = $("bulk").value; if (a) slotSelects().forEach((s) => { s.value = a; }); });
-  $("bulk").innerHTML = '<option value="">choose action…</option>' + ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("");
+  $("bulk").innerHTML = '<option value="">choose action…</option>' + ACTIONS.map((a) => `<option value="${a}">${ACTION_LABEL[a] || a}</option>`).join("");
   $("refresh").addEventListener("click", async () => {
     msg("refresh-msg", "reading…");
     const r = await call("/api/v1/refresh", { what: "all" });
@@ -908,7 +970,8 @@ async function loadLogs() {
 // ---------------------------------------------------------------- wiring
 
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("on", x === b));
+  if (b.id === "adv-toggle") { setAdv(!advOn()); return; }
+  document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x === b); });
   show(b.dataset.tab);
   if (b.dataset.tab === "schedule") loadSchedule();
   if (b.dataset.tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else loadConfig(); }
@@ -958,4 +1021,5 @@ $("logq").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs()
 
 wireBridgeSettings();
 wireDriverSettings();
+try { setAdv(localStorage.getItem("emaldo_adv") === "1"); } catch (e) {}
 boot();

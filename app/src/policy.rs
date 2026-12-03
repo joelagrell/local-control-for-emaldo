@@ -106,6 +106,9 @@ impl Engine {
 
             let setpoint_w;
             let reason;
+            // For the plain-language summary in optimize mode: the current
+            // slot's intent and price (the reason string alone doesn't say).
+            let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
             if cfg.mode == "optimize" {
                 // Don't act until we have a real SOC (CAN/battery present);
                 // otherwise the optimizer sees 0% and only wants to charge.
@@ -125,6 +128,13 @@ impl Engine {
                     }
                 };
                 let (w, r) = current_action(&plan, &cfg, &st);
+                let now_i = now as i64;
+                opt_now = plan
+                    .slots
+                    .iter()
+                    .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                    .map(|s| (s.intent, s.price))
+                    .or(Some((plan.now_intent, 0.0)));
                 // A schedule override is a hard constraint: the active
                 // slot's action beats the optimizer's plan.
                 let (w, r) = match schedule_slot(&cfg.override_slots, now as i64)
@@ -151,14 +161,17 @@ impl Engine {
                 defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
             };
             let cs = self.act.status();
+            let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
                 s.policy.mode = cfg.mode.clone();
                 s.policy.setpoint_w = setpoint_w;
                 s.policy.reason = reason.clone();
+                s.policy.summary = summary;
                 s.policy.self_consumption_w = bleed_ema;
                 s.control.writes_enabled = cs.writes_enabled;
                 s.control.write_count = cs.write_count;
                 s.control.last_result = cs.last_result.clone();
+                s.control.last_plain = cs.last_plain.clone();
                 s.control.snapshot_taken = cs.snapshot_taken;
             });
             if cfg.mode == "auto" && cfg.override_slots.is_empty() {
@@ -318,6 +331,111 @@ fn defend_absolute_min(
         ),
     )
 }
+
+/// One-sentence, plain-language explanation of what the battery is doing and
+/// why. The web UI shows this; the technical `reason` string stays available
+/// for the logs, MQTT and the UI's advanced view. `opt_now` is the optimize
+/// plan's current-slot intent and price (None in the other modes).
+fn plain_summary(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    setpoint_w: i32,
+    reason: &str,
+    opt_now: Option<(crate::optimizer::Intent, f64)>,
+) -> String {
+    use crate::optimizer::Intent;
+    let soc = st.battery.soc_percent;
+    let power = |w: i32| {
+        let a = (w.abs() as f64) / 1000.0;
+        if w.abs() >= 1000 {
+            format!("{a:.1} kW")
+        } else {
+            format!("{} W", w.abs())
+        }
+    };
+    let price_note = |p: f64| {
+        if p > 0.0 {
+            format!(" ({p:.2} EUR/kWh)")
+        } else {
+            String::new()
+        }
+    };
+
+    if reason.starts_with("watchdog") {
+        return "Safety stop: no fresh data from the battery, so its power is held at 0.".into();
+    }
+    if reason.starts_with("absolute-min defence") {
+        return format!(
+            "The battery is at its protected minimum ({soc:.0}%). It is held there with {} from the grid so it cannot drain any further.",
+            power(setpoint_w)
+        );
+    }
+    if let Some(rest) = reason.strip_prefix("schedule override: ") {
+        if rest == "idle" {
+            return "Your schedule says: keep the battery idle in this quarter-hour.".into();
+        }
+        if let Some(n) = rest.strip_prefix("charge to ").and_then(|r| r.split('%').next()) {
+            return if setpoint_w > 0 {
+                format!("Your schedule says: charge the battery to {n}% (now at {soc:.0}%), charging at {}.", power(setpoint_w))
+            } else {
+                format!("Your schedule's charge target ({n}%) is already reached — the battery rests.")
+            };
+        }
+        if let Some(n) = rest.strip_prefix("discharge to ").and_then(|r| r.split('%').next()) {
+            return if setpoint_w < 0 {
+                format!("Your schedule says: use stored energy until the battery reaches {n}% (now at {soc:.0}%).")
+            } else {
+                format!("Your schedule's discharge target ({n}%) is already reached — the battery rests.")
+            };
+        }
+        if rest.starts_with("charge target") || rest.starts_with("discharge target") {
+            return "Your schedule's target for this quarter-hour is already reached — the battery rests.".into();
+        }
+    }
+    match cfg.mode.as_str() {
+        "auto" => "Auto mode: this software is not steering the battery; it follows its own built-in behaviour.".into(),
+        "idle" => "Idle: the battery is held at 0 W — neither charging nor discharging.".into(),
+        "charge" => {
+            if setpoint_w > 0 {
+                format!("Charging at {} (manual mode) until the battery reaches {}%.", power(setpoint_w), cfg.override_high)
+            } else {
+                format!("Charge target ({}%) reached — the battery rests.", cfg.override_high)
+            }
+        }
+        "discharge" => {
+            if setpoint_w < 0 {
+                format!("Discharging at {} (manual mode) down to the {}% reserve.", power(setpoint_w), cfg.reserve_percent)
+            } else {
+                format!("The battery is at its {}% reserve — discharging is paused.", cfg.reserve_percent.max(cfg.absolute_min_percent))
+            }
+        }
+        "optimize" => match opt_now {
+            Some((Intent::Charge, p)) => {
+                if setpoint_w > 0 {
+                    format!("Cost optimizer: charging at {} — electricity is cheap right now{}.", power(setpoint_w), price_note(p))
+                } else {
+                    "Cost optimizer: the battery is full enough for now — resting this quarter-hour.".into()
+                }
+            }
+            Some((Intent::Discharge, p)) => {
+                if setpoint_w < 0 {
+                    format!("Cost optimizer: powering the home from the battery — electricity is expensive right now{}.", price_note(p))
+                } else {
+                    format!("Cost optimizer: discharging is planned, but paused — the battery is at its {}% floor.", cfg.reserve_percent.max(cfg.absolute_min_percent))
+                }
+            }
+            Some((Intent::Hold, _)) => {
+                "Cost optimizer: buying the battery's small standby drain from the grid — cheaper than letting it drain and recharging later.".into()
+            }
+            Some((Intent::SelfUse, _)) => {
+                "Cost optimizer: no slot worth charging or discharging in right now; the battery rests.".into()
+            }
+            _ => "Cost optimizer: the battery rests this quarter-hour; charging and discharging are planned for when prices are better.".into(),
+        },
+        _ => reason.to_string(),
+    }
+}
+
 
 /// The cached plan's action for the current slot, with the reserve clamp
 /// applied fresh every tick (SOC may have crossed the floor since the plan
@@ -527,6 +645,40 @@ mod tests {
         let mut s = State::default();
         s.battery.soc_percent = soc;
         s
+    }
+
+    #[test]
+    fn plain_summary_translates_the_reason() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        let s = state_with_battery(50.0);
+        // optimize intents
+        let sum = plain_summary(&c, &s, 2000, "optimize: soc=50% ...", Some((Intent::Charge, 0.05)));
+        assert!(sum.contains("charging") && sum.contains("cheap") && sum.contains("0.05"), "{sum}");
+        let sum = plain_summary(&c, &s, -1500, "optimize: ...", Some((Intent::Discharge, 0.42)));
+        assert!(sum.contains("expensive") && sum.contains("0.42"), "{sum}");
+        let sum = plain_summary(&c, &s, 200, "optimize: ...", Some((Intent::Hold, 0.10)));
+        assert!(sum.contains("standby drain"), "{sum}");
+        // discharge planned but clamped at the floor
+        let sum = plain_summary(&c, &s, 0, "optimize: ...", Some((Intent::Discharge, 0.42)));
+        assert!(sum.contains("paused"), "{sum}");
+        // schedule override beats the mode
+        let sum = plain_summary(&c, &s, 2000, "schedule override: charge to 80% (soc 50%)", None);
+        assert!(sum.contains("schedule") && sum.contains("80%"), "{sum}");
+        let sum = plain_summary(&c, &s, 0, "schedule override: idle", None);
+        assert!(sum.contains("idle"), "{sum}");
+        // absolute-min defence and watchdog
+        let sum = plain_summary(&c, &s, 200, "absolute-min defence: soc=19.0% <= 20%, hold +200W (was: idle)", None);
+        assert!(sum.contains("protected minimum"), "{sum}");
+        let sum = plain_summary(&c, &s, 0, "watchdog: stale telemetry", None);
+        assert!(sum.contains("Safety stop"), "{sum}");
+        // plain modes
+        c.mode = "auto".into();
+        assert!(plain_summary(&c, &s, 0, "mode=auto; soc=50.0%", None).contains("not steering"));
+        c.mode = "idle".into();
+        assert!(plain_summary(&c, &s, 0, "mode=idle; soc=50.0%", None).contains("neither charging nor discharging"));
+        c.mode = "charge".into();
+        assert!(plain_summary(&c, &s, 2000, "mode=charge; soc=50.0%", None).contains("72%"));
     }
 
     #[test]
