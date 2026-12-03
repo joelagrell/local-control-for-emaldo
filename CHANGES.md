@@ -2,6 +2,31 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (afternoon, later) — iot OTA v2.35.7 downloaded and diffed against v2.35.3
+
+- Downloaded the current PC1 iot OTA (**v2.35.7**, md5 verified against
+  the manifest) and diffed it against our v2.35.3 reference. The binary
+  is now **UPX-packed** (7.3 MB on the wire; `upx -d` restores the 31.5 MB
+  ELF) and built with **go1.25.4** (was go1.24.1).
+- pclntab function diff (41,908 → 42,113): the e2e/MSCT/Bmtp protocol
+  stacks are **unchanged**; four real changes:
+  1. **New cloud commands `/get-local-config` and `/set-local-config`**
+     (`cloudr.RegisterDebugDB`, magicDB/magicLocalConfig handlers) — the
+     vendor cloud can now read *and write* the module's local leveldb
+     config remotely.
+  2. **Vendor DoH server** `https://doh.emaldo.com/dns-query` added to
+     the module's resolver — DNS that bypasses `/etc/hosts` and the LAN
+     resolver, i.e. the mechanism the bridge's host pinning relies on.
+     Watch item if a bridged module is ever allowed to update.
+  3. HTTP/data host handling rework (normalized base/data URLs, separate
+     host resolution, persisted server-pushed `RemoteValue`s).
+  4. Endpoint policies + custom resolver in the balancing (FCR) SDK.
+- Nothing was removed (gone symbols are closure/eq-helper bookkeeping);
+  no new TLS pinning; heatfilm/mFRR/limp/firstaid/VPP all predate 2.35.7.
+- Artifacts: `iot-v2.35.7-reference.bin` (+ sha256 in MANIFEST),
+  `symbols-2.35.7.tsv.gz`, updated `ver-iot.json`, full write-up in the
+  capture repo `firmware/ota/README.md`; summary in `docs/FINDINGS.md` §2.
+
 ## 2026-12-03 (afternoon) — Power Store 2.0 model string identified; its OTA manifest retrieved
 
 - **`PS1-BAK10-HS10` is the Power Store 2.0.** Candidate strings were

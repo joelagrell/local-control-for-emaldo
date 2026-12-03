@@ -52,6 +52,21 @@ and `docs/API.md` for the REST API.
      return zero versions. The iot OTA meanwhile moved to **v2.35.7** and
      iot/cabinet/sidecar downloads moved to signed Cloudflare R2 URLs
      (10-minute expiry); inverter images stay on the open dinsafer CDN.
+   * **v2.35.7 vs v2.35.3** (downloaded, UPX-4.22-packed — `upx -d`
+     restores the ELF; go1.24.1 → go1.25.4; pclntab diff 41,908 → 42,113
+     functions, full write-up in the capture repo's `firmware/ota/README.md`).
+     The e2e/MSCT/Bmtp protocol stacks are untouched; the four real
+     changes: (1) new cloud-router routes **`/get-local-config` /
+     `/set-local-config`** — the vendor cloud can now read *and write* the
+     module's local leveldb config over the command channel; (2) a
+     vendor-run DoH server **`https://doh.emaldo.com/dns-query`** added to
+     netmonitor's resolver — name resolution that bypasses `/etc/hosts`
+     and the LAN resolver, i.e. exactly what the bridge's host pinning
+     relies on (watch item if a bridged module is ever allowed to update);
+     (3) HTTP/data host handling rework (`initHTTPURLs`, `normalize*URL`,
+     `resolve{HTTP,Data}Host`, persisted `RemoteValue`s); (4) endpoint
+     policies + custom resolver in the balancing (FCR) SDK. No feature was
+     removed and no new TLS pinning appeared.
 
 3. **E2E (UDP/MSCT :1050) roster gate.**
    * The app's `e2e_user_login` **rotates** `end_id`+`end_secret` (device and
