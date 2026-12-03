@@ -184,5 +184,4 @@ prices are cached and the feed retries automatically.
 ---
 
 *Screenshots: the images under [`images/`](images/) are referenced from
-this manual; see [`images/README.md`](images/README.md) for the capture
-checklist.*
+this manual; the capture checklist lives in that folder's README.*
