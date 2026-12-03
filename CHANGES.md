@@ -2,6 +2,20 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 — Go legacy skeleton removed
+
+The original FW-1 Go skeleton (`cmd/emaldo-local`, `cmd/manifest-tool`,
+`internal/{config,web,mqtt,hermes,telemetry,bled,ota,display}`, `go.mod`,
+`scripts/build.sh`) is deleted. It had been superseded by the Rust driver
+and bridge for a long time and was kept only as a readable reference; it
+remains in the git history for that purpose. Source comments that cited it
+now point at git history instead of live paths.
+
+Also unreleased: the HA MQTT discovery device block now carries
+`sw_version` (from `CARGO_PKG_VERSION`), and the bridge workspace version
+was aligned with the app at 0.5.1 so both halves of the single binary
+report the same number.
+
 ## v0.5.1 — 2026-12-03
 
 Patch release for the deploy path: updating a driver-mode box no longer

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Johannes Wilm
 //
 // Home Assistant MQTT discovery + state publishing. Topic layout matches
-// the Go reference (internal/mqtt/discovery.go) so existing HA setups keep
+// the established layout so existing HA setups keep
 // working: <prefix>/<field...> for state, <discovery>/<comp>/<id>/<obj>/config
 // for discovery.
 
@@ -163,6 +163,7 @@ pub fn publish_discovery(
         "ids": [device_id],
         "name": device_name,
         "mf": "Emaldo (community Rust driver)",
+        "sw_version": env!("CARGO_PKG_VERSION"),
     });
     let mut ents: Vec<(String, serde_json::Value)> = Vec::new();
     let mut add = |comp: &str, object_id: &str, name: &str, extra: serde_json::Value| {

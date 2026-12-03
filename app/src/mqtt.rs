@@ -4,8 +4,7 @@
 // Minimal self-contained MQTT 3.1.1 client: CONNECT/PUBLISH/SUBSCRIBE,
 // QoS 0 and 1 (fire-and-forget on ack timeout), plain TCP or TLS,
 // auto-reconnect with backoff. Single I/O thread with a buffered decoder,
-// so partial reads across timeouts never corrupt framing. Port of the Go
-// reference (internal/mqtt/client.go).
+// so partial reads across timeouts never corrupt framing.
 
 use crate::dns;
 use crate::tls;

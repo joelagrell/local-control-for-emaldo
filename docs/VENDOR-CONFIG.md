@@ -2,7 +2,7 @@
 
 155 TOML keys recovered from the vendor image's struct tags. These are the
 **vendor's** keys, not ours — useful for understanding the stock firmware and
-for the takeover path, not necessarily to mirror in `internal/config`.
+for the takeover path, not necessarily to mirror in our own config.
 
 Nothing tested live.
 

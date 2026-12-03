@@ -5,7 +5,7 @@
 // data — PV bell curve over the day, SOC drift, grid = load + battery - pv —
 // so the web UI, MQTT and the e-ink display can be exercised without the
 // serial bus. Values are visibly synthetic; never enable on a real
-// installation. Port of internal/hermes/sim.go.
+// installation.
 
 use crate::telemetry::{InverterState, Store as TelemStore};
 use std::sync::Arc;

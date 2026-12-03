@@ -4,7 +4,7 @@ Recovered by static analysis of the same vendor image `docs/REGISTERS.md` uses:
 Go symbol table intact (`~42k` functions), `capstone` disassembly in WSL.
 Nothing here has been tested against live hardware.
 
-This is the information `internal/bled` (FW-1.1) needs: the vendor's profile
+This is the vendor's profile
 shape, identifiers, and command vocabulary.
 
 ## Profile shape
@@ -81,9 +81,9 @@ ble_service_uuid   toml:"ble_service_uuid"
 no_ble_crypto      toml:"no_ble_crypto"
 ```
 
-Consequences for `internal/bled`:
+Consequences for a replacement BLE daemon:
 
-- the service UUID is **configurable**, so `bled.go`'s assumption of one fixed
+- the service UUID is **configurable**, so a single fixed
   service is a runtime default rather than a constant;
 - the crypto layer is **switchable** (`no_ble_crypto`), so "fixed AES-256-CBC
   key/IV" describes the default path only.

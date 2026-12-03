@@ -123,8 +123,6 @@ sources/             vendored build recipes for third-party sources
 scripts/             shared RE + bench helpers (pclntab, ghidra, e2e relay, …)
 emaldo_re/           shared Python E2E/RE library
 mitm/  learn/        shared MITM/learning helpers
-internal/  cmd/  go.mod  scripts/build.sh
-                     Go legacy skeleton (FW-1 replacement firmware) — superseded
 CHANGES.md           dated changelog
 LICENSE              GPL-3.0-only
 ```
@@ -143,17 +141,6 @@ LICENSE              GPL-3.0-only
   `emaldo_re/` (Python E2E client + crypto), `mitm/`, `learn/`.
 - Firmware RE artifacts live **outside** this repo at
   `~/src/homeassistant/emaldo-capture/firmware`.
-
-## Go legacy skeleton (repo root `internal/`, `cmd/`, `go.mod`)
-
-The repo root still carries the original **FW-1** Go skeleton: a
-replacement module app (`cmd/emaldo-local` + `internal/{config,web,mqtt,
-hermes,telemetry,bled,ota}`) with a `manifest-tool`. It is **superseded** by
-the Rust driver (`driver/`) for the read/control path and by the bridge for
-the takeover path. It is kept because it is the readable reference for the
-MQTT/HA payload layout and the signed-OTA manifest tooling; `scripts/build.sh`
-still cross-compiles it (`go build ./cmd/emaldo-local`). It is not the
-recommended path.
 
 ## What belongs in this repository
 

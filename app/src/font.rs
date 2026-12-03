@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Johannes Wilm
 //
 // Compact 8x8 bitmap font for the e-ink status page. Bit 7 of each byte is
-// the leftmost pixel. Ported from internal/display/font.go (same glyph
-// set); unknown characters render as a hollow box.
+// the leftmost pixel. Unknown characters render as a hollow box.
 
 pub fn glyph(ch: char) -> [u8; 8] {
     match ch {
