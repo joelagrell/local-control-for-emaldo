@@ -503,6 +503,7 @@ fn ui_requires_setup_then_authentication() {
     let snap: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(snap["operator"], json!("op"));
     assert_eq!(snap["device_id"], json!("BMT0000000000001"));
+    assert_eq!(snap["version"], json!(env!("CARGO_PKG_VERSION")));
 
     // State changes need the custom header (a cross-origin form cannot set it).
     let cfgbody = body_json(&json!({"timezone": "Europe/Berlin"}));

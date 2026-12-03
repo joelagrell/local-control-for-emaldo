@@ -325,6 +325,7 @@ impl WebServer {
                 let mut v = serde_json::to_value(self.telem.current()).unwrap_or(serde_json::json!({}));
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("role".into(), serde_json::json!("driver"));
+                    obj.insert("version".into(), serde_json::json!(env!("CARGO_PKG_VERSION")));
                     obj.insert("uptime_s".into(), serde_json::json!(self.started.elapsed().as_secs()));
                 }
                 let _ = respond_json(stream, 200, &v);

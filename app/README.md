@@ -224,7 +224,7 @@ never with a second URL. Session cookie `emaldo_sid`, CSRF header
 | `GET /api/v1/role` | `{role, authed, setup_required}` — unauthenticated | both |
 | `POST /api/v1/setup` | first boot only: operator password | both |
 | `POST /api/v1/login` | → `emaldo_sid` cookie | both |
-| `GET /api/v1/status` | state with a `role` tag | both |
+| `GET /api/v1/status` | state with a `role` and `version` tag | both |
 | `GET /api/v1/stream` | SSE state stream (15 s keepalive) | both |
 | `GET /api/v1/history` | `{samples}` 48-hour series (`paths.state_dir`) | both |
 | `GET /api/v1/events` | event ring | both |

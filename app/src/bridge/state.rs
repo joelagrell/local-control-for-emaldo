@@ -324,6 +324,7 @@ impl Bridge {
             "now": now,
             "boot_unix": self.boot_unix,
             "uptime_s": self.started.elapsed().as_secs(),
+            "version": env!("CARGO_PKG_VERSION"),
             "mode": c.mode,
             "app_last_seen": self.app_seen.load(Ordering::Relaxed),
             "app_age_s": age(self.app_seen.load(Ordering::Relaxed), now),
