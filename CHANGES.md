@@ -2,6 +2,18 @@
 
 Dated entries, newest first.
 
+## v0.5.0 — 2026-12-03
+
+Schedules learn to let go: a `set_override` table is now **one-shot** by
+default — valid for 24 h from the moment it is saved, every quarter-hour
+slot runs exactly once, and the policy loop then clears it — so an
+optimizer that goes silent can no longer leave a schedule repeating
+forever (`repeat` keeps the old daily behavior). Plus two live fixes
+from the evening's charging session: one missed CAN reply no longer
+swings the bank SOC (and a ≥10-point pack spread now raises a warning),
+and the hero diagram's flow animation finally points the way the energy
+actually moves. Details in the dated entries below.
+
 ## 2026-12-03 (late) — One-shot schedules; pack-miss SoC flicker fixed; hero flow direction
 
 - **Schedule overrides are one-shot by default.** `set_override`
