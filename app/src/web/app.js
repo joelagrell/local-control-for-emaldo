@@ -262,10 +262,10 @@ function startStream() {
 
 // ---------------------------------------------------------------- bridge
 
-const MODE_NAME = { auto: "Auto (limits & schedule)", optimize: "Cost optimizer", idle: "Idle", charge: "Charge", discharge: "Discharge" };
+const MODE_NAME = { auto: "Auto", optimize: "Cost optimizer", idle: "Idle", charge: "Charge", discharge: "Discharge" };
 const MODE_HELP = {
-  "auto": "Auto — applies your charge/discharge limits and reserve, and any 96-slot override schedule. No price or forecast logic.",
-  "optimize": "Cost optimizer — plans quarter-hours using the day-ahead prices and PV forecast: charges when energy is cheap or PV is abundant, discharges when it is expensive, within your reserve and limits.",
+  "auto": "Auto — the battery just follows its own built-in behaviour; this software does not move energy based on electricity prices. Your charge/discharge limits, the reserve, and any schedule overrides still apply.",
+  "optimize": "Cost optimizer — the software watches the electricity price (and the solar forecast), charges the battery when energy is cheap and powers the home from it when energy is expensive, to lower your bill. Your reserve and limits are always respected.",
   "idle": "Idle — battery held at 0 W (no charge, no discharge).",
   "charge": "Charge — charge at the charge limit (up to the max SOC), regardless of price.",
   "discharge": "Discharge — discharge at the discharge limit (down to the reserve), regardless of price.",
@@ -500,7 +500,7 @@ function renderDriverState(st) {
 
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
-  $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Auto (limits & schedule)";
+  $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Auto";
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.

@@ -58,18 +58,31 @@ The landing page after login.
 ## 3. Operating modes
 
 The system always runs one of five modes, set on the **Plan** tab under
-*Policy & control* (or from Home Assistant, see §8):
+*Policy & control* (or from Home Assistant, see §8). The two you will
+actually choose between:
+
+- **Cost optimizer** (recommended) — the system watches the electricity
+  price for every quarter hour of the day (and the solar forecast), then
+  **charges the battery when energy is cheap and powers your home from it
+  when energy is expensive**. You can see its plan and its reasoning on
+  the Plan tab.
+- **Auto** — the battery just follows its own built-in behaviour, as if
+  this software were not there. Nothing is bought or sold based on
+  prices. Your charge/discharge limits, the reserve, and any
+  [schedule overrides](#6-schedule-tab) still apply.
+
+In short: *cost optimizer* actively trades on electricity prices to lower
+your bill; *auto* leaves the battery alone and only enforces the limits
+and fixed schedule you set yourself.
+
+Three further modes exist for special situations (visible with the
+**Advanced** toggle on):
 
 | Mode | What it does |
 |---|---|
-| **optimize** | Recommended. Plans the day using electricity prices and the PV forecast: charges when energy is cheap, discharges when it is expensive. Everything below about the planner applies to this mode. |
-| auto | Hands off — the hardware is left entirely alone (any schedule overrides still apply). |
-| idle *(advanced)* | Battery held at 0 W (it still loses its ~170 W housekeeping draw). |
-| charge *(advanced)* | Charge at the configured limit until 72 % SOC. |
-| discharge *(advanced)* | Discharge at the configured limit down to the reserve. |
-
-The three manual modes appear in the mode selector only with the
-**Advanced** toggle on.
+| idle | Battery held at 0 W (it still loses its ~170 W housekeeping draw). |
+| charge | Charge at the configured limit until 72 % SOC. |
+| discharge | Discharge at the configured limit down to the reserve. |
 
 Two floors protect the battery in every mode except `auto`:
 
