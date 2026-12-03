@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install (or update) the emaldo-local bridge on the battery.
+# Install (or update) emaldo-local on the battery.
 #
 #   install.sh [IDENTITY_JSON]
 #
@@ -9,8 +9,10 @@
 # ids, already copied to the device; it is moved into the state dir and
 # removed, so no credential copy is left lying around.
 #
-# Nothing here touches the vendor app, /root/db or the supervisor units: the
-# bridge only needs to be listening before monitor.service starts the app.
+# Role handling: an update restarts whichever role was running (bridge or
+# driver); a fresh install defaults to the DRIVER role (direct hardware
+# control, no vendor app). The two units Conflict= with each other, so
+# exactly one is enabled at a time.
 set -eu
 
 BIN=/root/emaldo-local/emaldo-local
@@ -40,20 +42,29 @@ fi
 UNIT_SRC=$(dirname "$NEW")/emaldo-local.service
 [ -f "$UNIT_SRC" ] || UNIT_SRC=$(dirname "$0")/emaldo-local.service
 [ -f "$UNIT_SRC" ] || { echo "no unit file next to this script ($UNIT_SRC)" >&2; exit 1; }
-# The driver role gets its own unit (Conflicts= with the bridge); installing
-# it disabled keeps the choice explicit: `systemctl enable --now
-# emaldo-local-driver` switches roles, `systemctl enable --now emaldo-local`
-# switches back.
+# The driver role gets its own unit (Conflicts= with the bridge).
 DRIVER_UNIT_SRC=$(dirname "$NEW")/emaldo-local-driver.service
 [ -f "$DRIVER_UNIT_SRC" ] || DRIVER_UNIT_SRC=$(dirname "$0")/emaldo-local-driver.service
 DRIVER_UNIT=/etc/systemd/system/emaldo-local-driver.service
 
 mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/backups
 
-# Stop a running bridge before replacing the binary (app restarts are not
-# needed: the bridge keeps its ports and the module re-logs in on its own).
-if [ -x "$BIN" ] && systemctl is-active --quiet emaldo-local.service; then
-    systemctl stop emaldo-local.service
+# Which role is live right now? An update restarts the same role; a fresh
+# install (neither unit active) defaults to the driver.
+ROLE=driver
+if systemctl is-active --quiet emaldo-local.service; then
+    ROLE=bridge
+fi
+
+# Stop whichever role is running before replacing the binary (app restarts
+# are not needed: the module re-logs in / the poller resumes on its own).
+if [ -x "$BIN" ]; then
+    if systemctl is-active --quiet emaldo-local-driver.service; then
+        systemctl stop emaldo-local-driver.service
+    fi
+    if systemctl is-active --quiet emaldo-local.service; then
+        systemctl stop emaldo-local.service
+    fi
 fi
 
 # Keep the binary we are about to replace: roll back with
@@ -102,24 +113,35 @@ fi
 cp "$UNIT_SRC" "$UNIT"
 if [ -n "$DRIVER_UNIT_SRC" ] && [ -f "$DRIVER_UNIT_SRC" ]; then
     cp "$DRIVER_UNIT_SRC" "$DRIVER_UNIT"
-      printf 'driver unit installed (disabled): systemctl enable --now emaldo-local-driver\n'
 fi
 systemctl daemon-reload
-systemctl enable emaldo-local.service >/dev/null 2>&1
-systemctl start emaldo-local.service
+
+# Exactly one role is enabled + started: the units Conflict= with each
+# other, and enabling both would race at boot.
+if [ "$ROLE" = bridge ]; then
+    systemctl disable emaldo-local-driver.service >/dev/null 2>&1 || true
+    systemctl enable emaldo-local.service >/dev/null 2>&1
+    systemctl start emaldo-local.service
+else
+    systemctl disable emaldo-local.service >/dev/null 2>&1 || true
+    systemctl enable emaldo-local-driver.service >/dev/null 2>&1
+    systemctl start emaldo-local-driver.service
+fi
 
 sleep 2
+printf 'role:     %s\n' "$ROLE"
 printf 'bridge:   %s\n' "$(systemctl is-active emaldo-local.service)"
+printf 'driver:   %s\n' "$(systemctl is-active emaldo-local-driver.service)"
 printf 'listening:'
 ss -lntu 2>/dev/null | awk '$5 ~ /:(443|1050|1051|4443)$/ {printf " %s", $5} END {print ""}'
-printf 'app:      %s\n' "$(systemctl is-active monitor.service 2>/dev/null || echo unknown)"
+printf 'app:      %s\n' "$(systemctl is-active monitor.service 2>/dev/null)"
 
 cat <<EOF
 
 next steps
   emaldo-local mode status     what the box currently points at
-  emaldo-local mode local      pin api/dp/e2e2 -> $IP and restart the app
   operator UI                  https://$IP:4443  (first visit sets the password)
+  switch to bridge role        systemctl enable --now emaldo-local
+  switch to driver role        systemctl enable --now emaldo-local-driver
   CA for Home Assistant        https://$IP:4443/ca.pem
-  rollback                     emaldo-local mode vendor; systemctl stop emaldo-local
 EOF

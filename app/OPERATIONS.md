@@ -18,7 +18,8 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
 `deploy.sh` cross-builds (`armv7-unknown-linux-gnueabihf`), copies the binary to
 `/root/emaldo-local/emaldo-local.new`, and runs `install.sh` on the device, which:
 
-1. stops `emaldo-local.service` if it is running, swaps the binary (`0700`);
+1. notes which role is running (bridge or driver; a fresh install defaults to
+   the **driver**), stops it, swaps the binary (`0700`);
 2. writes `/root/emaldo-local/config.json` with `api_bind/relay_bind/ui_bind`
    on `0.0.0.0`, ports 443 / 1050+1051 / 4443, `lan_only=true` and
    `lan_cidrs=<the /24 this box sits in>` (the bridge also carries an LTE
@@ -28,8 +29,9 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
 4. generates the CA and the leaf for the vendor names, and puts the CA into the
    device's system trust store - the vendor app validates `api.emaldo.com`
    against the system bundle;
-5. installs `emaldo-local.service` (`Before=monitor.service`, so the bridge
-   listens before the vendor app starts) and starts it.
+5. installs both units and enables + starts **the role from step 1** — exactly
+   one of `emaldo-local.service` (bridge) / `emaldo-local-driver.service` is
+   enabled at a time (they `Conflicts=` with each other).
 
 Layout: `/root/emaldo-local/{emaldo-local,config.json,state,logs,backups}`.
 Nothing outside that directory is touched, except the managed blocks described
