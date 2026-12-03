@@ -43,6 +43,15 @@ and `docs/API.md` for the REST API.
    `/usr/share/keyrings/emaldo.gpg`, `/opt/emaldo/release/...`).
    `get_version` over BLE = `v2.35.3` = exactly what the OTA endpoint
    lists, so the OTA endpoint works for *any* user account.
+   * 2026-12-03 re-check: the endpoint answers for arbitrary model strings,
+     not just owned devices. **`PS1-BAK10-HS10` (Power Store 2.0)** returns
+     a full manifest: iot/cabinet/sidecar are the *same artifacts* as
+     PC1-BAK15-HS10; only the inverter image differs (`INV_V5012_...`,
+     latest 5012/min 5003, vs PowerCore's V115) — same Dinsafer inverter
+     family, different power-stage firmware line. `PS2-*`/`PS1-BAK15-*`
+     return zero versions. The iot OTA meanwhile moved to **v2.35.7** and
+     iot/cabinet/sidecar downloads moved to signed Cloudflare R2 URLs
+     (10-minute expiry); inverter images stay on the open dinsafer CDN.
 
 3. **E2E (UDP/MSCT :1050) roster gate.**
    * The app's `e2e_user_login` **rotates** `end_id`+`end_secret` (device and

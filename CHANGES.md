@@ -2,6 +2,31 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (afternoon) — Power Store 2.0 model string identified; its OTA manifest retrieved
+
+- **`PS1-BAK10-HS10` is the Power Store 2.0.** Candidate strings were
+  probed against the vendor OTA endpoint `/bmt/get-latest-ver-url` (which
+  answers for any model string, not just owned devices, with an ordinary
+  user-account token): `PS1-BAK10-HS10` returns a full firmware manifest,
+  `PS2-BAK10-HS10` / `PS1-BAK15-HS10` / `PS2-BAK15-HS10` return zero
+  versions. Matches the app-side model table.
+- **Its OTA manifest**: iot v2.35.7, cabinet 1.1.11 and sidecar 1.0.4 are
+  the *same artifacts* as for our PC1-BAK15-HS10 (identical URLs) — the
+  products share the IoT module, cabinet CAN bridge and housekeeping MCU
+  firmware. Only the **inverter** image differs: `INV_V5012_20250624_RO`
+  (latest 5012, min 5003) vs the PowerCore's V115. Downloaded (74 KB, md5
+  `153cada3...`): same 8-byte-header Cortex-M container as V115 — same
+  Dinsafer inverter family, different power-stage firmware line.
+- Vendor-side changes noticed: the PC1 iot OTA moved from v2.35.3 to
+  **v2.35.7**, and iot/cabinet/sidecar downloads moved from
+  files.oms.emaldo.com to signed Cloudflare R2 URLs (10-min expiry);
+  inverter images remain on the open dinsafer CDN.
+- Artifacts + raw manifest + probe script live in the capture repo
+  (`emaldo-capture/firmware/ota/`: `ver-ps1-bak10.json`,
+  `INV_V5012_*.bin`, `probe_models.py`, README updated). Repo docs
+  updated: FINDINGS §2 (OTA endpoint behaviour) and the API.md model
+  table.
+
 ## 2026-12-03 (night, latest) — Plain-language web UI, Advanced toggle, labelled schedule slots
 
 - **The web UI now speaks plain language.** The policy engine generates a

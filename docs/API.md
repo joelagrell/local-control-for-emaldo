@@ -516,11 +516,17 @@ Key: fbade9e36a3f36d3d676c1b808451dd7  (32 bytes)
 | HP5000 | Legacy | `70D1EA0C-...` |
 | HP5001 | Legacy | `23593c00-...-a3fe7a354cdb` |
 | PC1-BAK15-HS10 | Power Core 2.0 | `bcf25cee-...` |
-| PS1-BAK10-HS10 | Power Store | `70D1EA0C-...` + `6e0655ab-...` |
+| PS1-BAK10-HS10 | Power Store 2.0 | `70D1EA0C-...` + `6e0655ab-...` |
 | VB1-BAK5-HS10 | Power Pulse | `6e0655ab-...` |
 | PC3 | Power Core 3.0 | `d977e25f-...` |
 | PSE1 | Power Sense 1 | `fbec41de-...` |
 | PSE2 | Power Sense 2 | `12de0286-...` |
+
+Model strings can be validated against the OTA endpoint
+(`/bmt/get-latest-ver-url`, see FINDINGS §2): a real model returns a
+firmware manifest, an unknown one returns zero versions. Confirmed live
+2026-12-03: `PS1-BAK10-HS10` is the only Power Store string with offered
+firmware (iot/cabinet/sidecar shared with PC1; inverter `V5012` unique).
 
 ## Real-time Communication Channels
 
