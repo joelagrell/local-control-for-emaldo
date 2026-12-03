@@ -321,6 +321,22 @@ also writes a `NOPASSWD:ALL` sudoers entry when it can). This was verified on
 v2.35.3 and v2.35.5 with **no firmware change or OTA**; see
 `docs/EMULATOR_BENCH.md` for the exact frame.
 
+**Delivery — read this before sending anything.** `dc_act` has only ever been
+verified with the frame delivered **directly to the module's UDP socket**: the
+bridge relay's control `{"op":"send"}` (a raw write to the device socket) or a
+LAN DNAT/ARP hairpin impersonating the relay. The `A0="SERVER"` option selects
+the *module-side* router; it was **never** verified through the vendor cloud
+relay. Do not send it through e2e2/e2e3 as an app: `SERVER` is also the vendor
+relay's own control-frame marker and relay server-frames use a server-side key
+(not the group `chat_secret`), so the relay consumes such frames itself —
+observed 2026-12-03 as `DECRYPT_ERROR` for every body/key variant, including
+plaintext, against `e2e3.emaldo.com` (34.51.201.11 — a second relay cluster,
+serving e.g. PS1-BAK10-HS10 / fw v2.31.0 units; both unknown here until then).
+`MEMBER_EXPIRED` is the relay's membership check on the plaintext headers,
+evaluated before any decryption, so it proves nothing about the body either
+way. The e2e3 report also confirmed the §5.1 handshake ACK sizes hold on the
+PS1 line.
+
 ---
 
 ## 5c. How the module picks its cloud endpoint
