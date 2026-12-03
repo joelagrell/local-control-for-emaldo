@@ -240,6 +240,8 @@ impl WebServer {
                     "high": high,
                     "low": low,
                     "enable": if p.override_slots.is_empty() { 0 } else { 1 },
+                    "repeat": p.override_repeat,
+                    "until": p.override_until,
                     "slots": slots,
                     "labels": labels,
                     "updated": null,
@@ -262,6 +264,9 @@ impl WebServer {
                 let high = req["high"].as_u64().unwrap_or(72) as u8;
                 let low = req["low"].as_u64().unwrap_or(20) as u8;
                 let enable = req["enable"].as_u64().unwrap_or(0) != 0;
+                // One-shot by default: the table runs 24 h (every slot once),
+                // then the policy loop clears it. repeat=1 keeps it daily.
+                let repeat = req["repeat"].as_bool().unwrap_or_else(|| req["repeat"].as_u64().unwrap_or(0) != 0);
                 if high > 100 || low > 100 || high < low {
                     let _ = respond(stream, 400, "application/json",
                         br#"{"ok":false,"error":"markers must be 0-100 with high >= low"}"#);
@@ -291,13 +296,20 @@ impl WebServer {
                 cfg.policy.override_high = high;
                 cfg.policy.override_low = low;
                 cfg.policy.override_slots = if enable { slots.clone() } else { Vec::new() };
+                cfg.policy.override_repeat = repeat;
+                cfg.policy.override_until = if !enable || repeat {
+                    0
+                } else {
+                    crate::telemetry::now_unix() + 24 * 3600
+                };
                 match self.cfg.save(&cfg) {
                     Ok(()) => {
                         self.telem.add_event("info", "config", format!(
-                            "schedule {} ({} slots, high {high}% low {low}%)",
-                            if enable { "written" } else { "cleared" }, slots.len()));
+                            "schedule {} ({} slots, high {high}% low {low}%, {})",
+                            if enable { "written" } else { "cleared" }, slots.len(),
+                            if repeat { "repeats daily" } else { "one-shot, 24 h" }));
                         let _ = respond_json(stream, 200, &serde_json::json!(
-                            {"ok": true, "result": {"slots": slots.len(), "enable": enable}}));
+                            {"ok": true, "result": {"slots": slots.len(), "enable": enable, "repeat": repeat}}));
                     }
                     Err(e) => {
                         let _ = respond(stream, 500, "application/json",

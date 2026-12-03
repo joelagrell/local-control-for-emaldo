@@ -2,6 +2,33 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (late) — One-shot schedules; pack-miss SoC flicker fixed; hero flow direction
+
+- **Schedule overrides are one-shot by default.** `set_override`
+  (MQTT/REST command) and the web schedule page now write a table that
+  is valid for 24 h from the moment it is saved — every quarter-hour
+  slot runs exactly once — and the policy loop then clears it
+  automatically (logged as an event). A new `repeat` argument (MQTT
+  `"repeat": true`/`"daily"`, web checkbox "Repeat daily") keeps the
+  previous daily-repeating behavior. An expired table is inert even
+  before the sweep clears it, so an orphaned schedule can never fire a
+  second day. The bridge role is unchanged — the module's own 0x1a
+  table always repeats — and the UI now shows that (checkbox locked).
+  New config keys `policy.override_repeat` / `policy.override_until`.
+- **One missed CAN reply no longer swings the bank SoC.** The bank
+  aggregate now runs over every pack heard in the last 30 s instead of
+  only the packs that answered the current poll cycle. Live trigger:
+  packs at 14/15/31 % SOC — one low pack dropping a cycle moved the
+  average 20 → 23 %, the dashboard flickered, and one policy tick wrote
+  0 W in the middle of a charge slot. Also new: a warn event when the
+  fresh packs disagree on SOC by ≥ 10 points (LFP gauge drift — a full
+  charge re-anchors the gauges).
+- **Hero flow animation direction.** The battery/grid arcs only toggled
+  on/off with a fixed node→centre animation, so charging looked like
+  discharging and export looked like import. The arcs now reverse with
+  the flow sign (battery charging = centre→battery, grid export =
+  centre→grid).
+
 ## v0.4.0 — 2026-12-03
 
 Sleep mode grows up: the optimizer now plans the **full horizon** —

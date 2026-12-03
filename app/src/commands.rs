@@ -92,7 +92,23 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             }
             let high = args["high"].as_u64().map(|v| v as u8);
             let low = args["low"].as_u64().map(|v| v as u8);
+            // Default is one-shot: the table runs for 24 h (every slot
+            // exactly once) and is then cleared. repeat=true (or "daily")
+            // keeps it repeating every day, the vendor behavior.
+            let repeat = match &args["repeat"] {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0) != 0,
+                serde_json::Value::String(s) => {
+                    matches!(s.as_str(), "1" | "true" | "daily" | "repeat" | "on")
+                }
+                _ => false,
+            };
             let n = slots.len();
+            let until = if n == 0 || repeat {
+                0
+            } else {
+                crate::telemetry::now_unix() + 24 * 3600
+            };
             update_config(ctx, |c| {
                 c.policy.override_slots = slots;
                 if let Some(h) = high {
@@ -101,11 +117,15 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 if let Some(l) = low {
                     c.policy.override_low = l;
                 }
+                c.policy.override_repeat = repeat;
+                c.policy.override_until = until;
             })?;
             Ok(if n == 0 {
                 "override cleared".into()
+            } else if repeat {
+                format!("override set ({n} slots, repeats daily)")
             } else {
-                format!("override set ({n} slots)")
+                format!("override set ({n} slots, one-shot: each slot runs once, cleared after 24 h)")
             })
         }
         // Direct register write for the controlled live window. Passes

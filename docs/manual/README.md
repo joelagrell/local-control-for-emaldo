@@ -189,11 +189,16 @@ cheap hours and the SOC rising accordingly.
 
 ![Schedule tab](images/schedule.png)
 
-A fixed daily schedule of 96 quarter-hour slots (slot 0 = 00:00 local,
-repeating every day — a line above the grid states which day(s) the table
-applies to, and every slot is labelled with its exact time range, e.g.
-`14:00–14:15`) that acts as **hard constraints** on top of whatever
-mode is active. Each slot is one of:
+A schedule of 96 quarter-hour slots (slot 0 = 00:00 local — a line above
+the grid states which day(s) the table applies to, and every slot is
+labelled with its exact time range, e.g. `14:00–14:15`) that acts as
+**hard constraints** on top of whatever mode is active. By default the
+table is **one-shot**: it is valid for 24 hours from the moment it is
+saved — every slot runs exactly once — and is then cleared automatically,
+so a schedule sent by an external optimizer cannot keep repeating after
+the sender goes away. Tick **Repeat daily** to keep the previous
+behavior (the table repeats every day until cleared). Each slot is one
+of:
 
 - **no override** — leave the quarter-hour to the mode/optimizer (the default);
 - **idle (0 W)** — battery held at 0 W;
@@ -266,7 +271,8 @@ topics under `emaldo/powercore/#` — for example
 `…/battery/charge_blocked`; commands are accepted on
 `emaldo/powercore/cmd/<name>` (`set_mode`, `set_charge_limit`,
 `set_discharge_limit`, `set_reserve`, `set_grid_limit`, `set_override`
-for the schedule table).
+for the schedule table — one-shot for 24 h by default, add
+`"repeat": true` to make it repeat daily).
 
 ## 10. Everyday questions
 

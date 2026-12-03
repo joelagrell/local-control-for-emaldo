@@ -360,8 +360,10 @@ body:not(.adv) [data-adv] { display:none !important; }
     <p class="muted small" data-pane="bridge">Written to the module as the vendor <code>set_override</code> command (0x1a) — the same
       command Home Assistant's optimizer uses. Slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after
       midnight. A second set of 96 covers the following day, which is what the vendor app does.</p>
-    <p class="muted small" data-pane="driver">A fixed daily schedule enforced by the policy engine as <b>hard constraints</b>:
-      slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after midnight, repeating daily. In
+    <p class="muted small" data-pane="driver">A schedule enforced by the policy engine as <b>hard constraints</b>:
+      slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after midnight. By default the table is
+      <b>one-shot</b>: it is valid for 24 h from the moment it is saved — every slot runs exactly once — and is
+      then cleared automatically. Tick <i>Repeat daily</i> to keep it repeating every day instead. In
       <b>optimize</b> mode the active slot beats the plan, and slots forced to <i>idle</i> are excluded from the
       optimizer's charge/discharge planning entirely. Discharge slots respect the reserve and absolute-min floors.
       Slots set to <i>none</i> leave the quarter-hour to the optimizer.</p>
@@ -369,6 +371,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <label>High marker % (charge target) <input id="ov-high" type="number" min="0" max="100" value="72"></label>
       <label>Low marker % (discharge target) <input id="ov-low" type="number" min="0" max="100" value="20"></label>
       <label>Enabled <input id="ov-enable" type="checkbox"></label>
+      <label title="One-shot (unticked): valid 24 h from save, then cleared. Daily (ticked): repeats every day.">Repeat daily <input id="ov-repeat" type="checkbox"></label>
     </div>
     <p class="small" id="sched-days"></p>
     <div class="row">

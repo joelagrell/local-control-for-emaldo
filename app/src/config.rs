@@ -273,6 +273,16 @@ pub struct PolicyConfig {
     /// discharge to (256-N)%. Empty = no override table.
     #[serde(default)]
     pub override_slots: Vec<u8>,
+    /// Repeat the override table every day (the vendor behavior). Default
+    /// false: the table is one-shot — valid for 24 h from the moment it
+    /// was set, so every quarter-hour slot runs exactly once, and it is
+    /// then cleared by the policy loop.
+    #[serde(default)]
+    pub override_repeat: bool,
+    /// Unix time a one-shot table expires (set time + 24 h); 0 = no
+    /// expiry (repeating table, or no table).
+    #[serde(default)]
+    pub override_until: u64,
     #[serde(default = "default_marker_high")]
     pub override_high: u8,
     #[serde(default = "default_marker_low")]
@@ -460,6 +470,8 @@ impl Default for PolicyConfig {
             discharge_limit_w: 0,
             grid_limit_w: 0,
             override_slots: Vec::new(),
+            override_repeat: false,
+            override_until: 0,
             override_high: default_marker_high(),
             override_low: default_marker_low(),
             optimizer: OptimizerConfig::default(),
@@ -1266,6 +1278,19 @@ impl crate::policy::PolicySource for Store {
     }
     fn control(&self) -> ControlConfig {
         self.inner.read().unwrap().control.clone()
+    }
+    fn expire_override(&self, now: u64) -> bool {
+        let mut cfg = self.get();
+        if cfg.policy.override_slots.is_empty()
+            || cfg.policy.override_repeat
+            || cfg.policy.override_until == 0
+            || now < cfg.policy.override_until
+        {
+            return false;
+        }
+        cfg.policy.override_slots.clear();
+        cfg.policy.override_until = 0;
+        self.save(&cfg).is_ok()
     }
 }
 

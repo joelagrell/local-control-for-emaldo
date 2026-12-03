@@ -421,6 +421,10 @@ impl Ui {
             "high": high,
             "low": low,
             "enable": enable,
+            // The module's own 0x1a table always repeats daily; there is
+            // no one-shot mode on the vendor side.
+            "repeat": true,
+            "repeat_fixed": true,
             "slots": slots,
             "labels": slots.iter().map(|s| cmds::slot_label(*s, low, high)).collect::<Vec<_>>(),
             "updated": ov.as_ref().map(|o| o.updated),

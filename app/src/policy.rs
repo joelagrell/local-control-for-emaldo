@@ -34,6 +34,13 @@ use std::time::Duration;
 pub trait PolicySource: Send + Sync {
     fn policy(&self) -> crate::config::PolicyConfig;
     fn control(&self) -> crate::config::ControlConfig;
+    /// Clear a one-shot override table whose 24 h deadline has passed.
+    /// Returns true when a table was actually cleared. Sources without a
+    /// writable override keep the default.
+    fn expire_override(&self, now: u64) -> bool {
+        let _ = now;
+        false
+    }
 }
 
 pub struct Engine {
@@ -80,6 +87,23 @@ impl Engine {
             }
             let st = self.telem.current();
             let now = crate::telemetry::now_unix();
+
+            // One-shot schedule override: past its 24 h deadline every
+            // slot has run exactly once — clear the table. schedule_slot
+            // already ignores it, so this tick computes correctly either
+            // way; the clear just keeps the stored config honest.
+            if !cfg.override_slots.is_empty()
+                && !cfg.override_repeat
+                && cfg.override_until != 0
+                && now >= cfg.override_until
+                && self.src.expire_override(now)
+            {
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    "one-shot schedule override expired after 24 h — cleared",
+                );
+            }
 
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
@@ -163,8 +187,8 @@ impl Engine {
                     .or(Some((plan.now_intent, 0.0)));
                 // A schedule override is a hard constraint: the active
                 // slot's action beats the optimizer's plan.
-                let override_active = schedule_slot(&cfg.override_slots, now as i64).is_some();
-                let (w, r) = match schedule_slot(&cfg.override_slots, now as i64)
+                let override_active = schedule_slot(&cfg, now as i64).is_some();
+                let (w, r) = match schedule_slot(&cfg, now as i64)
                     .and_then(|s| override_setpoint(&cfg, &st, s))
                 {
                     Some((ow, or)) => (ow, or),
@@ -325,12 +349,16 @@ fn local_quarter_index(t: i64) -> usize {
 }
 
 /// The schedule override active at `t`, if any (0x80 = no override;
-/// empty table = no schedule).
-fn schedule_slot(slots: &[u8], t: i64) -> Option<u8> {
-    if slots.is_empty() {
+/// empty table = no schedule). A one-shot table (`!override_repeat`)
+/// only applies before its `override_until` deadline.
+fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
+    if p.override_slots.is_empty() {
         return None;
     }
-    let v = *slots.get(local_quarter_index(t))?;
+    if !p.override_repeat && p.override_until != 0 && t >= p.override_until as i64 {
+        return None;
+    }
+    let v = *p.override_slots.get(local_quarter_index(t))?;
     if v == 0x80 {
         None
     } else {
@@ -583,7 +611,7 @@ pub fn compute_optimized(
     let forced_idle: Vec<i64> = prices
         .iter()
         .map(|(s, _)| *s)
-        .filter(|s| schedule_slot(&policy.override_slots, *s) == Some(0x00))
+        .filter(|s| schedule_slot(&policy, *s) == Some(0x00))
         .collect();
     let inputs = crate::optimizer::Inputs {
         prices: &prices,
@@ -858,11 +886,31 @@ mod tests {
 
     #[test]
     fn schedule_slot_lookup() {
-        assert_eq!(schedule_slot(&[], 1_000_000), None);
-        assert_eq!(schedule_slot(&[0x80; 96], 1_000_000), None);
+        let p = |slots: Vec<u8>| {
+            let mut c = cfg_with("optimize");
+            c.override_slots = slots;
+            c
+        };
+        assert_eq!(schedule_slot(&p(vec![]), 1_000_000), None);
+        assert_eq!(schedule_slot(&p(vec![0x80; 96]), 1_000_000), None);
         // All-idle table matches at any time of day.
-        assert_eq!(schedule_slot(&[0x00; 96], 1_000_000), Some(0x00));
-        assert_eq!(schedule_slot(&[60u8; 96], 1_000_000), Some(60));
+        assert_eq!(schedule_slot(&p(vec![0x00; 96]), 1_000_000), Some(0x00));
+        assert_eq!(schedule_slot(&p(vec![60u8; 96]), 1_000_000), Some(60));
+    }
+
+    #[test]
+    fn one_shot_override_expires() {
+        let mut c = cfg_with("optimize");
+        c.override_slots = vec![60u8; 96];
+        c.override_until = 2_000_000;
+        // Before the deadline the table applies ...
+        assert_eq!(schedule_slot(&c, 1_999_999), Some(60));
+        // ... at and after it the table is inert ...
+        assert_eq!(schedule_slot(&c, 2_000_000), None);
+        assert_eq!(schedule_slot(&c, 3_000_000), None);
+        // ... unless it is marked repeating, which ignores the deadline.
+        c.override_repeat = true;
+        assert_eq!(schedule_slot(&c, 3_000_000), Some(60));
     }
 
     #[test]

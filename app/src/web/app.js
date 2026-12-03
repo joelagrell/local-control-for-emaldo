@@ -673,6 +673,12 @@ async function loadSchedule() {
   $("ov-high").value = j.high;
   $("ov-low").value = j.low;
   $("ov-enable").checked = !!j.enable;
+  const rep = $("ov-repeat");
+  if (rep) {
+    rep.checked = !!j.repeat;
+    // The bridge writes the module's own table, which always repeats.
+    rep.disabled = !!j.repeat_fixed;
+  }
   const slots = j.slots && j.slots.length ? j.slots : new Array(96).fill(0x80);
   const twoDays = slots.length > 96;
   const today = new Date();
@@ -680,9 +686,15 @@ async function loadSchedule() {
   const dstr = (d) => d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
   const days = $("sched-days");
   if (days) {
-    days.textContent = twoDays
-      ? `Day 1 = ${dstr(today)}, day 2 = ${dstr(tomorrow)}.`
-      : `This schedule repeats every day. Today is ${dstr(today)}.`;
+    if (twoDays) {
+      days.textContent = `Day 1 = ${dstr(today)}, day 2 = ${dstr(tomorrow)}.`;
+    } else if (j.repeat) {
+      days.textContent = `This schedule repeats every day. Today is ${dstr(today)}.`;
+    } else if (j.enable && j.until) {
+      days.textContent = `One-shot: each slot runs once; the table clears itself ${new Date(j.until * 1000).toLocaleString()}.`;
+    } else {
+      days.textContent = `One-shot (default): the table is valid for 24 h after saving, then clears itself. Tick "Repeat daily" to keep it.`;
+    }
   }
   const wrap = $("slots");
   wrap.innerHTML = "";
@@ -706,7 +718,7 @@ async function saveSchedule() {
   const slots = slotSelects().map((s) => s.value);
   if (!slots.length) { msg("sched-msg", "no slots loaded", "warn"); return; }
   msg("sched-msg", "writing…");
-  const r = await call("/api/v1/schedule", { high: +$("ov-high").value, low: +$("ov-low").value, enable: $("ov-enable").checked ? 1 : 0, slots });
+  const r = await call("/api/v1/schedule", { high: +$("ov-high").value, low: +$("ov-low").value, enable: $("ov-enable").checked ? 1 : 0, repeat: $("ov-repeat") && $("ov-repeat").checked ? 1 : 0, slots });
   const j = r.j || {};
   msg("sched-msg", r.ok && j.ok ? `written (${j.result.slots} slots)` : "failed: " + (j.error || r.status), r.ok && j.ok ? "" : "warn");
   if (r.ok && j.ok) loadSchedule();
