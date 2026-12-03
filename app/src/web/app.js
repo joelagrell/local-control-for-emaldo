@@ -139,9 +139,9 @@ function applyRolePanes() {
     e.hidden = e.dataset.pane !== ROLE;
   });
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
-    // The history/plan/settings/system panes exist in both roles; only the
-    // bridge-only tabs go away.
-    b.hidden = (b.dataset.tab === "schedule" || b.dataset.tab === "logs") && ROLE !== "bridge";
+    // Every tab exists in both roles except the raw log view, which reads
+    // the bridge's log file.
+    b.hidden = b.dataset.tab === "logs" && ROLE !== "bridge";
   });
 }
 
@@ -477,8 +477,12 @@ function renderPolicy(o, bridgeSnap) {
   $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Limits & schedule";
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   $("c_reason").textContent = pol.reason || "";
-  $("c_writes").textContent = ctl.writes_enabled ? "WRITES ENABLED" : "dry-run";
-  $("c_writes").style.background = ctl.writes_enabled ? "#7a2e2e" : "#30363d";
+  // Writing is the normal state; only read-only mode is worth a banner.
+  // (style.display, not .hidden: the .pill class sets display and would
+  // override the hidden attribute.)
+  $("c_writes").style.display = ctl.writes_enabled ? "none" : "";
+  $("c_writes").textContent = "READ-ONLY (writes disabled)";
+  $("c_writes").style.background = "#7a2e2e";
   $("c_wcount").textContent = ctl.write_count ?? 0;
   $("c_last").textContent = ctl.last_result ? ("last: " + ctl.last_result) : "";
   $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
@@ -487,7 +491,7 @@ function renderPolicy(o, bridgeSnap) {
   renderPlanner(bridgeSnap && bridgeSnap.policy ? bridgeSnap : { policy: pol });
   if (document.activeElement !== $("p_mode")) $("p_mode").value = pol.mode || "auto";
   const links = $("c_links");
-  if (links) links.innerHTML = ROLE === "bridge" ? '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>' : "";
+  if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
 
 function renderPlanner(st) {

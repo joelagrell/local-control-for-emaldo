@@ -707,6 +707,7 @@ fn main() {
             round_trip_eff: o.round_trip_eff,
             min_spread: o.min_spread_eur_kwh,
             self_consumption_w: o.self_consumption_w,
+            forced_idle: &[],
             now: timectl::now_unix() as i64,
             slot_secs: 900,
         };

@@ -117,7 +117,7 @@ Home Assistant integration expects.
 | E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md). Right column is live: KeepOn = summed inverter line/backup output (`0x0FBF`, row shown only when the web-UI "UPS / KeepOn installed" checkbox sets `hardware.display_ups_installed` — with no backup circuits the register only carries ~1 W standby noise, matching the vendor panel showing 0), Vehicle = EV-gun load (0: no gun answers on this unit), Addition = balance residual `PV+Grid−Battery−Vehicle−KeepOn`. Values are magnitudes; direction is shown by filled arrows on the Grid and Battery rows and beside the centre pack glyph: up = energy leaves the house (battery charging, grid selling), down = energy enters (discharging, import); none below 50 W | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
-| `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |
+| `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
 | Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
 | Vendor cloud | blocked | blocked (bridge pins it to the unit) |
 | Survives reboot without a person | yes — enabled at boot | yes |
@@ -129,9 +129,8 @@ The driver is the day-to-day **controller** on this unit: the optimizer
 and the MQTT commands steer the battery, grid power comes from the
 b-sensor, and the battery is read directly over CAN. What it does not
 replace: the REST/e2e API that Home Assistant's Emaldo integration
-speaks (that needs the bridge in front of the vendor app), and the
-optimizer's `set_override` e2e path. There is also no PV hardware on
-this unit.
+speaks (that needs the bridge in front of the vendor app). There is
+also no PV hardware on this unit.
 
 The control loop is closed end to end: the optimizer's setpoint drives
 `0x0FD8 max_power` (signed watts, + = charge) through the FC16 setpoint

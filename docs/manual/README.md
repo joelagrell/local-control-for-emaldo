@@ -101,6 +101,10 @@ Things worth knowing:
 - **The planner accounts for the housekeeping draw** when it budgets
   future discharges, so it will not plan energy the battery will have bled
   away by the time an expensive slot arrives.
+- **A red "READ-ONLY" banner** appears next to *Policy & control* only
+  when writes to the hardware are disabled (`--read-only` or
+  `control.writes_enabled=false`). Writing is the normal state; no banner
+  means the setpoints you see are really being applied.
 
 ## 5. History tab
 
@@ -111,7 +115,34 @@ electricity price on one timeline. This is the place to verify that the
 night looked the way the plan said it would — e.g. charging during the
 cheap hours and the SOC rising accordingly.
 
-## 6. Settings tab
+## 6. Schedule tab
+
+![Schedule tab](images/schedule.png)
+
+A fixed daily schedule of 96 quarter-hour slots (slot 0 = 00:00 local,
+repeating every day) that acts as **hard constraints** on top of whatever
+mode is active. Each slot is one of:
+
+- **none** — leave the quarter-hour to the mode/optimizer (the default);
+- **idle** — battery held at 0 W;
+- **charge-low / charge-high / charge-100** — charge until the SOC reaches
+  the low marker, the high marker, or 100 %;
+- **discharge-low / discharge-high** — discharge until the SOC falls to
+  the low/high marker.
+
+In **optimize** mode the active slot beats the plan, and slots forced to
+*idle* are excluded from the optimizer's charge/discharge planning
+entirely — so "never touch the battery during dinner" is respected by the
+planner, not just overridden after the fact. Charge/discharge slots
+depend on the SOC at the time, so they are enforced live rather than
+pre-planned. All the usual floors still apply: no schedule slot will
+discharge through the reserve or the absolute-minimum floor.
+
+Tick **Enabled** and *Save schedule* to activate; untick and save to hand
+control fully back to the mode. The high/low markers define what
+"charge-low" etc. mean and default to 72 % / 20 %.
+
+## 7. Settings tab
 
 ![Settings tab](images/settings.png)
 
@@ -133,7 +164,7 @@ The settings you are likely to touch:
 - **MQTT / Home Assistant** — broker address and credentials (§8).
 - **Password** — change the admin password.
 
-## 7. System tab
+## 8. System tab
 
 ![System tab](images/system.png)
 
@@ -143,12 +174,10 @@ bridge = the vendor app owns it), the raw configuration, and the
 hardware, and warnings all show up here. This is the first place to look
 when something seems off.
 
-When the box runs the bridge role instead, two extra tabs appear:
-**Schedule** (a fixed 96-slot day plan that overrides the mode) and
-**Logs** (the raw log file). In driver mode the optimizer plans
-per-quarter-hour anyway, so a fixed schedule is rarely needed.
+When the box runs the bridge role instead, one extra tab appears:
+**Logs** (the raw log file of the vendor-facing bridge).
 
-## 8. Home Assistant
+## 9. Home Assistant
 
 With MQTT configured, the system announces itself to Home Assistant
 automatically (HA discovery): sensors for SOC, battery/grid/load power,
@@ -158,9 +187,10 @@ topics under `emaldo/powercore/#` — for example
 `emaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
 `…/battery/charge_blocked`; commands are accepted on
 `emaldo/powercore/cmd/<name>` (`set_mode`, `set_charge_limit`,
-`set_discharge_limit`, `set_reserve`, `set_grid_limit`).
+`set_discharge_limit`, `set_reserve`, `set_grid_limit`, `set_override`
+for the schedule table).
 
-## 9. Everyday questions
+## 10. Everyday questions
 
 **The battery loses a few percent overnight even when idle.**
 That is the ~170 W housekeeping draw of the power electronics — it exists

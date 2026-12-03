@@ -125,6 +125,14 @@ impl Engine {
                     }
                 };
                 let (w, r) = current_action(&plan, &cfg, &st);
+                // A schedule override is a hard constraint: the active
+                // slot's action beats the optimizer's plan.
+                let (w, r) = match schedule_slot(&cfg.override_slots, now as i64)
+                    .and_then(|s| override_setpoint(&cfg, &st, s))
+                {
+                    Some((ow, or)) => (ow, or),
+                    None => (w, r),
+                };
                 setpoint_w = w;
                 reason = r;
                 self.telem.update(|s| s.policy.plan = plan);
@@ -214,6 +222,67 @@ impl PlanKey {
 /// below the absolute minimum.
 fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
     p.reserve_percent.max(p.absolute_min_percent)
+}
+
+/// Local quarter-hour index (0..95) of a unix timestamp. The schedule
+/// table is local time and repeats daily.
+fn local_quarter_index(t: i64) -> usize {
+    unsafe {
+        let tt = t as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&tt, &mut tm);
+        ((tm.tm_hour * 60 + tm.tm_min) / 15) as usize
+    }
+}
+
+/// The schedule override active at `t`, if any (0x80 = no override;
+/// empty table = no schedule).
+fn schedule_slot(slots: &[u8], t: i64) -> Option<u8> {
+    if slots.is_empty() {
+        return None;
+    }
+    let v = *slots.get(local_quarter_index(t))?;
+    if v == 0x80 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Setpoint for an override slot (e2e semantics, PROTOCOL.md §8):
+/// 0 = idle, 1..=100 = charge to N%, 129..=255 = discharge to (256-N)%.
+/// None for the invalid 101..=127 range (the caller keeps its own
+/// action). The discharge side honours the same floor as every other
+/// discharge; the absolute-min defence wraps the result afterwards.
+fn override_setpoint(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    slot: u8,
+) -> Option<(i32, String)> {
+    let soc = st.battery.soc_percent;
+    match slot {
+        0x00 => Some((0, "schedule override: idle".into())),
+        1..=100 => {
+            let n = slot as f64;
+            if soc < n {
+                Some((p.charge_limit_w.max(0), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
+            } else {
+                Some((0, format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)")))
+            }
+        }
+        101..=127 => None,
+        _ => {
+            let target = (256 - slot as u32) as f64;
+            if soc > target && soc > discharge_floor(p) {
+                Some((
+                    -p.discharge_limit_w.max(0),
+                    format!("schedule override: discharge to {target:.0}% (soc {soc:.0}%)"),
+                ))
+            } else {
+                Some((0, format!("schedule override: discharge target {target:.0}% (soc {soc:.0}%)")))
+            }
+        }
+    }
 }
 
 /// Absolute-minimum defence: at/below `absolute_min_percent` the battery
@@ -314,13 +383,17 @@ pub fn compute_optimized(
     } else {
         15000.0
     };
+    let forced_idle: Vec<i64> = prices
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|s| schedule_slot(&policy.override_slots, *s) == Some(0x00))
+        .collect();
     let inputs = crate::optimizer::Inputs {
         prices: &prices,
         pv: &pv,
         load_w,
         soc: st.battery.soc_percent,
-        capacity_wh,
-        // The planner's floor (reserve + margin) must never sit below the
+        capacity_wh,        // The planner's floor (reserve + margin) must never sit below the
         // defended absolute minimum, or the plan would schedule discharges
         // the per-tick defence then refuses.
         reserve_percent: policy
@@ -345,6 +418,11 @@ pub fn compute_optimized(
         } else {
             st.policy.self_consumption_w
         },
+        // Schedule slots forced to idle are hard constraints: the planner
+        // must not spend energy there (charge-to/discharge-to overrides
+        // are enforced live per tick instead — they depend on the SOC at
+        // the time, which the plan cannot know).
+        forced_idle: &forced_idle,
         now,
         slot_secs: 900,
     };
@@ -544,6 +622,33 @@ mod tests {
         assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, -1500);
         c.reserve_percent = 30.0; // reserve above absolute_min still wins
         assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, 0);
+    }
+
+    #[test]
+    fn schedule_slot_lookup() {
+        assert_eq!(schedule_slot(&[], 1_000_000), None);
+        assert_eq!(schedule_slot(&[0x80; 96], 1_000_000), None);
+        // All-idle table matches at any time of day.
+        assert_eq!(schedule_slot(&[0x00; 96], 1_000_000), Some(0x00));
+        assert_eq!(schedule_slot(&[60u8; 96], 1_000_000), Some(60));
+    }
+
+    #[test]
+    fn override_setpoint_semantics() {
+        let c = cfg_with("optimize"); // charge 2000, discharge 1500, reserve 20
+        let s = |soc| state_with_soc(soc);
+        // idle
+        assert_eq!(override_setpoint(&c, &s(50.0), 0x00).unwrap().0, 0);
+        // charge to 80%
+        assert_eq!(override_setpoint(&c, &s(50.0), 80).unwrap().0, 2000);
+        assert_eq!(override_setpoint(&c, &s(85.0), 80).unwrap().0, 0);
+        // discharge to 30% (256-30 = 226)
+        assert_eq!(override_setpoint(&c, &s(50.0), 226).unwrap().0, -1500);
+        assert_eq!(override_setpoint(&c, &s(25.0), 226).unwrap().0, 0);
+        // ... and never through the reserve/absolute-min floor
+        assert_eq!(override_setpoint(&c, &s(19.0), 226).unwrap().0, 0);
+        // invalid range keeps the caller's action
+        assert!(override_setpoint(&c, &s(50.0), 110).is_none());
     }
 }
 

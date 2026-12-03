@@ -331,11 +331,16 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
 
 <!-- ------------------------------------------------------------ schedule -->
 <section id="schedule" hidden>
-  <div class="card" data-pane="bridge">
+  <div class="card">
     <h2>Day schedule (96 quarter-hour slots)</h2>
-    <p class="muted small">Written to the module as the vendor <code>set_override</code> command (0x1a) — the same
+    <p class="muted small" data-pane="bridge">Written to the module as the vendor <code>set_override</code> command (0x1a) — the same
       command Home Assistant's optimizer uses. Slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after
       midnight. A second set of 96 covers the following day, which is what the vendor app does.</p>
+    <p class="muted small" data-pane="driver">A fixed daily schedule enforced by the policy engine as <b>hard constraints</b>:
+      slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after midnight, repeating daily. In
+      <b>optimize</b> mode the active slot beats the plan, and slots forced to <i>idle</i> are excluded from the
+      optimizer's charge/discharge planning entirely. Discharge slots respect the reserve and absolute-min floors.
+      Slots set to <i>none</i> leave the quarter-hour to the optimizer.</p>
     <div class="row">
       <label>High marker % <input id="ov-high" type="number" min="0" max="100" value="72"></label>
       <label>Low marker % <input id="ov-low" type="number" min="0" max="100" value="20"></label>
@@ -346,7 +351,7 @@ header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
       <button id="apply-bulk">Apply to all slots</button>
     </div>
     <div id="slots" class="slots"></div>
-    <p><button id="save-schedule" class="primary">Write schedule to module</button>
+    <p><button id="save-schedule" class="primary">Save schedule</button>
       <button id="reload-schedule">Re-read</button>
       <span id="sched-msg" class="muted small"></span></p>
   </div>

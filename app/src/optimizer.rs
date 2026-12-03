@@ -88,6 +88,10 @@ pub struct Inputs<'a> {
     /// grid pays it directly (hold) or the battery pays and is recharged
     /// later at round-trip loss.
     pub self_consumption_w: f64,
+    /// Slot starts (UNIX s) the schedule override pins to idle: the
+    /// planner must not charge, discharge or hold there — those windows
+    /// belong to the user's fixed schedule, not to price arbitrage.
+    pub forced_idle: &'a [i64],
     pub now: i64,
     pub slot_secs: i64,
 }
@@ -167,7 +171,11 @@ pub fn plan(inp: &Inputs) -> Plan {
     // current SOC suggests (conservative: bleed in hold/PV slots is
     // grid-paid, which only makes the real budget larger).
     let bleed_w = inp.self_consumption_w.max(0.0);
+    let forced = |t: i64| inp.forced_idle.contains(&t);
     for &i in &by_price_desc {
+        if forced(slots[i].start) {
+            continue;
+        }
         let bled = bleed_w * ((slots[i].start - inp.now).max(0) as f64) / 3600.0;
         let avail_at = (avail_wh - bled).max(0.0);
         if avail_at - discharge_energy <= 1.0 {
@@ -209,7 +217,7 @@ pub fn plan(inp: &Inputs) -> Plan {
     let day_mean = prices_sorted.iter().sum::<f64>() / prices_sorted.len().max(1) as f64;
     let cheap_bar = (day_mean - inp.min_spread).max(0.0);
     for &i in &by_cheap {
-        if slots[i].intent == Intent::Discharge {
+        if slots[i].intent == Intent::Discharge || forced(slots[i].start) {
             continue;
         }
         let surplus = inp.pv.len() > 0 && slots[i].pv_w > inp.load_w;
@@ -249,7 +257,7 @@ pub fn plan(inp: &Inputs) -> Plan {
     let bleed = inp.self_consumption_w.clamp(0.0, inp.charge_limit_w.max(0.0));
     let hold_bar = cheapest / eta;
     for s in slots.iter_mut() {
-        if s.intent != Intent::Idle {
+        if s.intent != Intent::Idle || forced(s.start) {
             continue;
         }
         let surplus = inp.pv.len() > 0 && s.pv_w > inp.load_w;
@@ -324,6 +332,7 @@ mod tests {
             round_trip_eff: 0.9,
             min_spread: 0.03,
             self_consumption_w: 0.0,
+            forced_idle: &[],
             now,
             slot_secs: 900,
         }
@@ -399,6 +408,7 @@ mod tests {
             round_trip_eff: 0.9,
             min_spread: 0.03,
             self_consumption_w: 0.0,
+            forced_idle: &[],
             now: 0,
             slot_secs: 900,
         };
@@ -464,5 +474,25 @@ mod tests {
         inp4.soc = 50.0;
         let p4 = plan(&inp4);
         assert!(d(&p3) < d(&p4), "bled {} vs full {}", d(&p3), d(&p4));
+    }
+
+    #[test]
+    fn forced_idle_slots_are_left_alone() {
+        let now = 1_000_000;
+        // Pin the cheapest 8 h (the normal charge window) AND the most
+        // expensive 8 h (the normal discharge window) to schedule-idle:
+        // the planner must not touch any of them.
+        let idle: Vec<i64> = (0..32).chain(32..64).map(|i| now + i * 900).collect();
+        let mut inp = base(now);
+        inp.forced_idle = &idle;
+        let p = plan(&inp);
+        for s in &p.slots {
+            if idle.contains(&s.start) {
+                assert_eq!(s.intent, Intent::Idle, "slot {} planned {:?}", s.start, s.intent);
+                assert_eq!(s.power_w, 0.0);
+            }
+        }
+        // The unconstrained tail (0.15 EUR) is still planned normally.
+        assert!(p.slots.iter().any(|s| s.intent != Intent::Idle));
     }
 }

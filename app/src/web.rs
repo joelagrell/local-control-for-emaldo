@@ -221,6 +221,90 @@ impl WebServer {
             }
             ("POST", "/api/v1/login") => self.handle_login(stream, &body, secure),
             ("POST", "/api/v1/setup") => self.handle_setup(stream, &body),
+            ("GET", "/api/v1/schedule") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let p = self.cfg.get().policy;
+                let (high, low) = (p.override_high, p.override_low);
+                let slots: Vec<u8> = if p.override_slots.is_empty() {
+                    vec![emaldo_proto::cmds::SLOT_NONE; emaldo_proto::cmds::SLOTS_PER_DAY]
+                } else {
+                    p.override_slots.clone()
+                };
+                let labels: Vec<String> = slots
+                    .iter()
+                    .map(|s| emaldo_proto::cmds::slot_label(*s, low, high))
+                    .collect();
+                let body = serde_json::json!({
+                    "high": high,
+                    "low": low,
+                    "enable": if p.override_slots.is_empty() { 0 } else { 1 },
+                    "slots": slots,
+                    "labels": labels,
+                    "updated": null,
+                    "source": "driver policy",
+                    "actions": ["none", "idle", "charge-low", "charge-high", "charge-100", "discharge-low", "discharge-high"],
+                });
+                let _ = respond_json(stream, 200, &body);
+            }
+            ("POST", "/api/v1/schedule") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let req: serde_json::Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = respond(stream, 400, "application/json", br#"{"error":"bad json"}"#);
+                        return;
+                    }
+                };
+                let high = req["high"].as_u64().unwrap_or(72) as u8;
+                let low = req["low"].as_u64().unwrap_or(20) as u8;
+                let enable = req["enable"].as_u64().unwrap_or(0) != 0;
+                if high > 100 || low > 100 || high < low {
+                    let _ = respond(stream, 400, "application/json",
+                        br#"{"ok":false,"error":"markers must be 0-100 with high >= low"}"#);
+                    return;
+                }
+                // Same input shape as the bridge: raw slot bytes or named
+                // actions resolved against the markers. Disabling
+                // (enable=0) may omit the table entirely.
+                let raw = req["slots"].as_array().cloned().unwrap_or_default();
+                let slots: Vec<u8> = raw
+                    .iter()
+                    .map(|s| match s {
+                        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0x80) as u8,
+                        serde_json::Value::String(t) => {
+                            emaldo_proto::cmds::slot_action(t, low, high)
+                                .unwrap_or(emaldo_proto::cmds::SLOT_NONE)
+                        }
+                        _ => emaldo_proto::cmds::SLOT_NONE,
+                    })
+                    .collect();
+                if enable && slots.len() != emaldo_proto::cmds::SLOTS_PER_DAY {
+                    let _ = respond(stream, 400, "application/json", format!(
+                        r#"{{"ok":false,"error":"{} slots: expected 96"}}"#, slots.len()).as_bytes());
+                    return;
+                }
+                let mut cfg = self.cfg.get();
+                cfg.policy.override_high = high;
+                cfg.policy.override_low = low;
+                cfg.policy.override_slots = if enable { slots.clone() } else { Vec::new() };
+                match self.cfg.save(&cfg) {
+                    Ok(()) => {
+                        self.telem.add_event("info", "config", format!(
+                            "schedule {} ({} slots, high {high}% low {low}%)",
+                            if enable { "written" } else { "cleared" }, slots.len()));
+                        let _ = respond_json(stream, 200, &serde_json::json!(
+                            {"ok": true, "result": {"slots": slots.len(), "enable": enable}}));
+                    }
+                    Err(e) => {
+                        let _ = respond(stream, 500, "application/json",
+                            format!(r#"{{"ok":false,"error":"save failed: {e}"}}"#).as_bytes());
+                    }
+                }
+            }
             ("GET", "/api/v1/status") => {
                 if !self.check_auth(stream, &headers) {
                     return;

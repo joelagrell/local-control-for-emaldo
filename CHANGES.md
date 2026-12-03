@@ -2,6 +2,33 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (night, later) — Day schedule in driver mode (hard constraints, honored by optimize); read-only is the flagged exception
+
+- **Schedule tab and `/api/v1/schedule` now exist in the driver role.**
+  The endpoint mirrors the bridge's JSON shape (raw slot bytes or named
+  actions, markers validated) but stores into `policy.override_slots` in
+  the driver config; the tab is visible in both roles (only the raw Logs
+  tab remains bridge-only).
+- **Override slots are hard constraints in optimize mode.** The active
+  slot's action beats the plan every tick (`policy.rs override_setpoint`,
+  e2e semantics: idle / charge-to-N% / discharge-to-(256-N)%), and slots
+  forced to *idle* are passed to the planner as `forced_idle` so it never
+  schedules charge/discharge/hold energy there. Charge-to/discharge-to
+  slots are enforced live rather than pre-planned (they depend on the SOC
+  at the time). All floors still win: no schedule slot discharges through
+  reserve or absolute-min, and the absolute-min defence wraps the result.
+  Verified live: a forced-idle slot flipped the reason to
+  `schedule override: idle` within one policy tick, in optimize mode.
+- **Writes-on is the silent default; read-only is the flagged exception.**
+  The `--read-only` flag already existed and the driver already defaults
+  to `control.writes_enabled=true`; the Plan tab's permanent
+  "WRITES ENABLED" pill is gone — a red "READ-ONLY (writes disabled)"
+  banner appears only when writes are off. (Fix included for the
+  `.pill` CSS class overriding the `hidden` attribute.)
+- Manual updated: Schedule section rewritten for the driver semantics,
+  READ-ONLY banner documented, `set_override` added to the MQTT command
+  list; plan/schedule screenshots retaken.
+
 ## 2026-12-03 (night) — Web UI: LAN HTTP port, `--reset-web-password`, nav fix; manual screenshots taken
 
 - **Plain-HTTP listener for the LAN** (`web.http_listen_addr`, e.g.
