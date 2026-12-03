@@ -200,16 +200,31 @@ a 20 kW stack ([Whirlpool thread](https://forums.whirlpool.net.au/archive/988lww
 FoxESS H3 owners report 150–200 W when running vs 18 W cold standby
 ([foxess_modbus discussion](https://github.com/nathanmarlor/foxess_modbus/discussions/627)).
 Small single-phase hybrids are far lower (15–55 W typical, Victron ~18 W).
-What separates the vendors is not the hot-state draw but whether a
-low-power state exists: Sigenergy has a dormancy mode (battery sleeps
-at ~0 W when house load is low, Modbus-commandable standby at 85 W)
-and FoxESS added a standby threshold (register 41014), while Emaldo
-ships no standby/deep-sleep feature at all — its only converter-power
-concepts are the unreachable-in-effect `con_pwr` strings in the sidecar
-firmware, and `con_power` itself gates pack-side comms power, not this
-draw (D5). The measured pack-routing detail (the full bleed metered on
-pack 3's shunt alone, zero while its contactor was open) is documented
-in "The MCU link (sidecar)" above.
+
+**The vendor firmware does have a low-power mode — it has just never
+run on this unit.** The module's Go binary (present unchanged in iot
+v2.35.3 and v2.35.7) contains a full controller at
+`internal/inverter/lowpowermode`: a state machine
+(`Activate`/`Deactivate`/`Run`, statuses pending/activated/deactivated)
+whose `turnOffInv`/`turnOnInv` call
+`hermes.ToggleInverters` → `peripherals/sidecar.(*Sidecar).ToggleInverter`
+→ a per-inverter write to the housekeeping MCU. On the live box those
+switches are exposed by the kernel driver as
+**`/sys/class/mcu/mcu1/inverter_0`, `inverter_1`, `inverter_2`**
+(1 = on; all three read 1 here, `mcu_status` mirrors them). The
+controller is gated by a per-product feature flag
+(`product.(*features).LowPowerMode` / `techspecs…LowPowerMode`), follows
+the reserve (work) mode (`updateByReserveMode`), and its log strings
+show the vendor's own preconditions: "need discharging", "enough time
+for preparing, postpone", "deactive low power mode before exit" — i.e.
+the vendor discharges/prepares before cutting the inverters and restores
+them on exit. Whether the PC1-BAK15-HS10 product flag enables the mode,
+and what the inverters-off state does to the bleed and to house power,
+is **untested** — the sysfs switches are the experiment lever. (The
+sidecar's `con_power` is a different switch: it gates pack-side comms
+power, not the inverters — see above. The measured pack-routing detail
+— the full bleed metered on pack 3's shunt alone, zero while its
+contactor was open — is documented in "The MCU link (sidecar)" above.)
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

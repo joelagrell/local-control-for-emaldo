@@ -2,6 +2,28 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (evening) — Vendor low-power mode found: per-inverter MCU power switches
+
+- Chasing the low-energy question through the OTA binaries paid off: the
+  module's Go firmware (identical in iot v2.35.3 and v2.35.7) contains a
+  complete **low-power-mode controller** at
+  `internal/inverter/lowpowermode` — state machine
+  (pending/activated/deactivated), gated by a per-product feature flag
+  and the reserve mode, with vendor preconditions visible in its log
+  strings ("need discharging", "enough time for preparing, postpone").
+- The actuation chain resolves to
+  `hermes.ToggleInverters` → `peripherals/sidecar.ToggleInverter(i, on)`
+  → the housekeeping MCU. On the live box the switches are the kernel
+  sysfs nodes **`/sys/class/mcu/mcu1/inverter_0/1/2`** (all 1 = on here;
+  distinct from `con_power`, which gates pack-side comms power).
+- So the bleed question shifts from "does a switch exist" (yes) to "what
+  happens when the inverters are cut" — house-power continuity and bleed
+  drop are untested; the sysfs nodes are the experiment lever. Corrected
+  the DRIVER_OPERATION.md claim that Emaldo ships no standby feature.
+- Method note: iot v2.35.7 is UPX-packed (`upx -d`); pclntab diff +
+  capstone disassembly of the named functions (tooling: repo
+  `scripts/pclntab_dump.py`).
+
 ## 2026-12-03 (afternoon, later) — iot OTA v2.35.7 downloaded and diffed against v2.35.3
 
 - Downloaded the current PC1 iot OTA (**v2.35.7**, md5 verified against
