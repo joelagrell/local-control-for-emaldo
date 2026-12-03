@@ -94,6 +94,16 @@ pub struct PolicyInfo {
     pub plan: crate::optimizer::Plan,
 }
 
+/// Inverter sleep state (sleep.rs), driven by the optimizer's sleep slots.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SleepInfo {
+    pub enabled: bool,
+    /// Inverters are currently asserted off.
+    pub sleeping: bool,
+    pub reason: String,
+    pub since: u64,
+}
+
 /// Phase-2 write controller status.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ControlInfo {
@@ -238,6 +248,8 @@ pub struct State {
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,
+    #[serde(default)]
+    pub sleep: SleepInfo,
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,

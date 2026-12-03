@@ -93,6 +93,31 @@ Two floors protect the battery in every mode except `auto`:
   battery pay it. This is what keeps the battery from slowly bleeding
   through the reserve during a long expensive day.
 
+## 3a. Sleep mode — zero standby drain
+
+The battery's power electronics draw ~170 W around the clock, even when
+nothing is happening — that is roughly 4–5 kWh per day. In **cost
+optimizer** mode the system can switch the inverters off entirely during
+quiet hours (no solar, no charging or discharging planned): the standby
+draw drops to **zero**. These *sleep slots* appear as dim blue bands in
+the plan chart, and while asleep the status line says so.
+
+You do not have to manage it:
+
+- It only sleeps when **nothing is planned** — a charge, discharge or
+  solar slot always wins, and it wakes up about a minute before the next
+  planned slot so the inverters are ready in time.
+- It never sleeps when the battery is near its **absolute min** floor
+  (the protection needs the inverters on), while a
+  [schedule override](#6-schedule-tab) is active, or in any mode other
+  than cost optimizer.
+- Waking is automatic and takes about 20 seconds; the house is supplied
+  by the grid the whole time (backup/KeepOn circuits, if you have any,
+  are off while sleeping — leave sleep mode off in that case).
+
+Sleep mode is on by default; the checkbox *Sleep when idle* under
+**Settings → Battery / hardware** turns it off.
+
 ## 4. The Plan tab — what the optimizer is doing and why
 
 ![Plan tab](images/plan.png)
@@ -238,10 +263,11 @@ for the schedule table).
 
 **The battery loses a few percent overnight even when idle.**
 That is the ~170 W housekeeping draw of the power electronics — it exists
-in the vendor firmware too and cannot be switched off. In optimize mode
-the system decides per slot whether the battery pays it or the grid pays
-it directly, whichever is cheaper; at the absolute-min floor the grid
-always pays it.
+in the vendor firmware too. In optimize mode with sleep enabled (§3a) the
+inverters are switched off in quiet hours and the draw drops to zero;
+outside sleep slots the system decides per slot whether the battery pays
+the draw or the grid pays it directly, whichever is cheaper, and at the
+absolute-min floor the grid always pays it.
 
 **The battery sat below the reserve — is something broken?**
 The reserve only stops *discharging*. The housekeeping draw can still

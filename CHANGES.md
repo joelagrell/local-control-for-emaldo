@@ -2,6 +2,44 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (evening, later) — Sleep mode implemented: the optimizer schedules inverter-off phases
+
+- **New `sleep` module** (`app/src/sleep.rs`): drives the housekeeping
+  MCU's `inverter_*` power nodes. Re-asserts the off state every
+  `policy.sleep.reassert_secs` (3 s — a single write auto-reverts in
+  ~15–20 s), wakes on demand, honours `control.writes_enabled`
+  (DRY-RUN when read-only), and has a 30 s dead-man switch that wakes
+  the inverters if the policy loop goes silent. Unit-tested against a
+  fake sysfs dir (cycle, re-assert after external revert, dead-man,
+  read-only).
+- **Optimizer schedules sleep** (`Intent::Sleep`): after the
+  charge/discharge/hold passes, runs of ≥ `policy.sleep.min_slots`
+  (default 4 = one hour, so the day stays at 1–3 inverter off/on cycles
+  and short naps don't pay a boot for pennies) consecutive idle/hold
+  slots with no PV (< 50 W — a sleeping inverter cannot run its MPPT)
+  and no schedule pin convert to sleep slots; they render as dim bands
+  in the plan chart. The run-based conversion makes a sleep night ONE
+  cycle, and re-asserting an already-off switch does not cycle the
+  relay (flat 0.00 A through 66 s of 3 s re-writes, live-verified). On
+  the live box the night plan is now wall-to-wall sleep (91 of 129
+  slots).
+- **Policy integration**: a sleep slot sets setpoint 0 and no register
+  writes are attempted while asleep (the first awake tick re-sends);
+  hard constraints keep the unit awake — active schedule override, SOC
+  within `wake_margin_percent` of the absolute-min floor, the 60 s
+  pre-wake window before the next non-sleep slot, mode ≠ optimize,
+  watchdog. The bleed EMA is not sampled while asleep. Plain-language
+  summary: "Sleeping: the inverters are switched off, so the battery
+  loses no energy at all."
+- **Config/UI/MQTT**: `policy.sleep` section (enabled — default on,
+  min_slots, reassert_secs, mcu_dir, wake_margin_percent, prewake_secs);
+  "Sleep when idle" checkbox in Settings; sleep row on the battery card;
+  `sleep/sleeping` topic + "Inverter sleep" HA binary sensor.
+- Verified live: with SOC at the floor the guard correctly refuses to
+  sleep (defence hold active); with the floor lowered the 16:00 sleep
+  slot engaged — packs 0.00 A, −169 W bleed gone — and restoring the
+  floor woke the unit within seconds.
+
 ## 2026-12-03 (evening) — Vendor low-power mode found and live-verified: the bleed is the inverters
 
 - Chasing the low-energy question through the OTA binaries paid off: the

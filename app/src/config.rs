@@ -280,6 +280,53 @@ pub struct PolicyConfig {
     /// Cost-aware optimizer settings (used when mode = "optimize").
     #[serde(default)]
     pub optimizer: OptimizerConfig,
+    /// Inverter sleep mode (used when mode = "optimize"): in slots the
+    /// planner marks `sleep`, the inverters are switched off through the
+    /// housekeeping MCU (`/sys/class/mcu/mcu1/inverter_*`), which removes
+    /// the entire housekeeping bleed (live-verified: packs read 0.00 A).
+    #[serde(default)]
+    pub sleep: SleepConfig,
+}
+
+/// Sleep-mode settings. The switches auto-revert ~15-20 s after a single
+/// write, so while sleeping the controller re-asserts them every
+/// `reassert_secs`; a dead-man switch wakes the inverters if the policy
+/// loop stops updating the desired state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SleepConfig {
+    /// Master switch for the feature (optimize mode only).
+    pub enabled: bool,
+    /// Minimum consecutive planner slots before a sleep run is used
+    /// (1 slot = 15 min). Each sleep run costs one inverter off/on cycle,
+    /// so short naps both wear the contactors and spend more in boot
+    /// energy than they save; 4 slots (1 h) keeps the typical day at
+    /// 1-3 cycles.
+    pub min_slots: u32,
+    /// Re-assert the off state this often (the MCU re-powers the
+    /// inverters ~15-20 s after a single write).
+    pub reassert_secs: u64,
+    /// Housekeeping-MCU sysfs directory holding `inverter_0..N`.
+    pub mcu_dir: String,
+    /// Stay awake when SOC is within this margin above the absolute-min
+    /// floor (the defence hold needs the inverters).
+    pub wake_margin_percent: f64,
+    /// Wake this many seconds before a non-sleep slot starts, so the
+    /// inverters have booted (takes ~15-25 s) when the slot begins.
+    pub prewake_secs: u64,
+}
+
+impl Default for SleepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_slots: 4,
+            reassert_secs: 3,
+            mcu_dir: "/sys/class/mcu/mcu1".into(),
+            wake_margin_percent: 2.0,
+            prewake_secs: 60,
+        }
+    }
 }
 
 /// On-box optimizer: charge at cheap/PV-surplus slots, discharge at
@@ -420,6 +467,7 @@ impl Default for PolicyConfig {
             override_high: default_marker_high(),
             override_low: default_marker_low(),
             optimizer: OptimizerConfig::default(),
+            sleep: SleepConfig::default(),
         }
     }
 }

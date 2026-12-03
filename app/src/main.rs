@@ -44,6 +44,7 @@ mod regs;
 mod rs485;
 mod serial;
 mod sim;
+mod sleep;
 mod telemetry;
 mod tls;
 mod util;
@@ -708,6 +709,7 @@ fn main() {
             min_spread: o.min_spread_eur_kwh,
             self_consumption_w: o.self_consumption_w,
             forced_idle: &[],
+            sleep_min_slots: if c.policy.sleep.enabled { c.policy.sleep.min_slots } else { 0 },
             now: timectl::now_unix() as i64,
             slot_secs: 900,
         };
@@ -1222,10 +1224,12 @@ fn main() {
 
     // ---- Policy engine (Phase 2; computes always, writes only when
     // control.writes_enabled) ----
+    let sleep = sleep::SleepController::new(store.clone(), telem.clone());
     let engine = policy::Engine::new(
         store.clone(),
         telem.clone(),
         control::RegisterActuator::new(store.clone(), ctrl.clone()),
+        Some(sleep),
     );
     let _ = engine;
 

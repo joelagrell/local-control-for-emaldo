@@ -39,6 +39,10 @@ pub enum Intent {
     /// setpoint ≈ battery net 0) instead of letting the battery drain and
     /// replacing the energy later at round-trip loss. Used in cheap slots.
     Hold,
+    /// Switch the inverters off for the slot (policy.sleep): the bleed
+    /// drops to zero, so this beats both Idle and Hold wherever no PV is
+    /// expected. Only assigned in runs of at least `sleep_min_slots`.
+    Sleep,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -92,6 +96,10 @@ pub struct Inputs<'a> {
     /// planner must not charge, discharge or hold there — those windows
     /// belong to the user's fixed schedule, not to price arbitrage.
     pub forced_idle: &'a [i64],
+    /// Convert eligible idle/hold runs to sleep slots (inverters off) when
+    /// at least this many consecutive slots qualify; 0 disables sleep
+    /// planning entirely.
+    pub sleep_min_slots: u32,
     pub now: i64,
     pub slot_secs: i64,
 }
@@ -269,6 +277,37 @@ pub fn plan(inp: &Inputs) -> Plan {
         }
     }
 
+    // ---- 4. sleep: with the inverters off the bleed is zero, which beats
+    // both idling (battery pays the bleed) and holding (grid pays it) in
+    // every slot that needs no energy flow. Eligible: idle or hold slots
+    // with no PV to harvest (a sleeping inverter cannot run its MPPT), not
+    // pinned by the schedule. Only runs of >= sleep_min_slots convert —
+    // each wake costs an inverter boot (~25 s at full draw), so single-slot
+    // naps are not worth it.
+    if inp.sleep_min_slots > 0 {
+        let eligible = |s: &PlanSlot| {
+            matches!(s.intent, Intent::Idle | Intent::Hold) && s.pv_w < 50.0 && !forced(s.start)
+        };
+        let mut i = 0;
+        while i < slots.len() {
+            if !eligible(&slots[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < slots.len() && eligible(&slots[j]) {
+                j += 1;
+            }
+            if j - i >= inp.sleep_min_slots as usize {
+                for s in slots.iter_mut().take(j).skip(i) {
+                    s.intent = Intent::Sleep;
+                    s.power_w = 0.0;
+                }
+            }
+            i = j;
+        }
+    }
+
     // ---- current slot action + rough saving ------------------------------
     let cur = slots
         .iter()
@@ -284,12 +323,13 @@ pub fn plan(inp: &Inputs) -> Plan {
         .map(|s| (s.price - median) * (-s.power_w) * slot_h / 1000.0)
         .sum();
     let reason = format!(
-        "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh, hold {}x{:.0}W",
+        "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh, hold {}x{:.0}W, sleep {}",
         inp.soc, floor, cap, slots.len(), charged / 1000.0,
         slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| -s.power_w * slot_h).sum::<f64>() / 1000.0,
         discharge_bar,
         slots.iter().filter(|s| s.intent == Intent::Hold).count(),
         bleed,
+        slots.iter().filter(|s| s.intent == Intent::Sleep).count(),
     );
     Plan {
         slots,
@@ -333,9 +373,49 @@ mod tests {
             min_spread: 0.03,
             self_consumption_w: 0.0,
             forced_idle: &[],
+            sleep_min_slots: 0,
             now,
             slot_secs: 900,
         }
+    }
+
+    #[test]
+    fn sleep_converts_long_idle_runs_only() {
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.sleep_min_slots = 2;
+        let p = plan(&inp);
+        // No PV in this fixture: every idle slot belongs to a long run and
+        // must convert; no hold slots exist (bleed 0).
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Sleep), "no sleep slots: {}", p.reason);
+        assert!(!p.slots.iter().any(|s| s.intent == Intent::Idle), "idle left over: {}", p.reason);
+        assert!(p.slots.iter().filter(|s| s.intent == Intent::Sleep).all(|s| s.power_w == 0.0));
+        // Sleep beats hold: with a bleed configured, cheap non-charge slots
+        // become sleep slots, not hold slots.
+        let mut inp2 = base(now);
+        inp2.sleep_min_slots = 2;
+        inp2.self_consumption_w = 180.0;
+        let p2 = plan(&inp2);
+        assert!(p2.slots.iter().any(|s| s.intent == Intent::Sleep));
+        // PV slots must never sleep (a sleeping inverter cannot run MPPT).
+        let pv: &'static [(i64, f64)] = Box::leak(
+            (0..96).map(|i| (now + i as i64 * 900, if i < 48 { 0.0 } else { 800.0 })).collect::<Vec<_>>().into_boxed_slice(),
+        );
+        let mut inp3 = base(now);
+        inp3.sleep_min_slots = 2;
+        inp3.pv = pv;
+        let p3 = plan(&inp3);
+        assert!(p3.slots.iter().filter(|s| s.pv_w >= 50.0).all(|s| s.intent != Intent::Sleep));
+        // min_slots 0 disables sleep planning.
+        let p4 = plan(&base(now));
+        assert!(!p4.slots.iter().any(|s| s.intent == Intent::Sleep));
+        // Schedule-pinned idle slots stay awake.
+        let pin: &'static [i64] = Box::leak((0..96).map(|i| now + i * 900).collect::<Vec<_>>().into_boxed_slice());
+        let mut inp5 = base(now);
+        inp5.sleep_min_slots = 2;
+        inp5.forced_idle = pin;
+        let p5 = plan(&inp5);
+        assert!(!p5.slots.iter().any(|s| s.intent == Intent::Sleep));
     }
 
     #[test]
@@ -409,6 +489,7 @@ mod tests {
             min_spread: 0.03,
             self_consumption_w: 0.0,
             forced_idle: &[],
+            sleep_min_slots: 0,
             now: 0,
             slot_secs: 900,
         };

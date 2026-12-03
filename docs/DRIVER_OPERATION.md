@@ -236,11 +236,31 @@ Live-verified behaviour of the switches:
   reports house load; the driver's Modbus polls simply show the
   inverters gone and recover on their own.
 
-This makes a real driver sleep mode possible (turn the inverters off in
-scheduled/expensive/PV-less windows, re-assert every few seconds, wake
-for planned charge slots or when the SOC floor needs defence) — worth
-on the order of 4–5 kWh/day at the measured bleed. Not yet implemented;
-the experiment above is the proof of concept.
+This makes a real driver sleep mode possible, and the driver implements
+it (optimize mode, `policy.sleep`, on by default): the planner marks
+eligible quarter-hours as `sleep` slots — idle or hold slots with no PV
+to harvest (a sleeping inverter cannot run its MPPT), in runs of at
+least `min_slots` (default 4, i.e. one hour) so short naps don't pay an
+inverter boot for a few minutes of savings and the day stays at 1–3
+off/on cycles. The run-based conversion means a sleep night is ONE
+cycle, not one per slot, and re-asserting an already-off switch does
+not cycle the relay (verified: the packs sat at a flat 0.00 A through
+66 s of 3-second re-writes). During a sleep slot the sleep
+controller (`sleep.rs`) writes the `inverter_*` nodes to 0 and
+re-asserts them every `reassert_secs` (3 s), because a single write
+auto-reverts after ~15–20 s. Hard constraints keep the unit awake
+regardless of the plan: an active schedule-override slot, a SOC within
+`wake_margin_percent` (2 %) above the absolute-min floor (the defence
+hold needs the inverters), the 60 s pre-wake window before the next
+non-sleep slot, mode ≠ optimize, and the stale-telemetry watchdog. A
+dead-man switch in the controller wakes the inverters if the policy
+loop stops updating it for 30 s, and `control.writes_enabled=false`
+turns every switch into a journaled DRY-RUN. While asleep no setpoint
+writes are attempted (the first awake tick re-sends), the bleed EMA is
+not sampled (0 W samples would poison it), the web UI shows the sleep
+state and the plan's sleep bands, and MQTT publishes
+`sleep/sleeping` plus a "Inverter sleep" binary sensor. Expected
+saving at the measured bleed: ~4–5 kWh/day in PV-less months.
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

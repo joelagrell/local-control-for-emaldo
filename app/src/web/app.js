@@ -419,6 +419,7 @@ function renderDriverState(st) {
   $("soc").textContent = soc.toFixed(1) + "%";
   $("soc-sub").innerHTML = kv([
     ["power", fmtkW(bat) + (bat > 50 ? " charging" : bat < -50 ? " discharging" : " idle")],
+    ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
     ["voltage", (st.battery.voltage_v || 0).toFixed(2) + " V"],
     ["current", (st.battery.current_a || 0).toFixed(1) + " A"],
     ["temperature", (st.battery.temp_c || 0).toFixed(1) + " °C"],
@@ -546,6 +547,10 @@ function renderPlanner(st) {
   const yPv = (v) => (H - padB) - (v / pvmax) * (H - padB - padT) * 0.55;
   const powAreaMid = H - padB;
   let g = "";
+  // Sleep slots: dim band over the full height (inverters off, nothing flows).
+  plan.forEach((s, i) => {
+    if (s.intent === "sleep") g += '<rect x="' + (x(i) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + Math.max(1, bw).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#5a6acf" opacity="0.16"/>';
+  });
   const pvPts = plan.map((s, i) => x(i).toFixed(1) + "," + yPv(s.pv_w || 0).toFixed(1)).join(" ");
   g += '<polygon points="' + padL + "," + (H - padB) + " " + pvPts + " " + (W - padL) + "," + (H - padB) + '" fill="var(--solar)" opacity="0.28"/>';
   const pricePts = plan.map((s, i) => x(i).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
@@ -820,6 +825,7 @@ async function loadConfig() {
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 20;
   $("cfg_absmin").value = po.absolute_min_percent ?? 20;
+  $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
   const op = po.optimizer || {};
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
@@ -895,6 +901,7 @@ async function saveSettings() {
   const pol = c.policy || {};
   pol.reserve_percent = n("cfg_reserve", 20);
   pol.absolute_min_percent = n("cfg_absmin", 20);
+  pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),

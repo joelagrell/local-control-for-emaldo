@@ -40,11 +40,17 @@ pub struct Engine {
     src: Arc<dyn PolicySource>,
     telem: Arc<TelemStore>,
     act: Arc<dyn Actuator>,
+    sleep: Option<Arc<crate::sleep::SleepController>>,
 }
 
 impl Engine {
-    pub fn new(src: Arc<dyn PolicySource>, telem: Arc<TelemStore>, act: Arc<dyn Actuator>) -> Arc<Engine> {
-        let e = Arc::new(Engine { src, telem, act });
+    pub fn new(
+        src: Arc<dyn PolicySource>,
+        telem: Arc<TelemStore>,
+        act: Arc<dyn Actuator>,
+        sleep: Option<Arc<crate::sleep::SleepController>>,
+    ) -> Arc<Engine> {
+        let e = Arc::new(Engine { src, telem, act, sleep });
         let e2 = e.clone();
         std::thread::Builder::new()
             .name("policy".into())
@@ -93,7 +99,10 @@ impl Engine {
 
             // Bleed measurement: while our confirmed setpoint is 0, whatever
             // the battery loses is the power electronics' own housekeeping.
-            if last_sent == Some(0) && st.battery.modules > 0 {
+            // Skipped while sleeping: a powered-down inverter loses nothing,
+            // and 0-samples would drag the EMA toward zero.
+            let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+            if last_sent == Some(0) && !sleeping && st.battery.modules > 0 {
                 let bleed = -st.battery.power_w;
                 if (-50.0..1500.0).contains(&bleed) {
                     bleed_ema = if bleed_ema <= 0.0 {
@@ -109,6 +118,8 @@ impl Engine {
             // For the plain-language summary in optimize mode: the current
             // slot's intent and price (the reason string alone doesn't say).
             let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
+            // Sleep mode: the plan's sleep slots switch the inverters off.
+            let mut want_sleep = false;
             if cfg.mode == "optimize" {
                 // Don't act until we have a real SOC (CAN/battery present);
                 // otherwise the optimizer sees 0% and only wants to charge.
@@ -137,12 +148,44 @@ impl Engine {
                     .or(Some((plan.now_intent, 0.0)));
                 // A schedule override is a hard constraint: the active
                 // slot's action beats the optimizer's plan.
+                let override_active = schedule_slot(&cfg.override_slots, now as i64).is_some();
                 let (w, r) = match schedule_slot(&cfg.override_slots, now as i64)
                     .and_then(|s| override_setpoint(&cfg, &st, s))
                 {
                     Some((ow, or)) => (ow, or),
                     None => (w, r),
                 };
+                // Sleep: only the plan's sleep slots qualify, and hard
+                // constraints keep the unit awake — an active schedule
+                // override, a SOC near the defended floor (the defence
+                // hold needs the inverters), and the pre-wake window
+                // before the next non-sleep slot (the inverters need
+                // ~25 s to boot and answer Modbus again).
+                if self.sleep.is_some() && cfg.sleep.enabled {
+                    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+                    let floor_guard = st.battery.soc_percent
+                        <= cfg.absolute_min_percent + cfg.sleep.wake_margin_percent;
+                    let cur = plan.slots.iter().find(|s| s.start <= now_i && s.start + 900 > now_i);
+                    let mut prewake = false;
+                    if let Some(c) = cur {
+                        let end = c.start + 900;
+                        if end - now_i <= cfg.sleep.prewake_secs as i64 {
+                            prewake = plan
+                                .slots
+                                .iter()
+                                .find(|s| s.start >= end)
+                                .map(|n| n.intent != crate::optimizer::Intent::Sleep)
+                                .unwrap_or(false);
+                        }
+                    }
+                    want_sleep = cur
+                        .map(|c| c.intent == crate::optimizer::Intent::Sleep)
+                        .unwrap_or(false)
+                        && !override_active
+                        && have_battery
+                        && !floor_guard
+                        && !prewake;
+                }
                 setpoint_w = w;
                 reason = r;
                 self.telem.update(|s| s.policy.plan = plan);
@@ -160,6 +203,17 @@ impl Engine {
             } else {
                 defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
             };
+            // Sleeping replaces the setpoint entirely: nothing can flow
+            // while the inverters are off. The floor guard above keeps the
+            // defence from ever needing to act during sleep.
+            let (setpoint_w, reason) = if want_sleep {
+                (0, "sleep: planned slot, inverters off".to_string())
+            } else {
+                (setpoint_w, reason)
+            };
+            if let Some(sc) = &self.sleep {
+                sc.set_desired(want_sleep, &reason);
+            }
             let cs = self.act.status();
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
@@ -176,6 +230,12 @@ impl Engine {
             });
             if cfg.mode == "auto" && cfg.override_slots.is_empty() {
                 last_sent = None; // hands off; next non-auto tick writes fresh
+                continue;
+            }
+            if want_sleep {
+                // No setpoint writes against powered-down inverters; the
+                // cleared last_sent makes the first awake tick re-send.
+                last_sent = None;
                 continue;
             }
             let reg = setpoint_w;
@@ -215,6 +275,7 @@ struct PlanKey {
     charge_limit_w: i32,
     discharge_limit_w: i32,
     reserve_milli: i32,
+    sleep_min: u32,
 }
 
 impl PlanKey {
@@ -227,6 +288,7 @@ impl PlanKey {
             charge_limit_w: cfg.charge_limit_w,
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
+            sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
         }
     }
 }
@@ -363,6 +425,9 @@ fn plain_summary(
 
     if reason.starts_with("watchdog") {
         return "Safety stop: no fresh data from the battery, so its power is held at 0.".into();
+    }
+    if reason.starts_with("sleep:") {
+        return "Sleeping: the inverters are switched off, so the battery loses no energy at all. It wakes for the next planned slot.".into();
     }
     if reason.starts_with("absolute-min defence") {
         return format!(
@@ -541,6 +606,7 @@ pub fn compute_optimized(
         // are enforced live per tick instead — they depend on the SOC at
         // the time, which the plan cannot know).
         forced_idle: &forced_idle,
+        sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
         now,
         slot_secs: 900,
     };

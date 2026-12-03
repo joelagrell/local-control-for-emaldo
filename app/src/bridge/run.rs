@@ -447,7 +447,7 @@ fn run(config_path: &Path, state_override: Option<&str>) -> std::process::ExitCo
         if cfg.policy.enabled {
             let act = crate::bridge::actuate::E2eActuator::new(bridge.clone(), relay.clone());
             // `Store` clones share the live config, so the engine sees edits at once.
-            crate::policy::Engine::new(Arc::new(bridge.cfg.clone()), bridge.telem.clone(), act);
+            crate::policy::Engine::new(Arc::new(bridge.cfg.clone()), bridge.telem.clone(), act, None);
         }
     }
 

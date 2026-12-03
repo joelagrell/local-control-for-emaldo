@@ -122,8 +122,9 @@ pub fn slots_from_plan(
             Intent::Idle => IDLE,
             // Hold (buy the housekeeping bleed from the grid) has no E2E
             // override encoding — the table steers by target SOC, not by
-            // power. Idle is the closest: no SOC target change.
-            Intent::Hold => IDLE,
+            // power. Idle is the closest: no SOC target change. Sleep
+            // (driver-only inverter power-down) likewise maps to idle here.
+            Intent::Hold | Intent::Sleep => IDLE,
             Intent::SelfUse | Intent::Charge if slot.power_w.abs() < 1.0 => IDLE,
             Intent::SelfUse => NO_OVERRIDE,
             Intent::Charge => {

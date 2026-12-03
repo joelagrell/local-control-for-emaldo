@@ -125,6 +125,14 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
             st.control.last_result.clone().into(),
         ),
         (
+            "sleep/sleeping".into(),
+            if st.sleep.sleeping {
+                serde_json::Value::String("on".into())
+            } else {
+                serde_json::Value::String("off".into())
+            },
+        ),
+        (
             "policy/status".into(),
             serde_json::json!({
                 "mode": st.policy.mode,
@@ -137,6 +145,7 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
                 "writes_enabled": st.control.writes_enabled,
                 "write_count": st.control.write_count,
                 "last_result": st.control.last_result,
+                "sleeping": st.sleep.sleeping,
             }),
         ),
     ])
@@ -191,9 +200,13 @@ pub fn publish_discovery(
                 "plan_est_saving_eur",
                 "writes_enabled",
                 "write_count",
-                "last_result"
+                "last_result",
+                "sleeping"
             ],
         }));
+        add("binary_sensor", "inverter_sleep", "Inverter sleep", serde_json::json!({
+            "stat_t": format!("{base}/sleep/sleeping"),
+            "icon": "mdi:sleep"}));
     }
     // ---- Controls (HA writes to cmd_t, the bridge dispatches) -------------
     // Each takes the JSON object the command wants, e.g. {"percent": 20} or
