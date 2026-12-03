@@ -65,9 +65,14 @@ function ago(ts, now) {
 
 // ---------------------------------------------------------------- hero
 
-function setArc(id, active) {
+function setArc(id, active, rev) {
   const el = document.getElementById(id);
-  if (el) el.classList.toggle("active", !!active);
+  if (el) {
+    el.classList.toggle("active", !!active);
+    // Arcs are drawn node -> centre; `rev` flips the animation for the
+    // flows that can run the other way (battery charging, grid export).
+    el.classList.toggle("rev", !!active && !!rev);
+  }
 }
 
 /// Drive the flow diagram. Same element ids as the original driver page:
@@ -90,8 +95,10 @@ function renderHero(pv, grid, bat, load, soc, meta) {
   if (bar) bar.style.width = Math.max(0, Math.min(100, soc || 0)) + "%";
 
   setArc("a_pv", pv > 20);
-  setArc("a_grid", Math.abs(grid) > 20);
-  setArc("a_bat", Math.abs(bat) > 20);
+  // grid > 0 = import (grid -> centre, as drawn); grid < 0 = export (reverse).
+  setArc("a_grid", Math.abs(grid) > 20, grid < 0);
+  // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
+  setArc("a_bat", Math.abs(bat) > 20, bat > 0);
   setArc("a_load", load > 20);
   const m = $("s_meta");
   if (m) m.textContent = meta || "";

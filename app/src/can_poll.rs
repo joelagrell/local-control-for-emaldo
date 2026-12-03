@@ -29,6 +29,14 @@ use std::time::{Duration, Instant};
 const TYPE_DISCOVERY: u8 = 5;
 const TYPE_TUNNEL: u8 = 7;
 
+/// A pack stays in the bank aggregate this long after its last answered
+/// poll. One missed reply must not swing the bank SoC: with packs at
+/// 14/15/31 %, dropping one low pack moved the average 20 -> 23 % and a
+/// policy tick wrote 0 W mid-charge (live, 2026-12-03).
+const PACK_STALE_SECS: u64 = 30;
+/// Warn when the fresh packs disagree on SoC by at least this many points
+/// (LFP gauge drift hides behind the capacity-weighted average).
+const SOC_SPREAD_WARN: u16 = 10;
 /// CAN id base for a DIN frame.
 fn din_id(typ: u8, complete: bool, page: u8, src: u8, dst: u8) -> u32 {
     CAN_EFF_FLAG
@@ -294,6 +302,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     // and which packs we already alarmed about (log on state change only).
     let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> = std::collections::HashMap::new();
     let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
+    let mut spread_alarmed = false;
     loop {
         if last_disc.elapsed() > Duration::from_secs(60) {
             let p = discover(&sock, Duration::from_secs(2));
@@ -336,6 +345,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
             }
             let list = got;
+            let mut spread: Option<(u16, u16)> = None;
             telem.update(|s| {
                 for b in &list {
                     if let Some(old) =
@@ -348,8 +358,37 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 s.can.frames += 4 * packs.len() as u64;
                 s.can.messages += list.len() as u64;
-                crate::can::apply_bank(&mut s.battery, &list);
+                // Aggregate over every pack heard recently, not just the
+                // ones that answered this cycle.
+                let now = crate::telemetry::now_unix();
+                let fresh: Vec<CanBattery> = s
+                    .can
+                    .batteries
+                    .iter()
+                    .filter(|b| now.saturating_sub(b.last_seen) <= PACK_STALE_SECS)
+                    .cloned()
+                    .collect();
+                if fresh.len() >= 2 {
+                    let min = fresh.iter().map(|b| b.soc_percent).min().unwrap_or(0);
+                    let max = fresh.iter().map(|b| b.soc_percent).max().unwrap_or(0);
+                    spread = Some((min, max));
+                }
+                crate::can::apply_bank(&mut s.battery, &fresh);
             });
+            // Spread watch: log on state change only.
+            if let Some((min, max)) = spread {
+                if max - min >= SOC_SPREAD_WARN {
+                    if !spread_alarmed {
+                        spread_alarmed = true;
+                        telem.add_event("warn", "can", format!(
+                            "pack SoC spread {min}-{max}% ({} points) — gauges diverging; a full charge re-anchors them",
+                            max - min));
+                    }
+                } else if spread_alarmed {
+                    spread_alarmed = false;
+                    telem.add_event("info", "can", format!("pack SoC spread back to {min}-{max}%"));
+                }
+            }
         }
         let _ = frames;
     }

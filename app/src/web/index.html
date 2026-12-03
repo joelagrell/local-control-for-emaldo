@@ -82,6 +82,7 @@
   .flow .node-val.draw { fill: var(--solar); }
   .flow .arc { fill:none; stroke-width:5; stroke-linecap:round; opacity:.22; }
   .flow .arc.active { opacity:.9; stroke-dasharray: 10 12; animation: flow 1s linear infinite; }
+  .flow .arc.active.rev { animation-direction: reverse; }
   .flow .spark { fill:#fff; }
   @keyframes flow { to { stroke-dashoffset: -22; } }
   .legend { display:flex; gap:18px; flex-wrap:wrap; justify-content:center; margin-top:6px; font-size:12px; color:var(--mut); }
