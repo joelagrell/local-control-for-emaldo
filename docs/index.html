@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emaldo-local — documentation</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 52rem;
+         margin: 0 auto; padding: 2rem 1.25rem 4rem; line-height: 1.55; }
+  h1 { margin-bottom: 0.2rem; }
+  .sub { opacity: 0.75; margin-top: 0; }
+  h2 { margin-top: 2.2rem; border-bottom: 1px solid rgba(128,128,128,.35); padding-bottom: .3rem; }
+  ul { padding-left: 1.2rem; }
+  li { margin: .35rem 0; }
+  a { text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .desc { opacity: 0.75; }
+  .manual { background: rgba(46,160,67,.12); border: 1px solid rgba(46,160,67,.45);
+            border-radius: 8px; padding: .9rem 1.2rem; margin-top: 1.6rem; }
+  .manual h2 { border: 0; margin: 0 0 .3rem; padding: 0; }
+  code { background: rgba(128,128,128,.18); border-radius: 4px; padding: .08rem .35rem; }
+</style>
+</head>
+<body>
+<h1>emaldo-local</h1>
+<p class="sub">Run an Emaldo Power Core locally: direct hardware driver, cloud bridge,
+cost optimizer, and the reverse-engineering notes behind them.</p>
+
+<div class="manual">
+  <h2><a href="manual/">📖 User manual</a></h2>
+  <p style="margin:.2rem 0">Day-to-day operation of the web app: dashboard, optimizer plan,
+  modes, schedule, settings and Home&nbsp;Assistant integration.</p>
+</div>
+
+<h2>Operations</h2>
+<ul>
+  <li><a href="DRIVER_OPERATION.html">DRIVER_OPERATION</a> — <span class="desc">driver vs vendor stack ownership, takeover sequence, capabilities, traps, known faults</span></li>
+  <li><a href="ACCESS.html">ACCESS</a> — <span class="desc">remote access paths to the box</span></li>
+  <li><a href="NETWORK_BOOT_FAULTS.html">NETWORK_BOOT_FAULTS</a> — <span class="desc">the network/boot fault and its guards</span></li>
+  <li><a href="EMULATOR_BENCH.html">EMULATOR_BENCH</a> — <span class="desc">the emulated battery bench for safe development</span></li>
+</ul>
+
+<h2>Recovery</h2>
+<ul>
+  <li><a href="TAKEOVER_RUNBOOK.html">TAKEOVER_RUNBOOK</a> — <span class="desc">step-by-step takeover runbook</span></li>
+  <li><a href="RECOVERY_HARDWARE.html">RECOVERY_HARDWARE</a> — <span class="desc">board map, serial download (SDP) recovery, eMMC restore, SWD plan</span></li>
+  <li><a href="RECOVERY_SERIAL.html">RECOVERY_SERIAL</a> — <span class="desc">serial-console recovery</span></li>
+  <li><a href="FACTORY_RESET_RESTORE.html">FACTORY_RESET_RESTORE</a> — <span class="desc">what a factory reset removes and how to restore</span></li>
+</ul>
+
+<h2>Protocol &amp; hardware reference</h2>
+<ul>
+  <li><a href="REGISTERS.html">REGISTERS</a> — <span class="desc">Modbus register maps, CAN/BAK battery protocol, MCU protocols, framing quirks</span></li>
+  <li><a href="PROTOCOL.html">PROTOCOL</a> — <span class="desc">E2E / MSCT wire protocol (UDP :1050)</span></li>
+  <li><a href="API.html">API</a> — <span class="desc">bridge REST/e2e API surface</span></li>
+  <li><a href="BLE-GATT.html">BLE-GATT</a> — <span class="desc">the unit's BLE/GATT interface</span></li>
+  <li><a href="BMTPSDK_WIRE_FORMAT.html">BMTPSDK_WIRE_FORMAT</a> — <span class="desc">Bmtp SDK wire format</span></li>
+  <li><a href="PANEL_UC8276.html">PANEL_UC8276</a> — <span class="desc">e-ink panel driver internals</span></li>
+  <li><a href="VENDOR-CONFIG.html">VENDOR-CONFIG</a> — <span class="desc">vendor configuration layout</span></li>
+</ul>
+
+<h2>Investigations &amp; decisions</h2>
+<ul>
+  <li><a href="DECISIONS.html">DECISIONS</a> — <span class="desc">architecture decisions: why the system is shaped as it is</span></li>
+  <li><a href="FINDINGS.html">FINDINGS</a> — <span class="desc">reverse-engineering findings</span></li>
+  <li><a href="EMALDO_STATE_GATE.html">EMALDO_STATE_GATE</a> — <span class="desc">the vendor app's provisioning/identity state gate</span></li>
+  <li><a href="ISSUES.html">ISSUES</a> — <span class="desc">open issues (only unresolved items)</span></li>
+</ul>
+
+<p class="desc" style="margin-top:2.5rem">Source and change history:
+<a href="https://github.com/johanneswilm/emaldo-local">github.com/johanneswilm/emaldo-local</a>
+(docs live in <code>docs/</code>; history in <code>CHANGES.md</code>).</p>
+</body>
+</html>
