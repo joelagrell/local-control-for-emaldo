@@ -97,19 +97,34 @@ impl Engine {
                 continue;
             }
 
-            // Bleed measurement: while our confirmed setpoint is 0, whatever
-            // the battery loses is the power electronics' own housekeeping.
-            // Skipped while sleeping: a powered-down inverter loses nothing,
-            // and 0-samples would drag the EMA toward zero.
+            // Bleed measurement. Two sampling windows, both skipped while
+            // sleeping (a powered-down inverter loses nothing, and 0-samples
+            // would drag the EMA toward zero — that poisoning once left the
+            // defence hold at 50 W against a ~200 W bleed):
+            //   * setpoint 0: whatever the battery loses is the bleed;
+            //   * hold-range setpoints (0 < h <= 600 W, i.e. the defence or
+            //     optimizer hold): the setpoint that would zero the battery
+            //     is h - power_w, which self-corrects the EMA when the hold
+            //     is undersized (low-power conversion losses make the true
+            //     zero-crossing higher than the setpoint-0 bleed).
+            // Upward corrections weigh more so an undersized hold heals fast.
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            if last_sent == Some(0) && !sleeping && st.battery.modules > 0 {
-                let bleed = -st.battery.power_w;
-                if (-50.0..1500.0).contains(&bleed) {
-                    bleed_ema = if bleed_ema <= 0.0 {
-                        bleed
-                    } else {
-                        bleed_ema * 0.95 + bleed * 0.05
-                    };
+            if !sleeping && st.battery.modules > 0 {
+                let sample = match last_sent {
+                    Some(0) => Some(-st.battery.power_w),
+                    Some(h) if h > 0 && h <= 600 => Some(h as f64 - st.battery.power_w),
+                    _ => None,
+                };
+                if let Some(bleed) = sample {
+                    if (0.0..1500.0).contains(&bleed) {
+                        bleed_ema = if bleed_ema <= 0.0 {
+                            bleed
+                        } else if bleed > bleed_ema {
+                            bleed_ema * 0.7 + bleed * 0.3
+                        } else {
+                            bleed_ema * 0.95 + bleed * 0.05
+                        };
+                    }
                 }
             }
 
@@ -155,16 +170,16 @@ impl Engine {
                     Some((ow, or)) => (ow, or),
                     None => (w, r),
                 };
-                // Sleep: only the plan's sleep slots qualify, and hard
-                // constraints keep the unit awake — an active schedule
-                // override, a SOC near the defended floor (the defence
-                // hold needs the inverters), and the pre-wake window
-                // before the next non-sleep slot (the inverters need
-                // ~25 s to boot and answer Modbus again).
+                // Sleep: only the plan's sleep slots qualify. An active
+                // schedule override keeps the unit awake, as does the
+                // pre-wake window before the next non-sleep slot (the
+                // inverters need ~25 s to boot and answer Modbus again).
+                // The absolute-min floor deliberately does NOT block
+                // sleep: a sleeping battery loses nothing at all, which
+                // is a better defence than the grid-paid hold — the hold
+                // only runs in awake slots.
                 if self.sleep.is_some() && cfg.sleep.enabled {
                     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                    let floor_guard = st.battery.soc_percent
-                        <= cfg.absolute_min_percent + cfg.sleep.wake_margin_percent;
                     let cur = plan.slots.iter().find(|s| s.start <= now_i && s.start + 900 > now_i);
                     let mut prewake = false;
                     if let Some(c) = cur {
@@ -183,7 +198,6 @@ impl Engine {
                         .unwrap_or(false)
                         && !override_active
                         && have_battery
-                        && !floor_guard
                         && !prewake;
                 }
                 setpoint_w = w;
@@ -203,9 +217,9 @@ impl Engine {
             } else {
                 defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
             };
-            // Sleeping replaces the setpoint entirely: nothing can flow
-            // while the inverters are off. The floor guard above keeps the
-            // defence from ever needing to act during sleep.
+            // Sleeping replaces whatever the defence produced: a sleeping
+            // battery loses nothing, so it needs no grid-paid hold — sleep
+            // IS the absolute-min defence while it lasts.
             let (setpoint_w, reason) = if want_sleep {
                 (0, "sleep: planned slot, inverters off".to_string())
             } else {

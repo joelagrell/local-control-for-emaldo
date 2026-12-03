@@ -249,10 +249,12 @@ not cycle the relay (verified: the packs sat at a flat 0.00 A through
 controller (`sleep.rs`) writes the `inverter_*` nodes to 0 and
 re-asserts them every `reassert_secs` (3 s), because a single write
 auto-reverts after ~15–20 s. Hard constraints keep the unit awake
-regardless of the plan: an active schedule-override slot, a SOC within
-`wake_margin_percent` (2 %) above the absolute-min floor (the defence
-hold needs the inverters), the 60 s pre-wake window before the next
-non-sleep slot, mode ≠ optimize, and the stale-telemetry watchdog. A
+regardless of the plan: an active schedule-override slot, the 60 s
+pre-wake window before the next non-sleep slot, mode ≠ optimize, and
+the stale-telemetry watchdog. The absolute-min floor deliberately does
+NOT block sleep: a sleeping battery loses nothing at all, so below the
+floor sleep IS the defence (the grid-paid hold only runs in awake
+slots — and its size self-corrects, see below). A
 dead-man switch in the controller wakes the inverters if the policy
 loop stops updating it for 30 s, and `control.writes_enabled=false`
 turns every switch into a journaled DRY-RUN. While asleep no setpoint
@@ -261,6 +263,13 @@ not sampled (0 W samples would poison it), the web UI shows the sleep
 state and the plan's sleep bands, and MQTT publishes
 `sleep/sleeping` plus a "Inverter sleep" binary sensor. Expected
 saving at the measured bleed: ~4–5 kWh/day in PV-less months.
+
+The bleed estimate itself is measured in two windows: at setpoint 0
+(whatever the battery loses) and at hold-range setpoints (the setpoint
+that would zero the battery is `h − power_w`, which self-corrects the
+hold when low-power conversion losses make the true zero-crossing
+higher than the setpoint-0 bleed; upward corrections weigh more so an
+undersized hold heals within minutes).
 
 Telemetry events are mirrored to stderr, appended by the unit file to
 `/root/emaldo-local/driver-stderr.log`: probe results, `serial connected 3

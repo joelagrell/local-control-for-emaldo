@@ -308,9 +308,6 @@ pub struct SleepConfig {
     pub reassert_secs: u64,
     /// Housekeeping-MCU sysfs directory holding `inverter_0..N`.
     pub mcu_dir: String,
-    /// Stay awake when SOC is within this margin above the absolute-min
-    /// floor (the defence hold needs the inverters).
-    pub wake_margin_percent: f64,
     /// Wake this many seconds before a non-sleep slot starts, so the
     /// inverters have booted (takes ~15-25 s) when the slot begins.
     pub prewake_secs: u64,
@@ -323,7 +320,6 @@ impl Default for SleepConfig {
             min_slots: 4,
             reassert_secs: 3,
             mcu_dir: "/sys/class/mcu/mcu1".into(),
-            wake_margin_percent: 2.0,
             prewake_secs: 60,
         }
     }

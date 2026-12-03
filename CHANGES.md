@@ -2,6 +2,29 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (night) — Sleep below the floor; self-healing bleed estimate
+
+Two live findings from the first evening with sleep mode, both fixed:
+
+- **Sleep was blocked below the absolute-min floor** — exactly where it
+  helps most. The floor guard ("the defence hold needs the inverters")
+  kept the unit awake at SOC 19.3 % with a grid-paid hold, while
+  sleeping would have stopped the loss entirely for free. The guard is
+  removed: below the floor, sleep IS the defence; the hold only runs in
+  awake slots. Verified live: sleeping at 19.33 %, packs 0.00 A.
+- **The defence hold was undersized** (50 W against a ~200 W bleed, so
+  the battery kept draining below the floor): the bleed EMA had been
+  poisoned by 0-samples during the inverter-off experiments, and the
+  setpoint-0 measurement alone can't correct a hold that is too small
+  (low-power conversion losses put the true zero-crossing above the
+  setpoint-0 bleed). The EMA now also samples at hold-range setpoints
+  (`bleed ≈ h − power_w`), with faster weights upward, so an undersized
+  hold heals within minutes.
+- No-discharge-tomorrow in the plan is expected while the battery sits
+  at the floor (nothing above the reserve to discharge); discharge
+  slots for the morning/evening peaks appear once the night charge has
+  raised the SOC — the plan replans every slot.
+
 ## v0.3.0 — 2026-12-03
 
 First tagged release. Since 0.2.0: plain-language web UI with an

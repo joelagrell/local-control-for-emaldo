@@ -107,9 +107,11 @@ You do not have to manage it:
 - It only sleeps when **nothing is planned** — a charge, discharge or
   solar slot always wins, and it wakes up about a minute before the next
   planned slot so the inverters are ready in time.
-- It never sleeps when the battery is near its **absolute min** floor
-  (the protection needs the inverters on), while a
-  [schedule override](#6-schedule-tab) is active, or in any mode other
+- Below the **absolute min** floor it sleeps too — a sleeping battery
+  loses nothing, so sleep *is* the protection there; the grid-paid
+  standby hold only runs when the unit has to stay awake (e.g. daylight
+  slots). It never sleeps while a
+  [schedule override](#6-schedule-tab) is active or in any mode other
   than cost optimizer.
 - Waking is automatic and takes about 20 seconds; the house is supplied
   by the grid the whole time (backup/KeepOn circuits, if you have any,
