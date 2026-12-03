@@ -2,6 +2,16 @@
 
 Dated entries, newest first.
 
+## v0.3.0 — 2026-12-03
+
+First tagged release. Since 0.2.0: plain-language web UI with an
+Advanced toggle, day scheduling in driver mode (hard constraints),
+the defended absolute-min SOC floor, LAN HTTP port,
+`--reset-web-password`, charge-MOS auto-recovery, the Power Store 2.0
+model identification and v2.35.7 OTA analysis — and **sleep mode**: the
+optimizer schedules inverter-off phases that cut the ~170 W standby
+drain to zero (details in the dated entries below).
+
 ## 2026-12-03 (evening, later) — Sleep mode implemented: the optimizer schedules inverter-off phases
 
 - **New `sleep` module** (`app/src/sleep.rs`): drives the housekeeping
