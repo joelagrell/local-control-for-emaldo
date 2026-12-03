@@ -1040,3 +1040,28 @@ fn vendor_restart_is_skipped_when_no_supervisor_exists() {
     }
     assert_eq!(arr[0]["ok"], json!(false));
 }
+
+#[test]
+fn config_cli_preserves_the_driver_table() {
+    // A bridge-side `config key=value` write used to round-trip the file
+    // through the bridge schema only, silently dropping the driver role's
+    // `driver` table (UI password, http listener, hardware) on every deploy.
+    let dir = scratch("cfg-cli-driver");
+    let path = dir.join("config.json");
+    let base = json!({
+        "log_level": "info",
+        "driver": {
+            "admin": {"password_hash": "h", "password_salt": "s"},
+            "web": {"http_listen_addr": "0.0.0.0:8080"},
+        },
+        "hand_added": {"keep": true},
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+    let rc = crate::bridge::run::config_set_cli(&path, &["log_level=debug".to_string()]);
+    assert_eq!(rc, std::process::ExitCode::SUCCESS);
+    let out: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(out["log_level"], "debug");
+    assert_eq!(out["driver"]["web"]["http_listen_addr"], "0.0.0.0:8080");
+    assert_eq!(out["driver"]["admin"]["password_hash"], "h");
+    assert_eq!(out["hand_added"]["keep"], json!(true));
+}

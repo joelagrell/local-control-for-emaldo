@@ -626,27 +626,38 @@ fn config_cli(config_path: &Path, args: &[String]) -> std::process::ExitCode {
     }
 }
 
-fn config_set_cli(config_path: &Path, args: &[String]) -> std::process::ExitCode {
+pub(crate) fn config_set_cli(config_path: &Path, args: &[String]) -> std::process::ExitCode {
     // Read through the typed config so every known key exists at its default: a
     // section the file predates (`policy`, `control`, `prices`, `solar`) is then
     // addressable as `policy.enabled=true` instead of being rejected because the
     // old file never mentioned it.
-    let mut v = match std::fs::read(config_path) {
-        Ok(b) => match serde_json::from_slice::<config::Config>(&b) {
+    let base = std::fs::read_to_string(config_path).unwrap_or_default();
+    let mut v = if base.trim().is_empty() {
+        serde_json::to_value(config::Config::default()).unwrap_or_default()
+    } else {
+        let parsed = crate::config::shared::parse(&base)
+            .map_err(|e| e.to_string())
+            .and_then(|d| serde_json::from_value::<config::Config>(d).map_err(|e| e.to_string()));
+        match parsed {
             Ok(cfg) => serde_json::to_value(cfg).unwrap_or_default(),
             Err(e) => {
                 eprintln!("config {}: {e}", config_path.display());
                 return std::process::ExitCode::from(1);
             }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            serde_json::to_value(config::Config::default()).unwrap_or_default()
-        }
-        Err(e) => {
-            eprintln!("config {}: {e}", config_path.display());
-            return std::process::ExitCode::from(1);
         }
     };
+    // The typed round-trip drops every section the bridge schema does not
+    // know — most importantly the driver role's `driver` table (a live
+    // config write wiped it once and cost the box its UI password and
+    // plain-HTTP listener). Merge every foreign key back in; rewrite_owned
+    // requires `v` to be the complete document.
+    if let (Ok(serde_json::Value::Object(doc)), Some(obj)) =
+        (crate::config::shared::parse(&base), v.as_object_mut())
+    {
+        for (k, val) in doc {
+            obj.entry(k).or_insert(val);
+        }
+    }
     for arg in args {
         let (key, raw) = match arg.split_once('=') {
             Some((k, val)) => (k.trim().to_string(), val.trim().to_string()),
@@ -660,25 +671,31 @@ fn config_set_cli(config_path: &Path, args: &[String]) -> std::process::ExitCode
             return std::process::ExitCode::from(2);
         }
     }
-    match serde_json::from_value::<config::Config>(v.clone()) {
-        Ok(cfg) => {
-            let out = serde_json::to_vec_pretty(&cfg).unwrap_or_default();
-            if let Err(e) = config::write_atomic(config_path, &out) {
-                eprintln!("write {}: {e}", config_path.display());
-                return std::process::ExitCode::from(1);
-            }
-            for arg in args {
-                if let Some((k, val)) = arg.split_once('=') {
-                    println!("{k} = {val}");
-                }
-            }
-            std::process::ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("rejected: {e}");
-            std::process::ExitCode::from(1)
+    // Validate both roles' sections before anything reaches disk: a broken
+    // `driver` table would keep the driver from starting at all.
+    if let Err(e) = serde_json::from_value::<config::Config>(v.clone()) {
+        eprintln!("rejected: {e}");
+        return std::process::ExitCode::from(1);
+    }
+    if let Some(d) = v.get("driver") {
+        if let Err(e) = serde_json::from_value::<crate::config::Config>(d.clone()) {
+            eprintln!("rejected: driver section: {e}");
+            return std::process::ExitCode::from(1);
         }
     }
+    // rewrite_owned touches only the keys in `v` and keeps every other byte
+    // of the operator's file (comments, foreign keys, ordering) as it stands.
+    let out = crate::config::shared::rewrite_owned(&base, &v);
+    if let Err(e) = config::write_atomic(config_path, out.as_bytes()) {
+        eprintln!("write {}: {e}", config_path.display());
+        return std::process::ExitCode::from(1);
+    }
+    for arg in args {
+        if let Some((k, val)) = arg.split_once('=') {
+            println!("{k} = {val}");
+        }
+    }
+    std::process::ExitCode::SUCCESS
 }
 
 /// Set one `key=value` in a config tree. The key may be dotted

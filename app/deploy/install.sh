@@ -80,21 +80,26 @@ chmod 700 "$BIN.tmp"
 mv -f "$BIN.tmp" "$BIN"
 rm -f "$NEW"
 
-# Config first (creates it with defaults), then narrow the operator boundary to
-# the LAN subnet this box actually sits on: the battery also carries an LTE
-# address, and a private-looking LTE address is not the home LAN.
-LAN=$(ipcalc -n "$IP" 2>/dev/null | awk -F= '/^Network=/{print $2}')
-LANCIDR=$(echo "$IP" | awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}')
-if [ -n "$LAN" ]; then
-    LANCIDR=$(echo "$LAN" | awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}')
+# Config: on a FRESH install write the bridge defaults and narrow the
+# operator boundary to the LAN subnet this box actually sits on (the battery
+# also carries an LTE address, and a private-looking LTE address is not the
+# home LAN). On updates the operator's file is authoritative and is left
+# untouched — an unconditional rewrite here once wiped the driver role's
+# settings (UI password, plain-HTTP listener) from the shared file.
+if [ ! -f "$CONF" ]; then
+    LAN=$(ipcalc -n "$IP" 2>/dev/null | awk -F= '/^Network=/{print $2}')
+    LANCIDR=$(echo "$IP" | awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}')
+    if [ -n "$LAN" ]; then
+        LANCIDR=$(echo "$LAN" | awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}')
+    fi
+    "$BIN" --config "$CONF" config \
+        state_dir=/root/emaldo-local/state \
+        api_bind=0.0.0.0 api_port=443 \
+        relay_bind=0.0.0.0 relay_port=1050 util_port=1051 \
+        ui_bind=0.0.0.0 ui_port=4443 \
+        lan_only=true "lan_cidrs=$LANCIDR" \
+        monitor_units=monitor.service,monitor-dog.service >/dev/null
 fi
-"$BIN" --config "$CONF" config \
-    state_dir=/root/emaldo-local/state \
-    api_bind=0.0.0.0 api_port=443 \
-    relay_bind=0.0.0.0 relay_port=1050 util_port=1051 \
-    ui_bind=0.0.0.0 ui_port=4443 \
-    lan_only=true "lan_cidrs=$LANCIDR" \
-    monitor_units=monitor.service,monitor-dog.service >/dev/null
 
 # Seed the captured vendor identity before the first start, so the module's
 # next login sees the ids it already has.

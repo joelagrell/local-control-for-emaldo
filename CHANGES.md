@@ -2,6 +2,26 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (late, deploy fixes) — Updates keep the running role and the whole config
+
+Two deploy-path bugs that together took the box down on a routine update:
+
+- **install.sh restarted the bridge unconditionally.** On a driver-mode box
+  the fresh bridge unit's `Conflicts=` then killed the driver, and the
+  bridge applied its mode-local pins on top. The installer now records which
+  role is running before the binary swap and restarts that role; a fresh
+  install defaults to the driver, and exactly one unit is enabled at a time.
+- **A bridge-side `config key=value` write wiped the `driver` table.** The
+  CLI round-tripped the shared config.json through the bridge schema only,
+  silently dropping everything it did not know — the driver role's UI
+  password, the plain-HTTP listener (`web.http_listen_addr`), hardware and
+  device sections. It now merges every foreign key back into the document,
+  validates both roles' sections before writing, and writes through
+  `rewrite_owned` so comments and hand-added keys survive too. install.sh
+  additionally only writes config defaults on a fresh install; updates leave
+  the operator's file untouched. Regression test:
+  `config_cli_preserves_the_driver_table`.
+
 ## v0.5.0 — 2026-12-03
 
 Schedules learn to let go: a `set_override` table is now **one-shot** by
