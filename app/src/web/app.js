@@ -547,9 +547,14 @@ function renderPlanner(st) {
   const yPv = (v) => (H - padB) - (v / pvmax) * (H - padB - padT) * 0.55;
   const powAreaMid = H - padB;
   let g = "";
-  // Sleep slots: dim band over the full height (inverters off, nothing flows).
+  // Sleep slots: band over the full height (inverters off, nothing flows),
+  // with a marker where each sleep run starts.
   plan.forEach((s, i) => {
-    if (s.intent === "sleep") g += '<rect x="' + (x(i) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + Math.max(1, bw).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#5a6acf" opacity="0.16"/>';
+    if (s.intent !== "sleep") return;
+    g += '<rect x="' + (x(i) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + Math.max(1, bw).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#5a6acf" opacity="0.28"/>';
+    if (i === 0 || plan[i - 1].intent !== "sleep") {
+      g += '<text x="' + (x(i) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+    }
   });
   const pvPts = plan.map((s, i) => x(i).toFixed(1) + "," + yPv(s.pv_w || 0).toFixed(1)).join(" ");
   g += '<polygon points="' + padL + "," + (H - padB) + " " + pvPts + " " + (W - padL) + "," + (H - padB) + '" fill="var(--solar)" opacity="0.28"/>';
@@ -577,8 +582,25 @@ function renderPlanner(st) {
   g += axis(pmax) + axis(pmid) + axis(pmin);
   g += '<text x="6" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">EUR/kWh</text>';
   g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
+  // Projected battery trajectory (dashed): integrate the plan's slot powers
+  // from the current SOC, so the whole charge/discharge/sleep story is
+  // visible — including energy tonight's cheap block buys for tomorrow.
+  const lst = window.LASTSTATE;
+  if (lst && lst.battery && lst.battery.capacity_wh > 0) {
+    const cap = lst.battery.capacity_wh;
+    let wh = cap * (lst.battery.soc_percent || 0) / 100;
+    const yS = (v) => padT + (1 - v / 100) * (H - padB - padT);
+    const pts = plan.map((s, i) => {
+      wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * 0.25));
+      return x(i).toFixed(1) + "," + yS(wh * 100 / cap).toFixed(1);
+    });
+    g += '<polyline points="' + pts.join(" ") + '" fill="none" stroke="#eaf6f1" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>';
+    [0, 50, 100].forEach((v) => {
+      g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
+    });
+  }
   svg.innerHTML = g;
-  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge";
+  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %";
 }
 
 // ---------------------------------------------------------------- history

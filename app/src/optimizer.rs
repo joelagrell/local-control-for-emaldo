@@ -11,15 +11,21 @@
 // Strategy (greedy, robust, explainable):
 //   1. Build 15-min slots for the planning horizon (next N hours).
 //   2. Reserve floor = reserve% + margin; cap = max_soc%.
-//   3. Cheap charge: among slots cheaper than the (efficiency-weighted)
-//      discharge price, charge the cheapest up to the energy needed to reach
-//      cap. PV surplus slots (forecast > load) are free fuel and rank first.
-//   4. Expensive discharge: discharge during the most expensive slots above
-//      the equivalent charge cost, down to the floor. The budget for a slot
-//      is what will still be in the pack when the slot begins: the
-//      housekeeping bleed drains the battery between now and then no matter
-//      what is planned, so it is subtracted first.
-//   5. Everything else: idle / self-use (let PV cover load; no grid charge).
+//   3. Sale blocks: contiguous runs of slots whose price clearly beats
+//      buying (>= the median/replacement-cost bar and above the cheap
+//      bar). Each block's demand is covered by the CHEAPEST charge slots
+//      before it (PV-surplus slots first — they are free), so a capped
+//      battery fills in the genuinely cheap window rather than the first
+//      mediocre one, and discharges are funded by planned charges, not
+//      just the current SOC — a cheap night buys tomorrow's peak even
+//      when the battery starts empty.
+//   4. A chronological walk applies the assignments with a projected pack
+//      energy (the bleed drains every slot, conservatively), adds
+//      PV-surplus charging and a half-room cheap top-up after the last
+//      sale block, and never crosses floor or cap.
+//   5. Remaining slots: hold the bleed from the grid where that is
+//      cheapest, self-use in PV slots, and sleep (inverters off) in
+//      eligible idle/hold runs.
 //
 // This is intentionally a heuristic, not an LP: it is easy to reason about,
 // respects reserve/max SOC, and avoids cycles whose spread does not beat
@@ -153,105 +159,157 @@ pub fn plan(inp: &Inputs) -> Plan {
         })
         .collect();
 
-    // Energy we can still take in, and can still give out.
-    let room_wh = (cap_wh_full - soc_wh).max(0.0);
-    let avail_wh = (soc_wh - floor_wh).max(0.0);
-
-    // ---- 1. plan discharges at the most expensive slots (decided first so
-    // charging knows what energy is needed to cover them) ------------------
-    let mut by_price_desc: Vec<usize> = (0..slots.len()).collect();
-    by_price_desc.sort_by(|a, b| slots[*b].price.partial_cmp(&slots[*a].price).unwrap());
-
-    // Determine a discharge threshold: high-price slots whose value clearly
-    // beats what it costs to replace the energy later (cheapest future charge
-    // price / eta). If we can't estimate, use the median as the bar.
+    // ---- 1+2. chronological trajectory ------------------------------------
+    // Walk the horizon in time order with a projected pack energy: cheap or
+    // PV-surplus slots charge (up to cap), expensive slots discharge (down to
+    // the floor). Because the projection carries energy forward, a cheap
+    // block tonight buys tomorrow's discharge budget — planning discharges
+    // from the *current* SOC alone would show nothing beyond the next charge
+    // block whenever the battery starts empty.
     let mut prices_sorted: Vec<f64> = slots.iter().map(|s| s.price).collect();
     prices_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let cheapest = *prices_sorted.first().unwrap_or(&0.0);
     let median = prices_sorted.get(prices_sorted.len() / 2).copied().unwrap_or(cheapest);
     let replace_cost = cheapest / eta + inp.min_spread;
     let discharge_bar = median.max(replace_cost);
-
-    let mut discharge_energy = 0.0;
-    // Pack-side energy still present when a slot begins: the housekeeping
-    // bleed drains the battery between now and then no matter what is
-    // planned, so a slot late in the horizon has less to spend than the
-    // current SOC suggests (conservative: bleed in hold/PV slots is
-    // grid-paid, which only makes the real budget larger).
-    let bleed_w = inp.self_consumption_w.max(0.0);
-    let forced = |t: i64| inp.forced_idle.contains(&t);
-    for &i in &by_price_desc {
-        if forced(slots[i].start) {
-            continue;
-        }
-        let bled = bleed_w * ((slots[i].start - inp.now).max(0) as f64) / 3600.0;
-        let avail_at = (avail_wh - bled).max(0.0);
-        if avail_at - discharge_energy <= 1.0 {
-            continue;
-        }
-        if slots[i].price < discharge_bar {
-            break;
-        }
-        // Don't discharge into a PV surplus slot (the sun replaces it).
-        let net_load = inp.load_w - slots[i].pv_w;
-        if inp.pv.len() > 0 && net_load <= 0.0 {
-            continue;
-        }
-        let p = inp.discharge_limit_w.min(avail_at / slot_h);
-        slots[i].intent = Intent::Discharge;
-        slots[i].power_w = -p;
-        discharge_energy += p * slot_h * eta; // loss-adjusted energy returned to load
-    }
-
-    // ---- 2. plan charges: refill planned discharge (net of efficiency) and
-    // opportunistically prep cheap/PV slots, never above cap. --------------
-    // Round-trip loss means we must buy more than we later discharge.
-    let need_wh = (discharge_energy / eta).max(0.0);
-    let mut by_cheap: Vec<usize> = (0..slots.len()).collect();
-    // PV-surplus slots sort first (they cost nothing), then by price.
-    by_cheap.sort_by(|a, b| {
-        let pa = surplus_rank(&slots[*a], inp.load_w);
-        let pb = surplus_rank(&slots[*b], inp.load_w);
-        pb.partial_cmp(&pa)
-            .unwrap()
-            .then(slots[*a].price.partial_cmp(&slots[*b].price).unwrap())
-    });
-    let mut charged = 0.0;
-    // Energy a discharge plan already relies on; that must be replaced.
-    let mut target_charge = room_wh.min(need_wh.max(0.0)).max(0.0);
-    let obligation = discharge_energy > 0.0;
-    // A pure top-up (no discharge obligation) only makes sense when a slot is
-    // genuinely cheap relative to the horizon and worth more later.
     let day_mean = prices_sorted.iter().sum::<f64>() / prices_sorted.len().max(1) as f64;
     let cheap_bar = (day_mean - inp.min_spread).max(0.0);
-    for &i in &by_cheap {
-        if slots[i].intent == Intent::Discharge || forced(slots[i].start) {
+
+    let bleed_w = inp.self_consumption_w.max(0.0);
+    let forced = |t: i64| inp.forced_idle.contains(&t);
+    let surplus = |s: &PlanSlot| inp.pv.len() > 0 && s.pv_w > inp.load_w;
+    // A slot may sell only when it clearly beats buying: at/above the
+    // discharge bar AND strictly above the charge bar, so energy bought in
+    // one slot is never re-sold at the same price in the next (that would
+    // just pay the round-trip loss).
+    let sells = |s: &PlanSlot| s.price >= discharge_bar && s.price > cheap_bar && !surplus(s);
+    let mut proj_wh = soc_wh;
+    let bleed_slot = bleed_w * slot_h;
+    let n = slots.len();
+
+    // Sale blocks first: contiguous runs of sellable slots. Each block's
+    // demand is covered by the CHEAPEST charge slots before it (PV surplus
+    // first — free), so a capped battery fills at 0.16 in the night window
+    // instead of 0.31 in the afternoon, and only as early as the cheapest
+    // available slots allow.
+    let mut assign = vec![0.0f64; n]; // planned charge W per slot
+    let mut sale_p = vec![0.0f64; n]; // planned discharge W per slot
+    let mut i = 0;
+    while i < n {
+        if !(sells(&slots[i]) && !forced(slots[i].start)) {
+            i += 1;
             continue;
         }
-        let surplus = inp.pv.len() > 0 && slots[i].pv_w > inp.load_w;
-        let top_up = !obligation && slots[i].price <= cheap_bar && room_wh > 1.0;
-        // With a discharge obligation we must refill regardless of price, but
-        // only from the cheapest slots (the list is price-sorted).
-        if !(surplus || top_up || obligation) {
+        let mut j = i;
+        while j < n && sells(&slots[j]) && !forced(slots[j].start) {
+            j += 1;
+        }
+        let demand: f64 = (j - i) as f64 * inp.discharge_limit_w * slot_h;
+        let block_min = (i..j).map(|k| slots[k].price).fold(f64::MAX, f64::min);
+        // Charge only where buying clearly beats this block's worst sale.
+        let max_buy = (block_min - inp.min_spread) * eta;
+        let mut cands: Vec<usize> = (0..i)
+            .filter(|&k| {
+                assign[k] == 0.0
+                    && sale_p[k] == 0.0
+                    && !forced(slots[k].start)
+                    && (surplus(&slots[k]) || (slots[k].price <= cheap_bar && slots[k].price <= max_buy))
+            })
+            .collect();
+        cands.sort_by(|a, b| {
+            let sa = if surplus(&slots[*a]) { 0 } else { 1 };
+            let sb = if surplus(&slots[*b]) { 0 } else { 1 };
+            sa.cmp(&sb).then(slots[*a].price.partial_cmp(&slots[*b].price).unwrap())
+        });
+        let mut added = 0.0f64;
+        let mut need = (demand - (proj_wh - floor_wh).max(0.0)).max(0.0);
+        for k in cands {
+            if need <= 1.0 {
+                break;
+            }
+            let room = (cap_wh_full - proj_wh - added).max(0.0);
+            let p = inp.charge_limit_w.min(need / slot_h).min(room / slot_h);
+            if p > 0.0 {
+                assign[k] = p;
+                added += p * slot_h;
+                need -= p * slot_h;
+            }
+        }
+        // Discharge amounts within the block, in time order.
+        let mut avail = (proj_wh + added - floor_wh).max(0.0);
+        for k in i..j {
+            let p = inp.discharge_limit_w.min(avail / slot_h);
+            if p > 1.0 {
+                sale_p[k] = p;
+                avail -= p * slot_h;
+            }
+        }
+        // Advance the projection across the block (charges are accounted
+        // lumped at the block start; they all land before it).
+        proj_wh += added;
+        for k in i..j {
+            proj_wh = (proj_wh - bleed_slot).max(0.0);
+            proj_wh = (proj_wh - sale_p[k] * slot_h).max(0.0);
+        }
+        i = j;
+    }
+
+    // Final walk in time order: apply the assignments, add PV-surplus
+    // charging (free energy, up to cap) and the half-room cheap top-up for
+    // the time after the last sale block, and keep the projection honest.
+    // The housekeeping bleed drains the pack between slots no matter what
+    // is planned (conservative: the hold/sleep passes below refund it,
+    // which only grows the real budget).
+    let mut later_sale = vec![false; n];
+    let mut seen = false;
+    for k in (0..n).rev() {
+        later_sale[k] = seen;
+        if sale_p[k] > 0.0 {
+            seen = true;
+        }
+    }
+    let mut topup_left = (cap_wh_full - soc_wh).max(0.0) * 0.5;
+    proj_wh = soc_wh; // the final walk re-derives the projection slot by slot
+    for k in 0..n {
+        if k > 0 {
+            proj_wh = (proj_wh - bleed_slot).max(0.0);
+        }
+        if forced(slots[k].start) {
             continue;
         }
-        let want = if target_charge <= 0.0 {
-            // no obligation: opportunistically fill half the room on cheap/PV
-            target_charge = room_wh * 0.5;
-            target_charge
-        } else {
-            target_charge
-        };
-        if charged >= want {
-            break;
+        if sale_p[k] > 0.0 {
+            let p = sale_p[k].min((proj_wh - floor_wh).max(0.0) / slot_h);
+            if p > 1.0 {
+                slots[k].intent = Intent::Discharge;
+                slots[k].power_w = -p;
+                proj_wh -= p * slot_h;
+            }
+            continue;
         }
-        let p = inp.charge_limit_w.min(room_wh / slot_h).min((want - charged) / slot_h);
-        if p <= 0.0 {
-            break;
+        let mut p = assign[k];
+        if p == 0.0 && surplus(&slots[k]) {
+            p = inp.charge_limit_w.min((cap_wh_full - proj_wh).max(0.0) / slot_h);
         }
-        slots[i].intent = Intent::Charge;
-        slots[i].power_w = p;
-        charged += p * slot_h;
+        if p == 0.0 && !later_sale[k] && slots[k].price <= cheap_bar && topup_left > 1.0 {
+            p = inp
+                .charge_limit_w
+                .min(topup_left / slot_h)
+                .min((cap_wh_full - proj_wh).max(0.0) / slot_h);
+            if p > 0.0 {
+                topup_left -= p * slot_h;
+            }
+        }
+        // A "charge" no bigger than the bleed is just the hold replacing
+        // what the electronics consume — leave the slot Idle so the hold
+        // pass below labels it Hold (net-zero from the grid).
+        if p > 0.0 && (bleed_w <= 0.0 || p > bleed_w) {
+            let p = p.min((cap_wh_full - proj_wh).max(0.0) / slot_h);
+            if p > 0.0 {
+                slots[k].intent = Intent::Charge;
+                slots[k].power_w = p;
+                proj_wh += p * slot_h;
+            }
+        }
     }
 
     // ---- 3. everything else: hold the battery in cheap slots, self-use
@@ -322,6 +380,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         .filter(|s| s.intent == Intent::Discharge)
         .map(|s| (s.price - median) * (-s.power_w) * slot_h / 1000.0)
         .sum();
+    let charged: f64 = slots.iter().filter(|s| s.intent == Intent::Charge).map(|s| s.power_w * slot_h).sum();
     let reason = format!(
         "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh, hold {}x{:.0}W, sleep {}",
         inp.soc, floor, cap, slots.len(), charged / 1000.0,
@@ -338,11 +397,6 @@ pub fn plan(inp: &Inputs) -> Plan {
         reason,
         est_saving_eur: saving,
     }
-}
-
-/// Higher = better free energy: PV minus load, in W.
-fn surplus_rank(s: &PlanSlot, load_w: f64) -> f64 {
-    (s.pv_w - load_w).max(0.0)
 }
 
 #[cfg(test)]
@@ -431,14 +485,71 @@ mod tests {
         assert!(p.est_saving_eur > 0.0);
     }
 
+    /// Projected pack trajectory (%) over the plan, from the slot powers.
+    fn trajectory(p: &Plan, soc: f64, capacity_wh: f64) -> Vec<f64> {
+        let mut wh = capacity_wh * soc / 100.0;
+        p.slots
+            .iter()
+            .map(|s| {
+                wh += s.power_w * 0.25;
+                wh * 100.0 / capacity_wh
+            })
+            .collect()
+    }
+
     #[test]
     fn respects_reserve() {
         let now = 1_000_000;
         let mut inp = base(now);
-        inp.soc = 11.0; // just above floor 12%
+        inp.soc = 11.0; // below the 12% floor: nothing to sell yet
         let p = plan(&inp);
-        // No discharge allowed (available energy ~0)
-        assert!(!p.slots.iter().any(|s| s.intent == Intent::Discharge));
+        // The trajectory may charge cheap and sell later, but it must never
+        // dip below the floor.
+        let t = trajectory(&p, inp.soc, inp.capacity_wh);
+        assert!(t.iter().all(|&x| x >= 12.0 - 1e-6), "floor crossed: {t:?}");
+        // And the first action can only be a charge (or nothing).
+        let first = p.slots.iter().find(|s| s.intent != Intent::Idle && s.intent != Intent::Hold && s.intent != Intent::Sleep);
+        assert!(first.map(|s| s.intent) != Some(Intent::Discharge));
+    }
+
+    #[test]
+    fn charges_in_the_cheapest_slots_first() {
+        let now = 1_000_000;
+        // Early mediocre-cheap slots (0.15), then a genuinely cheap window
+        // (0.10), then an expensive sale block. With a capped battery the
+        // planner must fill from the 0.10 window, not greedily from 0.15.
+        let prices: &'static [(i64, f64)] = Box::leak(
+            (0..96)
+                .map(|i| (now + i as i64 * 900, if i < 16 { 0.15 } else if i < 32 { 0.10 } else { 0.50 }))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut inp = base(now);
+        inp.prices = prices;
+        let p = plan(&inp);
+        let charges: Vec<f64> = p.slots.iter().filter(|s| s.intent == Intent::Charge).map(|s| s.price).collect();
+        assert!(!charges.is_empty(), "no charge: {}", p.reason);
+        assert!(charges.iter().all(|&c| c <= 0.10 + 1e-9), "charged above the cheapest window: {charges:?}");
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge));
+    }
+
+    #[test]
+    fn cheap_night_charge_buys_tomorrows_discharge() {
+        // The scenario that motivated trajectory planning: battery nearly
+        // empty now, cheap slots first, expensive slots later. The plan must
+        // show BOTH the night charge and the next-day discharge.
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.soc = 15.0; // just above the 12% floor
+        let p = plan(&inp);
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Charge), "no charge: {}", p.reason);
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "no discharge: {}", p.reason);
+        // Every discharge comes after a charge (no time travel), and the
+        // trajectory stays inside [floor, cap].
+        let t = trajectory(&p, inp.soc, inp.capacity_wh);
+        assert!(t.iter().all(|&x| x >= 12.0 - 1e-6 && x <= 100.0 + 1e-6), "{t:?}");
+        let first_dis = p.slots.iter().position(|s| s.intent == Intent::Discharge).unwrap();
+        assert!(p.slots[..first_dis].iter().any(|s| s.intent == Intent::Charge));
     }
 
     #[test]
@@ -527,34 +638,23 @@ mod tests {
     #[test]
     fn bleed_shrinks_the_discharge_budget() {
         let now = 1_000_000;
-        // 30% of 15 kWh with a 12% floor = 2.7 kWh available. The expensive
-        // window starts 8 h out; a 500 W bleed eats 4 kWh by then, so no
-        // discharge is affordable at all.
+        // 30% of 15 kWh with a 12% floor. The expensive window starts 8 h
+        // out; a 500 W bleed eats 4 kWh by then. The trajectory planner
+        // charges in the cheap window either way, so discharge still
+        // happens — but the bleed must shrink the total sold energy, and
+        // the projected pack level must never cross the floor.
+        let d = |pl: &Plan| pl.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| -s.power_w * 0.25).sum::<f64>();
         let mut inp = base(now);
         inp.soc = 30.0;
         inp.self_consumption_w = 500.0;
         let p = plan(&inp);
-        assert!(
-            !p.slots.iter().any(|s| s.intent == Intent::Discharge),
-            "discharge planned against bled-away energy: {}",
-            p.reason
-        );
-        // Without the bleed the same setup discharges.
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "no discharge: {}", p.reason);
+        let t = trajectory(&p, inp.soc, inp.capacity_wh);
+        assert!(t.iter().all(|&x| x >= 12.0 - 1e-6), "floor crossed: {t:?}");
         let mut inp2 = base(now);
         inp2.soc = 30.0;
         let p2 = plan(&inp2);
-        assert!(p2.slots.iter().any(|s| s.intent == Intent::Discharge));
-        // A small bleed only shrinks the budget: early expensive slots
-        // still discharge, but less energy in total than without it.
-        let mut inp3 = base(now);
-        inp3.soc = 50.0;
-        inp3.self_consumption_w = 200.0;
-        let p3 = plan(&inp3);
-        let d = |pl: &Plan| pl.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| -s.power_w * 0.25).sum::<f64>();
-        let mut inp4 = base(now);
-        inp4.soc = 50.0;
-        let p4 = plan(&inp4);
-        assert!(d(&p3) < d(&p4), "bled {} vs full {}", d(&p3), d(&p4));
+        assert!(d(&p) < d(&p2), "bled {} vs full {}", d(&p), d(&p2));
     }
 
     #[test]

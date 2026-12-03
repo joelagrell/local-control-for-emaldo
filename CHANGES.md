@@ -2,6 +2,26 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (night, later) — Full-trajectory planning; plan chart shows battery % and sleep
+
+- **The optimizer plans the whole horizon, not just the current charge.**
+  Replaced the "discharge from current SOC only" budgeting with sale
+  blocks + a chronological trajectory: each expensive block is funded by
+  the *cheapest* slots before it (PV surplus first), the projection
+  carries energy across the day, and the walk never crosses floor or
+  cap. Starting at 19 % SOC the plan now shows tonight's charge AND
+  tomorrow's 06:45–… discharge block (previously: no discharge slots at
+  all until the charge had physically happened). Cheapest-first selection
+  also stops the greedy "charge now at 0.31 when 0.16 comes at 23:45"
+  waste. New tests: cheapest-first, night-charge-buys-tomorrow,
+  trajectory-never-crosses-floor (replacing the myopic no-discharge
+  assertions).
+- **Plan chart**: a dashed projected-battery-% line (integrated from the
+  plan's slot powers) and stronger, labelled sleep bands, so the whole
+  charge/sleep/discharge story is readable at a glance.
+- Live: plan now 59 sleep / 26 charge / 16 discharge slots, unit asleep
+  until the 20:45 cheap window.
+
 ## 2026-12-03 (night) — Sleep below the floor; self-healing bleed estimate
 
 Two live findings from the first evening with sleep mode, both fixed:

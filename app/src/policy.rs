@@ -935,11 +935,16 @@ mod opt_tests {
     }
 
     #[test]
-    fn optimizer_respects_reserve_no_discharge_when_empty() {
+    fn optimizer_never_plans_through_the_reserve() {
         let c = cfg_opt();
-        let s = st_with(21.0); // just above floor 20%
+        let s = st_with(21.0); // just above floor 23%
         let (_w, _r, plan) = compute_optimized(&c, &s);
-        let dis = plan.slots.iter().filter(|x| x.intent == crate::optimizer::Intent::Discharge).count();
-        assert_eq!(dis, 0, "should not discharge near reserve");
+        // The trajectory planner may charge cheap and sell later, but the
+        // projected pack level must never cross the floor (23% of 15 kWh).
+        let mut wh = 15000.0 * 21.0 / 100.0;
+        for slot in &plan.slots {
+            wh += slot.power_w * 0.25;
+            assert!(wh >= 15000.0 * 0.23 - 1.0, "floor crossed at {:?}", slot);
+        }
     }
 }

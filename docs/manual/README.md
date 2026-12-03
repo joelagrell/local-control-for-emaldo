@@ -124,11 +124,18 @@ Sleep mode is on by default; the checkbox *Sleep when idle* under
 
 ![Plan tab](images/plan.png)
 
-The chart shows the day-ahead electricity price per quarter hour together
-with the plan: which slots the battery will charge in, discharge in, or
-sit out. The plan is recomputed whenever an input changes (new prices, new
-PV forecast, a 15-minute boundary, SOC drift). Under the chart, the
-**status line** states the current decision in plain language, e.g.:
+The chart shows the whole story at a glance: the day-ahead electricity
+price per quarter hour, the plan (green bars = charge, orange bars =
+discharge, blue-shaded bands marked *sleep* = inverters off), and a
+**dashed line with the projected battery level** — so you can see
+tonight's cheap charge fill the battery and tomorrow's expensive slots
+empty it, all before any of it has happened. The plan covers the full
+~2-day horizon: each expensive block is funded by the cheapest slots
+before it, so even starting from a nearly empty battery the coming
+charge and discharge blocks are all visible. The plan is recomputed
+whenever an input changes (new prices, new PV forecast, a 15-minute
+boundary, SOC drift). Under the chart, the **status line** states the
+current decision in plain language, e.g.:
 
 > Cost optimizer: charging at 3.0 kW — electricity is cheap right now
 > (0.05 EUR/kWh).

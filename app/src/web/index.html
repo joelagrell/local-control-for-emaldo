@@ -303,9 +303,13 @@ body:not(.adv) [data-adv] { display:none !important; }
         <span><i style="background:var(--battery)"></i>Charge (up)</span>
         <span><i style="background:var(--load)"></i>Discharge (down)</span>
         <span><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
+        <span><i style="background:#eaf6f1"></i>Battery % (dashed)</span>
       </div>
       <svg id="planner" class="chart" viewBox="0 0 720 220" preserveAspectRatio="none" onclick="fsChart(this)"></svg>
       <div class="muted small" id="planner_note"></div>
+      <div class="muted small">This is the current prediction: the plan is recalculated every 15 minutes —
+        and immediately when new prices, a new PV forecast or fresh battery data arrive — so it keeps
+        adjusting to new information as the day unfolds.</div>
     </div>
     <div class="row">
       <div><label>Mode</label>
