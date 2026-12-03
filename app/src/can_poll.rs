@@ -15,8 +15,11 @@
 //   id = EFF | type<<25 | flag<<24 | page<<16 | src<<8 | dst
 //   multi-page: page 1 carries the count, then pages 2..N.
 //
-// Read-mostly: the only transmit is the documented poll/discovery set; no
-// MOS/heat-film/current-limit commands are ever sent.
+// Read-mostly: the transmit set is the documented poll/discovery frames
+// plus ONE control frame — charge-MOS-on (`7E D3 01 05`) — re-asserted
+// when a pack reports its charge path open (packs open it on power cycle;
+// the vendor canapp closes it the same way). Gated by
+// `control.writes_enabled`; no heat-film/current-limit commands are sent.
 
 use crate::can::{Assembler, CanSocket, DinFrame, CAN_EFF_FLAG};
 use crate::telemetry::{CanBattery, Store as TelemStore};
@@ -69,6 +72,30 @@ fn bak_basic_request() -> Vec<u8> {
     out
 }
 
+/// BAK control frame `START 00 GROUP LEN payload CHK 0D`
+/// (CHK = xor ^ sum8 of everything before it — emulator/fake_bak.py).
+fn bak_control_frame(start: u8, group: u8, payload: &[u8]) -> Vec<u8> {
+    let mut body = vec![start, 0x00, group, payload.len() as u8];
+    body.extend_from_slice(payload);
+    let mut x = 0u8;
+    let mut s = 0u8;
+    for c in &body {
+        x ^= c;
+        s = s.wrapping_add(*c);
+    }
+    body.push(x ^ s);
+    body.push(0x0D);
+    body
+}
+
+/// `7E D3 01 05`: close the pack's charge MOS. The packs open it on every
+/// power cycle; the vendor canapp sends exactly this to re-enable charging
+/// (live-verified 2026-12-03: block 6 byte[2] 0x10 -> 0x40 and ~2.5 kW of
+/// charge current within seconds).
+fn charge_mos_on_frame() -> Vec<u8> {
+    bak_control_frame(0x7E, 0xD3, &[0x05])
+}
+
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
 /// reuse `can::parse_bak_tlv` on the whole payload after skipping a 4-byte
@@ -108,6 +135,8 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 health_percent: bak.health_percent,
                 temp_min_c: tmin,
                 temp_max_c: tmax,
+                charge_mos_open: bak.charge_mos_open(),
+                charging: bak.charging(),
                 last_seen: crate::telemetry::now_unix(),
             });
         }
@@ -231,11 +260,12 @@ pub fn probe(iface: &str, seconds: u64) -> Result<Vec<CanBattery>, String> {
 }
 
 /// Continuous active poller for the service (when the vendor app is retired).
-pub fn start(iface: String, telem: Arc<TelemStore>) {
+/// `cfg` gates the charge-MOS re-assert behind `control.writes_enabled`.
+pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Store>) {
     std::thread::Builder::new()
         .name("can-poll".into())
         .spawn(move || loop {
-            match run_loop(&iface, &telem) {
+            match run_loop(&iface, &telem, &cfg) {
                 Ok(()) => {}
                 Err(e) => {
                     telem.add_event("warn", "can", format!("active poll {iface}: {e} (retry 5s)"));
@@ -246,7 +276,7 @@ pub fn start(iface: String, telem: Arc<TelemStore>) {
         .expect("spawn can poller");
 }
 
-fn run_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
+fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Result<(), String> {
     let sock = CanSocket::open(iface)?;
     telem.update(|s| {
         s.can.enabled = true;
@@ -260,6 +290,10 @@ fn run_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
     }
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
+    // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
+    // and which packs we already alarmed about (log on state change only).
+    let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> = std::collections::HashMap::new();
+    let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
     loop {
         if last_disc.elapsed() > Duration::from_secs(60) {
             let p = discover(&sock, Duration::from_secs(2));
@@ -271,6 +305,36 @@ fn run_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
         if !got.is_empty() {
+            // Charge-MOS watch: a pack with an open charge path accepts no
+            // charge current at all (setpoints verify, 0 W flows). The
+            // vendor canapp closes it with D3 05; do the same, rate-limited,
+            // when writes are enabled.
+            for b in &got {
+                let id = (b.cabinet, b.position);
+                if b.charge_mos_open {
+                    if mos_alarmed.insert(id) {
+                        telem.add_event("error", "can", format!(
+                            "pack {}-{}: charge MOS open — battery will not charge (BAK state block 6)",
+                            b.cabinet, b.position));
+                    }
+                    let due = mos_asserted.get(&id).map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
+                    if due {
+                        if cfg.get().control.writes_enabled {
+                            let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, (b.cabinet << 4) | (b.position & 0x0F), &charge_mos_on_frame());
+                            mos_asserted.insert(id, Instant::now());
+                            telem.add_event("warn", "can", format!(
+                                "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
+                                b.cabinet, b.position));
+                        }
+                    }
+                } else {
+                    if mos_alarmed.remove(&id) {
+                        telem.add_event("info", "can", format!(
+                            "pack {}-{}: charge MOS closed again", b.cabinet, b.position));
+                    }
+                    mos_asserted.remove(&id);
+                }
+            }
             let list = got;
             telem.update(|s| {
                 for b in &list {
@@ -312,6 +376,13 @@ mod tests {
             s = s.wrapping_add(*c);
         }
         assert_eq!(r[4], x ^ s);
+    }
+
+    #[test]
+    fn charge_mos_on_frame_matches_the_live_verified_bytes() {
+        // Sent live 2026-12-03; the packs closed their charge MOS on it.
+        let f = charge_mos_on_frame();
+        assert_eq!(f, vec![0x7e, 0x00, 0xd3, 0x01, 0x05, 0xfe, 0x0d]);
     }
 
     #[test]

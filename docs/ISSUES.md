@@ -56,42 +56,6 @@ history lives in `CHANGES.md`.
   the module's own rail. Combined with `con_power` not gating the bleed
   (D5), custom firmware is currently unjustified.
 
-## 5. Driver never asserts the BAK charge MOS (charging dies on pack power cycle)
-- The packs open their charge MOS on power cycle and only the vendor
-  canapp closes it (`7E D3 01 05`); the driver's CAN poller is
-  read-mostly and sends no MOS commands, so after any pack power cycle
-  charging silently stays disabled (setpoints verify, 0 W flows).
-  Mechanics, symptoms and the recovery frame are in
-  `DRIVER_OPERATION.md` "Charge path: the BAK charge MOS".
-- Follow-ups: decode block 6 in `can_poll` (only blocks 1–5/8/9 are
-  parsed today), surface ChargeMOS state in telemetry/MQTT, alarm on
-  the open state, and re-assert `D3 05` (at driver start and when the
-  open state is seen) — the same thing the vendor app does.
-- Also unexplained: `0x0FD9` (SetMPPTMaximumPower) read 0 on all three
-  inverters (3600 in the live-verified 2026-11-29 block). Cause
-  unknown; restored to 3600. PV-relevant only.
-
-## 6. MQTT command topics are swallowed by the no-op subscription handler
-- `main.rs` subscribes `emaldo/powercore/cmd/#` with a no-op handler and
-  relies on the global `set_on_message` hook for dispatch, but
-  `mqtt.rs` message routing prefers a matching per-topic subscription
-  handler and only falls back to `on_message` when none matches
-  (`subs.iter().find(...).or_else(on_message)`). Every cmd message
-  therefore hits the no-op and `commands::dispatch` never runs — the
-  set_mode/set_charge_limit/... handlers have never fired live
-  (confirmed 2026-12-03: published commands produced no event and no
-  mode change). Fix: route cmd topics to the dispatcher in the
-  subscription handler itself, or check `on_message` first.
-
-## 7. Optimizer: the plan does not model the bleed
-- The plan computes charge/discharge energy from the current SOC only
-  and never models the ~170 W housekeeping bleed between now and future
-  slots. Replanning every slot makes the charge target self-correct as
-  SOC falls, so the practical error is small, but `est_saving` and the
-  discharge-energy budget assume energy that may have bled away.
-  (The floor itself is defended: `policy.absolute_min_percent`, see
-  `app/README.md`.)
-
 ## Notes
 - Load is derived when no direct reading exists: `load = PV + grid(net) −
   battery(+charge)` (`telemetry::derive_load`), recomputed on every CAN/grid

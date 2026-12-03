@@ -80,13 +80,11 @@ but is a port conflict.
 Enabled at boot: `emaldo-access`, `emaldo-local-driver`. The vendor
 stack (`emaldo-local`, `monitor`, `monitor-dog`) is disabled; a reboot
 keeps the driver in control. Flipping the default is `emaldo-mode
-driver|vendor` on the box. This supersedes the earlier vendor-first
-default (`DECISIONS.md` D4, revisited in D6): the driver has been the
-day-to-day owner since 2026-12-01 and the boot path was verified by
-reboot (the driver comes up active and re-asserts
-`write max_power=0 … verified on 3 inverter(s)` from cold). Recovery if
-the driver ever wedges at boot: the box stays reachable via the bootp
-path regardless of which stack owns the hardware.
+driver|vendor` on the box (rationale in `DECISIONS.md` D4/D6). The
+driver comes up active from cold and re-asserts `write max_power=0 …
+verified on 3 inverter(s)` on start. Recovery if the driver ever wedges
+at boot: the box stays reachable via the bootp path regardless of which
+stack owns the hardware.
 
 ## Configuration the driver needs
 
@@ -100,8 +98,9 @@ exists, but on this unit the object exists, so the values must be nested:
       "mqtt":     { "broker_url": "mqtt://<broker>:1883", ... }
     }
 
-A top-level `hardware` block is ignored by the driver role and is the reason
-several earlier attempts at enabling MCU polling did nothing.
+A top-level `hardware` block is ignored by the driver role: a config
+with only top-level keys silently leaves MCU polling (and everything
+else in that block) off.
 
 ## Capability: driver versus vendor app + bridge
 
@@ -119,35 +118,33 @@ Home Assistant integration expects.
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` from the optimizer | **no** — needs the bridge's e2e path | **yes** |
-| Work mode / reserve / charge / discharge / grid limits | optimizer writes land live (`written+verified` on all three inverters); MQTT command handlers reach the same path but are not yet exercised | via vendor protocol |
+| Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
 | Vendor cloud | blocked | blocked (bridge pins it to the unit) |
-| Survives reboot without a person | no — not enabled at boot | yes |
-| Custom schedulers, price/solar forecast | bridge side only | bridge side only |
+| Survives reboot without a person | yes — enabled at boot | yes |
+| Custom schedulers, price/solar forecast | **yes** — on-box optimizer with Nordpool prices + PV forecast | bridge side only |
 
 ### Reading of that table
 
-The driver is the better **observer**: it reads the battery directly over CAN,
-publishes to MQTT, and needs no vendor involvement. It is not yet a replacement
-**controller**: grid and PV power are missing, the REST/e2e API that Home
-Assistant's integration speaks is absent, and the optimizer's `set_override`
-cannot reach it.
+The driver is the day-to-day **controller** on this unit: the optimizer
+and the MQTT commands steer the battery, grid power comes from the
+b-sensor, and the battery is read directly over CAN. What it does not
+replace: the REST/e2e API that Home Assistant's Emaldo integration
+speaks (that needs the bridge in front of the vendor app), and the
+optimizer's `set_override` e2e path. There is also no PV hardware on
+this unit.
 
-What is proven now: the loop is closed end to end. The
-optimizer's setpoint drives `0x0FD8 max_power` (signed watts, + = charge)
-through the FC16 setpoint block on all three inverters
-(`written+verified` in `state/writes.log`), and the **battery physically
-follows**: `mode=charge` (+3000 W) produced **+44/+47/+57 A** pack
-currents; `mode=discharge` (−3000 W) reversed them; `mode=optimize`
-returns them to idle. (`0x0FDD` is a signed hard cap that must mirror
-the setpoint's sign — see `REGISTERS.md`. Discharge setpoints
-physically discharge, and excess over house load exports at the meter —
-live-verified at 2.66 kW on one phase.) What is still
-open: the MQTT command handlers (`set_mode`, `set_charge_limit`), which
-reach the same validated write path but have not yet been exercised
-against hardware. Because the inverter **latches** the setpoint register,
-a stopped driver must not leave a live command behind: the unit runs
+The control loop is closed end to end: the optimizer's setpoint drives
+`0x0FD8 max_power` (signed watts, + = charge) through the FC16 setpoint
+block on all three inverters (`written+verified` in
+`state/writes.log`), and the battery physically follows — `mode=charge`
+charges at the set power, `mode=discharge` reverses it, `mode=optimize`
+returns to idle between slots. `0x0FDD` is a signed hard cap that must
+mirror the setpoint's sign — see `REGISTERS.md`. Discharge setpoints
+physically discharge, and excess over house load exports at the meter.
+Because the inverter **latches** the setpoint register, a stopped
+driver must not leave a live command behind: the unit runs
 `emaldo-local --zero-setpoint` as `ExecStopPost=` (between crash
-restarts too) and `ExecStartPre=`, verified live on all three inverters.
+restarts too) and `ExecStartPre=`.
 
 **Setpoints are system watts, split per phase.** The FC16
 fan-out writes the same value to every phase inverter, so the bank
@@ -173,15 +170,19 @@ as an EMA (`policy.self_consumption_w`, overridable via
 `policy.optimizer.self_consumption_w`), and the optimizer's `Hold`
 intent buys it from the grid in slots priced below cheapest/η (and in
 PV-surplus slots) instead of round-tripping it through the battery —
-see `docs/DECISIONS.md` D3. Turning the inverters off does not help:
-`0x0FD3` (AC output off) was tested live on all three inverters for
-10 minutes — the bleed continued unchanged (~178 W) and a +1500 W
-charge command flowed identically with AC "off", so the register has
-no observable effect on this unit (it echoes and reads back, but gates
-nothing). The sidecar's converter-power switch (`con_power` sysfs) was
-long thought unreachable because the MCU link was "dead"; the link is
-alive at the Din level and `con_power` has been tested live with a
-dead-man restore. The switch works, but it gates the battery-CAN-side
+see `docs/DECISIONS.md` D3. The planner also subtracts the expected
+bleed between now and each future slot from that slot's discharge
+budget, so it never schedules energy the pack will have bled away by
+the time the slot arrives (conservative: bleed in hold/PV slots is
+grid-paid, which only grows the real budget). And the floor itself is
+defended: at/below `policy.absolute_min_percent` the engine holds the
+battery at +bleed in every mode, so the bleed cannot drain the pack
+through the configured minimum. Turning the inverters off does not help:
+`0x0FD3` (AC output off) has no observable effect on this unit — it
+echoes and reads back, but gates nothing: the bleed continues unchanged
+(~178 W) and charge commands flow identically with AC "off". The
+sidecar's converter-power switch (`con_power` sysfs) does work — the
+MCU link is alive at the Din level — but it gates the battery-CAN-side
 power, **not** the bleed: with `con_power=0` the house meter stays flat
 at ~560 W while the remaining packs keep discharging ~1.6 A each. The
 bleed is the always-on housekeeping of the power electronics, not
@@ -219,16 +220,20 @@ login.
 ## Charge path: the BAK charge MOS
 
 The packs' BMS has separate charge and discharge MOSFETs, and **the
-charge MOS does not survive a pack power cycle**: after the 2026-12-01
-physical power cycle (the pack-3 contactor rescue) all three packs sat
-with the charge path open for two days while discharge kept working.
-The vendor canapp closes the MOS with the BAK control frame
-`7E 00 D3 01 05 <chk> 0D` (`D3 06` opens it — see
-`emulator/fake_bak.py`); the driver never sends MOS commands, so nothing
-re-closed it. Every optimizer charge setpoint in that window was
-written+verified yet charged 0 W.
+charge MOS does not survive a pack power cycle**: after a power cycle
+the packs sit with the charge path open — discharge keeps working, but
+every charge setpoint verifies while 0 W flows — until the vendor
+canapp's close command `7E 00 D3 01 05 <chk> 0D` is sent (`D3 06` opens
+it; frame format in `emulator/fake_bak.py`).
 
-Symptoms, in the order they were observed (2026-12-03):
+The driver handles this itself: the CAN poller decodes BAK state
+block 6, publishes `battery/charge_blocked` to MQTT, raises an error
+event per pack when the open state appears, and — when
+`control.writes_enabled` is on — re-asserts `D3 05` to the affected
+pack (rate-limited to once a minute) until the state clears. With
+writes disabled it alarms but does not transmit.
+
+Recognizing the open charge path:
 
 - Setpoint +3000 W `written+verified`, but battery power reads exactly
   0 W (not even the bleed — the electronics run off the grid) and SOC
@@ -243,17 +248,12 @@ Symptoms, in the order they were observed (2026-12-03):
   ("ChargeMOS −1" in the app's decode; bit map in `emulator/README.md`).
   Protection block 10 stays clean, cells balanced, temps normal.
 
-Recovery (verified live 2026-12-03): send the tunnel frame
+Manual recovery (for the writes-disabled case): send the tunnel frame
 `7E 00 D3 01 05 FE 0D` (type-7 DIN, single page, src 0) to each pack
 address (17/18/19). The packs answer with an echo, block 6 byte[2]
-flips to 0x40 (charging), and a +3000 W setpoint immediately drew
-~48 A (~2.5 kW). There is no `cansend` on the box; a 40-line
-SocketCAN C program compiled with the on-box gcc did the job.
-
-Open follow-up (tracked in `ISSUES.md`): the driver should decode
-block 6, alarm when the charge MOS reads open, and re-assert
-`D3 05` the way the vendor app does — otherwise every pack power
-cycle silently disables charging again.
+flips to 0x40 (charging), and charge current flows within seconds.
+There is no `cansend` on the box; a small SocketCAN C program compiled
+with the on-box gcc does the job.
 
 ## The MCU link (sidecar)
 
@@ -278,12 +278,12 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
 - **The open gate.** Every sysfs show/store first checks a
   userspace-open counter; without a process holding `/dev/mcu1` open,
   writes are dropped and dmesg logs `no user open driver`. This — not a
-  dead link — is why the earlier `echo 0 > con_power` "succeeded" but
-  never took effect. For manual access: `exec 8<>/dev/mcu1` first.
+  dead link — is why a bare `echo 0 > con_power` "succeeds" but never
+  takes effect. For manual access: `exec 8<>/dev/mcu1` first.
   The driver holds its own gate fd (`mcu_gate` in `app/src/poll.rs`)
-  whenever `inverter_switches` is on and `mcu_protocol` is off — a
-  cold boot with nothing else opening the port used to leave its
-  `inverter_N=1` re-asserts dropped until this was added.
+  whenever `inverter_switches` is on and `mcu_protocol` is off;
+  without it, a cold boot with nothing else opening the port leaves
+  its `inverter_N=1` re-asserts dropped.
 - **Reads are filtered.** The RX path parses Din response frames for its
   own sysfs cache and does **not** deliver them to readers of
   `/dev/mcu1` (and blocking reads are never woken — use non-blocking
@@ -303,16 +303,14 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
   `con_power=0` drops the whole battery-side CAN bus (flexcan bus-off),
   while the inverters stay reachable over Modbus and the house meter
   stays flat — it gates pack-side comms/AUX power, not the converter
-  bleed. It also made pack 3 open its contactor; the BAK BMS did not
-  reclose it on its own (not on module reboot either) but a full
-  physical power cycle did. The watcher's 10-min samples then pinned
-  down the bleed's supply path: zero drain on all packs while pack 3
-  was open, and the full ~165 W (3.0–3.1 A, matching the battery
-  display's own reading) flowing **through pack 3 alone** from the
-  moment it reclosed (packs 1–2 idle). Pack 3's contactor gates the
-  converter's DC feed. Note this invalidates the "equalization current"
-  first read of those samples: a flat multi-amp value for 45+ minutes
-  is the bleed, not pack balancing.
+  bleed. It can also open pack 3's contactor, and the BAK BMS does not
+  reclose it on its own (a module reboot does not either) — only a full
+  physical power cycle does. Pack 3's contactor gates the converter's
+  DC feed: while it is open the bleed is zero on all packs, and once it
+  recloses the full ~165 W (3.0–3.1 A, matching the battery display's
+  own reading) flows **through pack 3 alone** (packs 1–2 idle). A flat
+  multi-amp per-pack current lasting tens of minutes is this bleed, not
+  pack balancing.
 - **OTA path.** Two channels exist: the kernel module embeds a full
   **ymodem sender** (`ymodem_send`, `ymodem_updata`) over the Din UART,
   plus `Din_updata_mode` / `Din_poweroff` commands; and the vendor
@@ -329,10 +327,10 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
   For the original goal this is moot: `con_power` does not gate the
   bleed (see `DECISIONS.md` D5), so a custom "scheduled power-down"
   firmware cannot reduce the housekeeping draw. The artifact being
-  partial is **by vendor design, not a bad download** (re-verified
-  2026-12-01: the manifest only ever serves `latest`, `sidecar` is
-  1.0.4 over `min_version 1.0.3`, the R2 bucket has no listing, the box
-  caches no images, and `/root/bin/ota` is push-only) — the missing
+  partial is **by vendor design, not a bad download**: the manifest only
+  ever serves `latest` (`sidecar` is 1.0.4 over `min_version 1.0.3`),
+  the R2 bucket has no listing, the box caches no images, and
+  `/root/bin/ota` is push-only — the missing
   ~25 KB exists only in the MCU's flash, and no Din/Bmtp/ymodem command
   offers a memory readout. The one remaining way to the full image is
   physical: an SWD debug connection to the sidecar MCU (subject to
@@ -364,9 +362,8 @@ incremental image over whatever the chip already holds.
   ports, do NOT run anything else that opens them (`--state-dump`,
   `--rs485-probe`, an external Modbus tool): a second open of a live
   CH9344 node wedges the port, the driver's hot re-probe then times out
-  and drops the inverter to "silent serial nodes ignored" — seen live
-  as 3→2 inverters after a `--state-dump`, recovered by restarting the
-  driver.
+  and drops the inverter to "silent serial nodes ignored" — the bank
+  shows 3→2 inverters; restarting the driver recovers all three.
 - **`mcu_protocol` stays false on live.** The sidecar's Bmtp app layer
   is silent (0x1000 timeouts on both `/dev/mcu1` and `/dev/ttymxc2`)
   while its Din IO layer answers at 115200; enabling it only logs a
@@ -380,16 +377,21 @@ incremental image over whatever the chip already holds.
   bleed. Always arm a dead-man restore and watch flexcan state.
 - **Live observation without the web login:** telemetry events go to
   stderr (`/root/emaldo-local/driver-stderr.log`), and `--can-probe` /
-  `--can-poll` coexist with the running service on SocketCAN. A raw
-  MQTT subscriber against the HA broker is refused by the broker, so
-  watching values via MQTT from another host does not work.
+  `--can-poll` coexist with the running service on SocketCAN. The full
+  telemetry is also on the HA Mosquitto broker under
+  `emaldo/powercore/#` — any MQTT client with the broker credentials
+  (from the `mqtt` config section) can subscribe from another host, and
+  `emaldo/powercore/cmd/#` accepts the command set in
+  `app/src/commands.rs`.
 
 ## Known faults
 
 - **Battery silently stops charging after a pack power cycle** — the BAK
-  charge MOS stays open until someone sends `7E D3 01 05`; see "Charge
-  path: the BAK charge MOS" above. Diagnostic: `0x0FB4` reads ~55.8 V
-  (charger open-circuit) instead of pack voltage.
+  charge MOS stays open until `7E D3 01 05` is sent. The driver detects
+  and re-asserts this itself while `control.writes_enabled` is on (see
+  "Charge path: the BAK charge MOS"); with writes off it only alarms.
+  Diagnostic: `0x0FB4` reads ~55.8 V (charger open-circuit) instead of
+  pack voltage, or `battery/charge_blocked` on MQTT.
 - **`monitor` fails** if stopped directly rather than through `monitor-dog`;
   `systemctl reset-failed monitor` before starting it again.
 - **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the

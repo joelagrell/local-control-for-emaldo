@@ -15,7 +15,10 @@
 //      discharge price, charge the cheapest up to the energy needed to reach
 //      cap. PV surplus slots (forecast > load) are free fuel and rank first.
 //   4. Expensive discharge: discharge during the most expensive slots above
-//      the equivalent charge cost, down to the floor.
+//      the equivalent charge cost, down to the floor. The budget for a slot
+//      is what will still be in the pack when the slot begins: the
+//      housekeeping bleed drains the battery between now and then no matter
+//      what is planned, so it is subtracted first.
 //   5. Everything else: idle / self-use (let PV cover load; no grid charge).
 //
 // This is intentionally a heuristic, not an LP: it is easy to reason about,
@@ -158,9 +161,17 @@ pub fn plan(inp: &Inputs) -> Plan {
     let discharge_bar = median.max(replace_cost);
 
     let mut discharge_energy = 0.0;
+    // Pack-side energy still present when a slot begins: the housekeeping
+    // bleed drains the battery between now and then no matter what is
+    // planned, so a slot late in the horizon has less to spend than the
+    // current SOC suggests (conservative: bleed in hold/PV slots is
+    // grid-paid, which only makes the real budget larger).
+    let bleed_w = inp.self_consumption_w.max(0.0);
     for &i in &by_price_desc {
-        if avail_wh - discharge_energy <= 1.0 {
-            break;
+        let bled = bleed_w * ((slots[i].start - inp.now).max(0) as f64) / 3600.0;
+        let avail_at = (avail_wh - bled).max(0.0);
+        if avail_at - discharge_energy <= 1.0 {
+            continue;
         }
         if slots[i].price < discharge_bar {
             break;
@@ -170,7 +181,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         if inp.pv.len() > 0 && net_load <= 0.0 {
             continue;
         }
-        let p = inp.discharge_limit_w.min(avail_wh / slot_h);
+        let p = inp.discharge_limit_w.min(avail_at / slot_h);
         slots[i].intent = Intent::Discharge;
         slots[i].power_w = -p;
         discharge_energy += p * slot_h * eta; // loss-adjusted energy returned to load
@@ -420,5 +431,38 @@ mod tests {
         let now = 1_000_000;
         let p = plan(&base(now)); // self_consumption_w = 0
         assert!(!p.slots.iter().any(|s| s.intent == Intent::Hold));
+    }
+
+    #[test]
+    fn bleed_shrinks_the_discharge_budget() {
+        let now = 1_000_000;
+        // 30% of 15 kWh with a 12% floor = 2.7 kWh available. The expensive
+        // window starts 8 h out; a 500 W bleed eats 4 kWh by then, so no
+        // discharge is affordable at all.
+        let mut inp = base(now);
+        inp.soc = 30.0;
+        inp.self_consumption_w = 500.0;
+        let p = plan(&inp);
+        assert!(
+            !p.slots.iter().any(|s| s.intent == Intent::Discharge),
+            "discharge planned against bled-away energy: {}",
+            p.reason
+        );
+        // Without the bleed the same setup discharges.
+        let mut inp2 = base(now);
+        inp2.soc = 30.0;
+        let p2 = plan(&inp2);
+        assert!(p2.slots.iter().any(|s| s.intent == Intent::Discharge));
+        // A small bleed only shrinks the budget: early expensive slots
+        // still discharge, but less energy in total than without it.
+        let mut inp3 = base(now);
+        inp3.soc = 50.0;
+        inp3.self_consumption_w = 200.0;
+        let p3 = plan(&inp3);
+        let d = |pl: &Plan| pl.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| -s.power_w * 0.25).sum::<f64>();
+        let mut inp4 = base(now);
+        inp4.soc = 50.0;
+        let p4 = plan(&inp4);
+        assert!(d(&p3) < d(&p4), "bled {} vs full {}", d(&p3), d(&p4));
     }
 }

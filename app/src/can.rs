@@ -268,6 +268,21 @@ pub struct BakData {
     pub voltage_mv: u16,
     pub health_percent: u16,
     pub temps_c: Vec<f64>,
+    /// Block 6 (state), 10 raw bytes. Byte[2] bit map (emulator/README.md):
+    /// 0x40 charging, 0x80 charging via limiter, 0x20 discharge MOS off,
+    /// 0x10 charge MOS open ("ChargeMOS -1"), 0x08 limiting MOS.
+    pub state: Vec<u8>,
+}
+
+impl BakData {
+    /// Charge path open: the pack accepts no charge current at all
+    /// (discharge keeps working — separate MOS).
+    pub fn charge_mos_open(&self) -> bool {
+        self.state.get(2).map(|b| b & 0x10 != 0).unwrap_or(false)
+    }
+    pub fn charging(&self) -> bool {
+        self.state.get(2).map(|b| b & 0x40 != 0).unwrap_or(false)
+    }
 }
 
 fn be16(d: &[u8], o: usize) -> Option<u16> {
@@ -323,7 +338,10 @@ pub fn parse_bak_tlv(data: &[u8]) -> Option<BakData> {
             9 => {
                 out.health_percent = be16(d, 0)? / 100;
             }
-            6 | 10 | 11 => {}
+            6 => {
+                out.state = d.to_vec();
+            }
+            10 | 11 => {}
             _ => break,
         }
         pos = start + n;
@@ -378,6 +396,8 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         health_percent: bak.health_percent,
         temp_min_c: tmin,
         temp_max_c: tmax,
+        charge_mos_open: bak.charge_mos_open(),
+        charging: bak.charging(),
         last_seen: crate::telemetry::now_unix(),
     })
 }
@@ -424,6 +444,7 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     let current_a = packs.iter().map(|p| p.current_ma as f64).sum::<f64>() / 1000.0;
     b.current_a = current_a;
     b.power_w = b.voltage_v * current_a;
+    b.charge_blocked = packs.iter().any(|p| p.charge_mos_open);
     let tmin = packs.iter().map(|p| p.temp_min_c).fold(f64::INFINITY, f64::min);
     let tmax = packs
         .iter()
@@ -640,6 +661,32 @@ mod tests {
         assert_eq!(b.health_percent, 98);
         assert!((b.temp_min_c - 17.95).abs() < 0.2);
         assert!((b.temp_max_c - 21.95).abs() < 0.2);
+        // State block 6 in the capture: byte[2] = 0x40 (charging), charge
+        // path closed.
+        assert!(b.charging);
+        assert!(!b.charge_mos_open);
+    }
+
+    #[test]
+    fn bak_state_block_flags_charge_mos() {
+        // Live 2026-12-03: all packs after a power cycle carried block 6
+        // `00 00 10 00 ...` — charge MOS open, discharge fine. (Each vector
+        // carries a voltage record too: reports without cells/voltage are
+        // rejected whole, like the vendor parser.)
+        let mut bak = parse_bak_tlv(&hexbytes("0801147406050000100000000000000000")).unwrap();
+        assert!(bak.charge_mos_open());
+        assert!(!bak.charging());
+        // Closed + charging (0x40), closed + idle (0x00).
+        bak = parse_bak_tlv(&hexbytes("0801147406050000400000000000000000")).unwrap();
+        assert!(bak.charging());
+        assert!(!bak.charge_mos_open());
+        bak = parse_bak_tlv(&hexbytes("0801147406050000000000000000000000")).unwrap();
+        assert!(!bak.charging());
+        assert!(!bak.charge_mos_open());
+        // No state block at all (voltage record only): closed — never
+        // invent an alarm from missing data.
+        let bak = parse_bak_tlv(&hexbytes("08011474")).unwrap();
+        assert!(!bak.charge_mos_open());
     }
 
     #[test]
@@ -659,6 +706,8 @@ mod tests {
             health_percent: 100,
             temp_min_c: 10.0,
             temp_max_c: 20.0,
+            charge_mos_open: false,
+            charging: false,
             last_seen: 0,
         };
         let packs = vec![

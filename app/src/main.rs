@@ -864,7 +864,7 @@ fn main() {
         // CAN) for a few seconds and print the same JSON as /api/status.
         let c = store.get();
         if c.hardware.can_poll {
-            can_poll::start(c.hardware.can_iface.clone(), telem.clone());
+            can_poll::start(c.hardware.can_iface.clone(), telem.clone(), store.clone());
         } else if c.hardware.can_listen {
             can::start(c.hardware.can_iface.clone(), telem.clone());
         }
@@ -1037,8 +1037,12 @@ fn main() {
                     }
                 })
             };
-            mc.set_on_message(handler);
-            mc.subscribe(&format!("{prefix}/cmd/#"), Arc::new(|_| {}));
+            mc.set_on_message(handler.clone());
+            // The cmd subscription must carry the dispatcher itself: the
+            // mqtt routing prefers a matching per-topic handler over the
+            // global on_message hook, so a no-op here would swallow every
+            // command (that's exactly what it used to do).
+            mc.subscribe(&format!("{prefix}/cmd/#"), handler);
             {
                 // Availability + discovery configs are (re)published on every
                 // CONNACK, so a broker or HA restart re-registers the device
@@ -1103,7 +1107,7 @@ fn main() {
             "can poll: {} (active BMS polling; discovery + BAK tunnel)",
             cfg0.hardware.can_iface
         );
-        can_poll::start(cfg0.hardware.can_iface.clone(), telem.clone());
+        can_poll::start(cfg0.hardware.can_iface.clone(), telem.clone(), store.clone());
     } else if cfg0.hardware.can_listen {
         eprintln!(
             "can listener: {} (read-only DIN/BMS; no transmit)",

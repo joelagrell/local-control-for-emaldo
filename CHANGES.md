@@ -2,6 +2,40 @@
 
 Dated entries, newest first.
 
+## 2026-12-03 (evening) — Three ISSUES.md items fixed: charge-MOS auto-recovery, MQTT commands, bleed-aware planning
+
+All three code-fixable open issues are resolved, tested (175 unit
+tests green), deployed and verified live; `ISSUES.md` is down to the
+four hardware/observation-blocked items.
+
+- **Charge-MOS auto-recovery (was §5).** The CAN poller now decodes
+  BAK state block 6 (`can::BakData.state`, `charge_mos_open` /
+  `charging` per pack, aggregated `battery.charge_blocked`), publishes
+  `battery/charge_blocked` to MQTT, raises an error event per pack when
+  the open state appears, and — gated by `control.writes_enabled`,
+  rate-limited to 1/min per pack — re-asserts the charge MOS with the
+  vendor's `7E D3 01 05` frame until the state clears
+  (`can_poll.rs charge_mos_on_frame`, byte-identical to the frame
+  verified live this morning). A pack power cycle no longer silently
+  disables charging. The manual recovery procedure stays documented in
+  `DRIVER_OPERATION.md` for the writes-disabled case.
+- **MQTT commands actually dispatch now (was §6).** `main.rs`
+  subscribed `cmd/#` with a no-op handler while the dispatcher sat on
+  the global `on_message` hook — and the mqtt routing prefers a
+  matching subscription handler, so every command was swallowed. The
+  subscription now carries the dispatcher itself. Verified live:
+  `set_reserve` published to `emaldo/powercore/cmd/set_reserve` reached
+  `commands::dispatch` ("reserve set to 25%") — the first MQTT command
+  ever executed on the driver.
+- **Bleed-aware discharge budget (was §7).** The optimizer subtracts
+  the expected housekeeping bleed between now and each future slot from
+  that slot's discharge budget (`optimizer.rs`), so the plan no longer
+  schedules energy the pack will have bled away by the time the slot
+  arrives. Conservative by design (bleed in hold/PV slots is grid-paid,
+  which only grows the real budget); together with the morning's
+  `absolute_min_percent` defence the bleed is now accounted for both in
+  planning and at the floor.
+
 ## 2026-12-03 (later) — `absolute_min_percent`: a hard SOC floor the system defends under all circumstances
 
 Follow-up to the morning's finding that the ~170 W housekeeping bleed

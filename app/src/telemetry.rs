@@ -46,6 +46,9 @@ pub struct BatteryState {
     pub remaining_wh: f64,
     pub capacity_wh: f64,
     pub modules: u32,
+    /// Any pack reports its charge MOS open (BAK state block 6): the bank
+    /// accepts no charge current until the MOS is re-asserted closed.
+    pub charge_blocked: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -124,6 +127,14 @@ pub struct CanBattery {
     pub health_percent: u16,
     pub temp_min_c: f64,
     pub temp_max_c: f64,
+    /// BAK state block 6: charge MOS open — the pack refuses all charge
+    /// current (discharge unaffected). Set by the packs after a power
+    /// cycle until the vendor app / our poller re-asserts it closed.
+    #[serde(default)]
+    pub charge_mos_open: bool,
+    /// BAK state block 6: pack is currently taking charge current.
+    #[serde(default)]
+    pub charging: bool,
     pub last_seen: u64,
 }
 

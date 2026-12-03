@@ -31,6 +31,7 @@ pub fn publish_state(c: &Client, base: &str, st: &State) {
     p("battery/temp_c", st.battery.temp_c.into());
     p("battery/soh_percent", st.battery.soh_percent.into());
     p("battery/remaining_wh", st.battery.remaining_wh.into());
+    p("battery/charge_blocked", st.battery.charge_blocked.into());
     p("pv/power_w", st.pv.power_w.into());
     p("load/net_w", st.load.net_w.into());
     if st.prices.enabled || !st.prices.today.is_empty() {
