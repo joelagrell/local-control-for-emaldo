@@ -49,6 +49,12 @@ pub struct TariffConfig {
     /// Whether VAT is added to feed-in revenue. Households typically do not
     /// pay VAT on sold energy, so this defaults to false.
     pub vat_on_export: bool,
+    /// Optional hourly grid-tariff overlay (EUR/kWh), typically fetched from
+    /// Energi Data Service for DK. Index = local hour (0..23). When set and
+    /// `enabled`, it replaces the flat `import_markup_eur_kwh` on import.
+    /// Empty = use the flat markup.
+    #[serde(default)]
+    pub hourly_grid_eur: Vec<f64>,
 }
 
 impl Default for TariffConfig {
@@ -62,17 +68,36 @@ impl Default for TariffConfig {
             export_fee_eur_kwh: 0.0,
             export_floor_eur_kwh: 0.0,
             vat_on_export: false,
+            hourly_grid_eur: Vec::new(),
         }
     }
 }
 
 impl TariffConfig {
-    /// Import price (EUR/kWh, VAT-inclusive) for a spot price.
+    /// Import price (EUR/kWh, VAT-inclusive) for a spot price, using the flat
+    /// markup. Callers that know the local hour should prefer
+    /// `import_price_at` so an hourly grid-tariff overlay applies.
     pub fn import_price(&self, spot: f64) -> f64 {
+        self.import_price_at(spot, None)
+    }
+
+    /// Import price at a given local hour (0..23), applying the hourly grid
+    /// tariff when configured. `hour = None` uses the flat markup.
+    pub fn import_price_at(&self, spot: f64, hour: Option<usize>) -> f64 {
         if !self.enabled {
             return spot;
         }
-        let base = spot + self.import_markup_eur_kwh;
+        let markup = match hour {
+            Some(h) if self.hourly_grid_eur.len() == 24 => {
+                // Hourly grid tariff replaces the flat grid part; keep the
+                // non-grid part of the flat markup (retailer + tax) as the
+                // difference between the configured markup and the grid mean
+                // is not knowable here, so use the hourly value directly.
+                self.hourly_grid_eur[h.min(23)]
+            }
+            _ => self.import_markup_eur_kwh,
+        };
+        let base = spot + markup;
         if self.vat_on_import {
             base * (1.0 + self.vat_rate.max(0.0))
         } else {
@@ -108,6 +133,7 @@ impl TariffConfig {
                 export_fee_eur_kwh: 0.01,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
+                hourly_grid_eur: Vec::new(),
             },
             // Sweden: energy tax + grid tariff; 25 % VAT.
             "se" => Self {
@@ -119,6 +145,7 @@ impl TariffConfig {
                 export_fee_eur_kwh: 0.01,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
+                hourly_grid_eur: Vec::new(),
             },
             // Finland: energy tax + grid tariff; 25.5 % VAT.
             "fi" => Self {
@@ -130,6 +157,7 @@ impl TariffConfig {
                 export_fee_eur_kwh: 0.01,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
+                hourly_grid_eur: Vec::new(),
             },
             _ => Self::default(),
         }
@@ -207,5 +235,31 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0].1 - 0.30).abs() < 1e-9); // import
         assert!((out[0].2 - 0.20).abs() < 1e-9); // export passthrough (no fee)
+    }
+
+    #[test]
+    fn hourly_grid_tariff_overrides_markup() {
+        // An hourly profile (e.g. DK grid tariff) replaces the flat markup.
+        let mut hourly = vec![0.05f64; 24];
+        hourly[17] = 0.40; // evening peak
+        let t = TariffConfig {
+            enabled: true,
+            import_markup_eur_kwh: 0.10,
+            hourly_grid_eur: hourly,
+            ..Default::default()
+        };
+        // Hour 17 uses the hourly value; other hours use their value too.
+        assert!((t.import_price_at(0.20, Some(17)) - 0.60).abs() < 1e-9);
+        assert!((t.import_price_at(0.20, Some(3)) - 0.25).abs() < 1e-9);
+        // Without an hour, the flat markup applies.
+        assert!((t.import_price(0.20) - 0.30).abs() < 1e-9);
+        // A malformed (non-24) hourly list falls back to the flat markup.
+        let t2 = TariffConfig {
+            enabled: true,
+            import_markup_eur_kwh: 0.10,
+            hourly_grid_eur: vec![0.05, 0.06],
+            ..Default::default()
+        };
+        assert!((t2.import_price_at(0.20, Some(1)) - 0.30).abs() < 1e-9);
     }
 }

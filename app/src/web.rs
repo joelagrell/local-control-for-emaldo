@@ -381,6 +381,150 @@ impl WebServer {
                     }),
                 );
             }
+            ("POST", "/api/v1/geocode") => {
+                // Address -> lat/long (Nominatim, keyless). Writes the resolved
+                // coordinates into the solar config so the PV forecast uses
+                // them; the user only types an address.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let query = req["address"].as_str().unwrap_or("");
+                let apply = req["apply"].as_bool().unwrap_or(true);
+                match crate::geo::geocode(query) {
+                    Ok(Some(loc)) => {
+                        if apply {
+                            let mut cfg = self.cfg.get();
+                            cfg.solar.latitude = loc.latitude;
+                            cfg.solar.longitude = loc.longitude;
+                            if let Err(e) = self.cfg.save(&cfg) {
+                                let _ = respond(stream, 500, "application/json",
+                                    format!(r#"{{"ok":false,"error":"save failed: {e}"}}"#).as_bytes());
+                                return;
+                            }
+                            if let Some(f) = self.on_config_change.lock().unwrap().clone() {
+                                f();
+                            }
+                        }
+                        self.telem.add_event("info", "geo", format!(
+                            "geocoded {:?} -> {:.4},{:.4}", query, loc.latitude, loc.longitude));
+                        let _ = respond_json(stream, 200, &serde_json::json!({
+                            "ok": true, "result": {
+                                "latitude": loc.latitude, "longitude": loc.longitude,
+                                "display_name": loc.display_name, "applied": apply,
+                            }}));
+                    }
+                    Ok(None) => {
+                        let _ = respond(stream, 404, "application/json",
+                            br#"{"ok":false,"error":"no match"}"#);
+                    }
+                    Err(e) => {
+                        let _ = respond(stream, 502, "application/json",
+                            format!(r#"{{"ok":false,"error":"geocode failed: {e}"}}"#).as_bytes());
+                    }
+                }
+            }
+            ("POST", "/api/v1/tariff/dk") => {
+                // Fetch the DK grid tariff (Energi Data Service, keyless) for
+                // a netselskab and store its hourly profile in the tariff
+                // model. Rate-limited upstream: intended for a manual refresh.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let owner = req["owner"].as_str().unwrap_or("").trim().to_string();
+                if owner.is_empty() {
+                    let _ = respond(stream, 400, "application/json",
+                        br#"{"ok":false,"error":"owner required"}"#);
+                    return;
+                }
+                let today = crate::timectl::date_string(crate::telemetry::now_unix() as i64, 3600);
+                match crate::eds::fetch(&owner, &today) {
+                    Ok(Some(t)) => {
+                        let mut cfg = self.cfg.get();
+                        cfg.policy.optimizer.tariff.hourly_grid_eur = t.eur_kwh.to_vec();
+                        cfg.policy.optimizer.tariff.enabled = true;
+                        if let Err(e) = self.cfg.save(&cfg) {
+                            let _ = respond(stream, 500, "application/json",
+                                format!(r#"{{"ok":false,"error":"save failed: {e}"}}"#).as_bytes());
+                            return;
+                        }
+                        if let Some(f) = self.on_config_change.lock().unwrap().clone() {
+                            f();
+                        }
+                        self.telem.add_event("info", "tariff", format!(
+                            "DK grid tariff for {} (code {}, valid from {}) mean {:.4} EUR/kWh",
+                            t.owner, t.code, t.valid_from, t.mean()));
+                        let _ = respond_json(stream, 200, &serde_json::json!({
+                            "ok": true, "result": {
+                                "owner": t.owner, "code": t.code, "valid_from": t.valid_from,
+                                "mean_eur_kwh": t.mean(), "hourly_eur_kwh": t.eur_kwh,
+                            }}));
+                    }
+                    Ok(None) => {
+                        let _ = respond(stream, 404, "application/json",
+                            br#"{"ok":false,"error":"no tariff for that owner/date"}"#);
+                    }
+                    Err(e) => {
+                        let _ = respond(stream, 502, "application/json",
+                            format!(r#"{{"ok":false,"error":"tariff fetch failed: {e}"}}"#).as_bytes());
+                    }
+                }
+            }
+            ("GET", "/api/v1/weather/metno") => {
+                // Second weather opinion (MET Norway, keyless): air temp and
+                // cloud for cross-checking the Open-Meteo PV model.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let cfg = self.cfg.get();
+                match crate::metno::fetch(cfg.solar.latitude, cfg.solar.longitude) {
+                    Ok(pts) => {
+                        let out: Vec<serde_json::Value> = pts.iter().take(48).map(|p| serde_json::json!({
+                            "time": p.time, "air_temp_c": p.air_temp_c, "cloud_pct": p.cloud_pct,
+                        })).collect();
+                        let _ = respond_json(stream, 200, &serde_json::json!({ "points": out }));
+                    }
+                    Err(e) => {
+                        let _ = respond(stream, 502, "application/json",
+                            format!(r#"{{"ok":false,"error":"metno failed: {e}"}}"#).as_bytes());
+                    }
+                }
+            }
+            ("POST", "/api/v1/solar/backfill") => {
+                // Warm up the PV calibration from Open-Meteo's historical
+                // forecast (keyless) instead of waiting for live history.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let days = req["days"].as_u64().unwrap_or(14) as u32;
+                let cfg = self.cfg.get();
+                if !cfg.solar.enabled {
+                    let _ = respond(stream, 400, "application/json",
+                        br#"{"ok":false,"error":"solar not configured"}"#);
+                    return;
+                }
+                let today = crate::timectl::date_string(crate::telemetry::now_unix() as i64, 0);
+                match crate::solar::history(&cfg.solar, days, &today) {
+                    Ok(hist) => {
+                        let dir = self.history_dir();
+                        let cal = crate::solarcal::backfill(&dir, &cfg.solar, &hist);
+                        self.telem.add_event("info", "solar", format!(
+                            "calibration backfill {}d: learned={} samples={} global={:.2}",
+                            days, cal.learned, cal.samples, cal.global));
+                        let _ = respond_json(stream, 200, &serde_json::json!({
+                            "ok": true, "result": {
+                                "learned": cal.learned, "samples": cal.samples,
+                                "global": cal.global, "hourly": cal.hourly,
+                            }}));
+                    }
+                    Err(e) => {
+                        let _ = respond(stream, 502, "application/json",
+                            format!(r#"{{"ok":false,"error":"backfill failed: {e}"}}"#).as_bytes());
+                    }
+                }
+            }
             ("POST", "/api/v1/role") => {
                 // Hand the box to the other role, the same one-command switch
                 // the bridge exposes: enable the target unit (Conflicts=

@@ -31,6 +31,16 @@ pub struct Hourly {
     pub clear_sky: Vec<f64>,    // terrestrial_radiation W/m²
     pub cloud: Vec<f64>,        // %
     pub temp_c: Vec<f64>,
+    /// Open-Meteo `global_tilted_irradiance` for the module's tilt/azimuth, if
+    /// requested. Empty when not available — the physics POA model is used then.
+    #[serde(default)]
+    pub tilted: Vec<f64>,
+    /// `sunshine_duration` seconds per hour (0..3600), informational.
+    #[serde(default)]
+    pub sunshine_s: Vec<f64>,
+    /// `is_day` (1/0), informational.
+    #[serde(default)]
+    pub is_day: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -47,11 +57,19 @@ pub struct Forecast {
 }
 
 pub fn build_url(cfg: &SolarConfig) -> String {
+    // Tilt/azimuth for global_tilted_irradiance: use the first string's
+    // orientation (the dominant one); the physics model still handles each
+    // string separately when tilted data is not used.
+    let (tilt, az) = cfg
+        .strings
+        .first()
+        .map(|s| (s.tilt_deg, s.azimuth_deg))
+        .unwrap_or((30.0, 180.0));
     format!(
         "https://{HOST}{PATH}?latitude={:.5}&longitude={:.5}\
-         &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m\
-         &forecast_days=3&timezone=UTC",
-        cfg.latitude, cfg.longitude
+         &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m,global_tilted_irradiance,sunshine_duration,is_day\
+         &tilt={:.1}&azimuth={:.1}&forecast_days=3&timezone=UTC",
+        cfg.latitude, cfg.longitude, tilt, az
     )
 }
 
@@ -75,6 +93,12 @@ struct RawHourly {
     cloud_cover: Vec<Option<f64>>,
     #[serde(default)]
     temperature_2m: Vec<Option<f64>>,
+    #[serde(default)]
+    global_tilted_irradiance: Vec<Option<f64>>,
+    #[serde(default)]
+    sunshine_duration: Vec<Option<f64>>,
+    #[serde(default)]
+    is_day: Vec<Option<u8>>,
 }
 
 fn f(v: &[Option<f64>], i: usize) -> f64 {
@@ -94,6 +118,10 @@ pub fn parse(body: &str) -> Result<Hourly, String> {
         out.clear_sky.push(f(&h.terrestrial_radiation, i));
         out.cloud.push(f(&h.cloud_cover, i));
         out.temp_c.push(f(&h.temperature_2m, i));
+        out.tilted.push(f(&h.global_tilted_irradiance, i));
+        out.sunshine_s.push(f(&h.sunshine_duration, i));
+        out.is_day
+            .push(h.is_day.get(i).copied().flatten().unwrap_or(0));
     }
     if out.time.is_empty() {
         return Err("no hourly data".into());
@@ -186,12 +214,20 @@ fn temp_derate(cell_c: f64) -> f64 {
     (1.0 - 0.004 * (cell_c - 25.0)).clamp(0.7, 1.05)
 }
 
-fn string_power_w(s: &SolarString, h: &Hourly, i: usize, lat: f64, lon: f64, pr: f64) -> f64 {
-    let (zen, az) = sun_position(h.time[i], lat, lon);
-    if zen >= 90.0 {
+fn string_power_w(s: &SolarString, h: &Hourly, i: usize, lat: f64, lon: f64, pr: f64, use_tilted: bool) -> f64 {
+    if h.is_day.get(i).copied().unwrap_or(1) == 0 {
         return 0.0;
     }
-    let poa = poa_irradiance(h.ghi[i], h.dni[i], zen, az, s.tilt_deg, s.azimuth_deg);
+    let poa = if use_tilted && h.tilted.get(i).copied().unwrap_or(0.0) > 0.0 {
+        // Open-Meteo's tilted irradiance for the primary string's orientation.
+        h.tilted[i]
+    } else {
+        let (zen, az) = sun_position(h.time[i], lat, lon);
+        if zen >= 90.0 {
+            return 0.0;
+        }
+        poa_irradiance(h.ghi[i], h.dni[i], zen, az, s.tilt_deg, s.azimuth_deg)
+    };
     if poa <= 0.0 {
         return 0.0;
     }
@@ -209,7 +245,12 @@ pub fn compute(cfg: &SolarConfig, h: &Hourly) -> Forecast {
         let w: f64 = cfg
             .strings
             .iter()
-            .map(|s| string_power_w(s, h, i, cfg.latitude, cfg.longitude, cfg.performance_ratio))
+            .enumerate()
+            .map(|(idx, s)| {
+                // Only the primary (first) string uses Open-Meteo's tilted
+                // irradiance; other orientations fall back to physics POA.
+                string_power_w(s, h, i, cfg.latitude, cfg.longitude, cfg.performance_ratio, idx == 0)
+            })
             .sum();
         power.push(w.max(0.0));
     }
@@ -263,6 +304,37 @@ pub fn refresh(dir: &std::path::Path, cfg: &SolarConfig) -> Result<Forecast, Str
     store_cached(dir, &f);
     Ok(f)
 }
+
+/// Open-Meteo historical forecast (keyless) URL for the past `days` days —
+/// used to warm up `solarcal` against real irradiance instead of waiting for
+/// live history. Same variables as the live call so the tilt/azimuth match.
+pub fn history_url(cfg: &SolarConfig, start_date: &str, end_date: &str) -> String {
+    let (tilt, az) = cfg.strings.first().map(|s| (s.tilt_deg, s.azimuth_deg)).unwrap_or((30.0, 180.0));
+    format!(
+        "https://historical-forecast-api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
+         &start_date={start_date}&end_date={end_date}\
+         &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m,global_tilted_irradiance,sunshine_duration,is_day\
+         &tilt={:.1}&azimuth={:.1}&timezone=UTC",
+        cfg.latitude, cfg.longitude, tilt, az
+    )
+}
+
+/// Fetch the past `days` of hourly data (blocking) and return it parsed. The
+/// caller feeds it to `solarcal::learn` together with the measured PV.
+pub fn history(cfg: &SolarConfig, days: u32, end_date: &str) -> Result<Hourly, String> {
+    let days = days.clamp(1, 92);
+    // end_date is "YYYY-MM-DD"; start_date = end - days.
+    let end_ts = parse_hour(&format!("{end_date}T00:00")).ok_or_else(|| format!("bad end_date {end_date:?}"))?;
+    let start = end_ts - days as i64 * 86400;
+    let start_date = timectl::date_string(start, 0);
+    let url = history_url(cfg, &start_date, end_date);
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(&url);
+    let (hp, pathq) = rest.split_once('/').ok_or_else(|| "bad url".to_string())?;
+    let host = hp.split(':').next().unwrap_or(hp);
+    let body = crate::prices::https_get(host, 443, &format!("/{pathq}"))?;
+    parse(&body)
+}
+
 
 pub fn start(
     dir: std::path::PathBuf,
@@ -390,6 +462,7 @@ mod tests {
             clear_sky: vec![900.0, 400.0],
             cloud: vec![0.0, 20.0],
             temp_c: vec![18.0, 17.0],
+            ..Default::default()
         };
         let f = compute(&cfg, &h);
         assert!((f.kwp - 4.35).abs() < 1e-9);

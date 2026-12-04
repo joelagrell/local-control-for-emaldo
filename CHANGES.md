@@ -2,11 +2,12 @@
 
 Dated entries, newest first.
 
-## Unreleased — planner features (no external price/tariff APIs)
+## v0.7.0 — 2026-12-04
 
-Implements the offline planner features inspired by Martin Olesen's DP
-optimizer. External integrations (Energi Data Service tariffs) are not
-included yet; all tariff inputs are manual/static presets.
+Planner features inspired by Martin Olesen's DP optimizer, plus keyless
+external integrations.
+
+### Planner (offline; no external APIs)
 
 - **DP planner** (`src/dp.rs`): cost-optimal planner over the horizon
   (dynamic programming over pack-energy state), selected with
@@ -26,7 +27,24 @@ included yet; all tariff inputs are manual/static presets.
 - **Learned solar model** (`src/solarcal.rs`): calibrates the physics PV
   forecast against measured PV in the history.
 
+### Keyless external integrations (no login, signup or API key)
+
+- **DK grid tariffs** (`src/eds.rs`, Energi Data Service): `POST
+  /api/v1/tariff/dk {"owner": "<netselskab>"}` fetches the hourly grid tariff
+  and stores it as an hourly import overlay in the tariff model.
+- **Address geocoding** (`src/geo.rs`, OpenStreetMap Nominatim): `POST
+  /api/v1/geocode {"address": "..."}` resolves lat/long and writes it into the
+  solar config — the user types an address instead of coordinates.
+- **Open-Meteo enrichment + backfill** (`src/solar.rs`): the live PV forecast
+  now uses `global_tilted_irradiance` (per tilt/azimuth) and `is_day`;
+  `POST /api/v1/solar/backfill {"days": 14}` warms up the PV calibration from
+  historical irradiance instead of waiting for live history.
+- **MET Norway cross-check** (`src/metno.rs`): `GET /api/v1/weather/metno`
+  returns hourly air temperature and cloud cover as a second opinion for the
+  PV model.
+
 ## v0.6.0 — 2026-12-04
+
 
 **Renamed: "emaldo-local" is now "Local control for Emaldo".** The old name
 led with a registered trademark (EUTM 018807363, Dinsafer Innovation Co.,

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/lce-proto"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/johanneswilm/local-control-for-emaldo"

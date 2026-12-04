@@ -685,11 +685,13 @@ pub fn compute_optimized_with_load(
     // The planner reasons over the price the house actually pays to import a
     // kWh (spot + tariff + VAT) when the tariff model is enabled; otherwise
     // this is the raw spot. Export pricing is handled where sales are planned.
+    // An hourly grid tariff (e.g. from Energi Data Service) applies by local
+    // hour when configured.
     let prices: Vec<(i64, f64)> = st
         .prices
         .next_slots
         .iter()
-        .map(|s| (s.start as i64, o.tariff.import_price(s.eur_kwh)))
+        .map(|s| (s.start as i64, o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64)))))
         .collect();
     // Import/export triples for the DP planner.
     let price_triples: Vec<(i64, f64, f64)> = st
@@ -699,7 +701,7 @@ pub fn compute_optimized_with_load(
         .map(|s| {
             (
                 s.start as i64,
-                o.tariff.import_price(s.eur_kwh),
+                o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
                 o.tariff.export_price(s.eur_kwh),
             )
         })
@@ -951,6 +953,16 @@ fn local_hour_min() -> (u32, u32) {
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
         (tm.tm_hour as u32, tm.tm_min as u32)
+    }
+}
+
+/// Local hour (0..23) of a UNIX timestamp, for hourly grid tariffs.
+fn local_hour(ts: i64) -> usize {
+    unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm.tm_hour.clamp(0, 23) as usize
     }
 }
 

@@ -26,7 +26,7 @@ const SCALE_MIN: f64 = 0.5;
 const SCALE_MAX: f64 = 1.5;
 
 /// Learned PV correction: a global scale plus a 24-entry hour-of-day scale.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SolarCalibration {
     #[allow(dead_code)]
     pub global: f64,
@@ -131,15 +131,52 @@ pub fn learn(samples: &[Sample], forecast_hours: &[i64], forecast_w: &[f64]) -> 
     }
 }
 
+fn cache_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("solar-calibration.json")
+}
+
+/// Persist a calibration (best-effort) next to the history.
+pub fn store_cached(dir: &std::path::Path, cal: &SolarCalibration) {
+    if let Ok(txt) = serde_json::to_string_pretty(cal) {
+        let _ = std::fs::write(cache_path(dir), txt);
+    }
+}
+
 /// Convenience: learn from a history directory plus the cached forecast on
-/// disk. There is nothing to calibrate without a cached forecast, so a missing
-/// cache yields the identity (no correction).
+/// disk. A previously stored calibration (e.g. from the Open-Meteo historical
+/// backfill) wins; otherwise learn from live history against the cached
+/// forecast; with neither, the identity (no correction).
 pub fn learn_dir(dir: &std::path::Path) -> SolarCalibration {
+    if let Ok(txt) = std::fs::read_to_string(cache_path(dir)) {
+        if let Ok(cal) = serde_json::from_str::<SolarCalibration>(&txt) {
+            if cal.learned {
+                return cal;
+            }
+        }
+    }
     let samples = crate::history::load(dir);
     match crate::solar::load_cached(dir) {
         Some(f) => learn(&samples, &f.hours, &f.power_w),
         None => SolarCalibration::default(),
     }
+}
+
+/// Learn from an Open-Meteo historical `Hourly` series (backfill) paired with
+/// the measured PV in history. The historical series is the "forecast" side;
+/// its computed power is compared to the actual PV, then the calibration is
+/// cached so the engine uses it immediately.
+pub fn backfill(
+    dir: &std::path::Path,
+    cfg: &crate::config::SolarConfig,
+    hist: &crate::solar::Hourly,
+) -> SolarCalibration {
+    let forecast = crate::solar::compute(cfg, hist);
+    let samples = crate::history::load(dir);
+    let cal = learn(&samples, &forecast.hours, &forecast.power_w);
+    if cal.learned {
+        store_cached(dir, &cal);
+    }
+    cal
 }
 
 #[cfg(test)]
