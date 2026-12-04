@@ -42,7 +42,9 @@ directory breaks the launcher silently.
 Signs: LEDs, speaker, no network, no BLE.
 
 1. `SW2` both OFF is eMMC boot; both ON is serial download. (Mixed positions
-   behave like ON.)
+   behave like ON.) `SW1` (small slide switch above the USB-C port) selects
+   battery power vs powering the board from the USB-C cable — set it to USB
+   power to work on the module without the main supply on.
 2. Serial download + UMS:
 
        SW2 both ON, power on, confirm 15a2:0080

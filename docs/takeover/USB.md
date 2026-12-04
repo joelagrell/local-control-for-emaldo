@@ -1,0 +1,282 @@
+# Method 1 — Take over the battery through the USB port
+
+This method uses the **USB-C port inside the battery** to reach the small
+computer module directly. It works even if the unit has never been online, has
+lost its network settings, or will not boot its normal system — it is the most
+reliable way in, and the only one that does not depend on the vendor's servers.
+
+**How it works, in one sentence:** we load a small rescue bootloader over USB
+that exposes the unit's internal disk to your computer as a normal USB drive;
+you then edit the files on that disk to set up **SSH access**, put the disk
+back, and boot the unit normally.
+
+> **A note on what we tried:** we also tried to open an interactive **serial
+> console** directly over the USB connection, but that **never worked** on this
+> unit (there is no reachable UART header either). Do not spend time chasing a
+> shell over the cable. The route that works — and the one this guide uses — is
+> **file transfer over USB**: load the modified rescue bootloader, then edit the
+> disk from your computer.
+
+When you finish this page you will have **SSH access** to the module (by editing
+its disk to add your key and enable SSH). Then continue to
+[INSTALL.md](INSTALL.md) to install the driver.
+
+> **Read all of this first.** Opening the cabinet and using the boot switch is
+> low-risk when done carefully, but you are working around a battery. Follow
+> the safety steps exactly.
+
+## What you need
+
+- A thin Phillips screwdriver to open the cabinet.
+- A **USB-C data cable** (not charge-only) long enough to reach your computer.
+- A **Linux computer** (laptop, live USB, or VM). The tools used here
+  (`imx_usb`, mounting ext3, `chattr`) are Linux-only.
+- The modified **rescue bootloader** that exposes the eMMC as USB mass storage
+  (UMS): `u-boot-2024.01-ums.imx`. Build it with
+  [../../sources/u-boot/README.md](../../sources/u-boot/README.md)
+  (`./build.sh 2024.01-ums`), or use a pre-built image from a maintainer.
+- The `imx_usb` tool: `sudo apt-get install imx-usb-loader` (or build it from
+  [github.com/boundarydevices/imx_usb](https://github.com/boundarydevices/imx_usb)).
+
+> **Why a custom bootloader?** The stock u-boot cannot do this on this board:
+> its memory table describes a different RAM chip. The images here carry the
+> *vendor* memory table so they actually start, plus the USB mass-storage
+> gadget that turns the eMMC into a removable drive. This was built and proven
+> on the live unit.
+
+## Safety first
+
+1. **Power the inverter side down.** Follow the vendor's shutdown if you can;
+   otherwise isolate the DC feed at its breaker and wait until the panel and all
+   LEDs are dark.
+2. Disconnect the mains. The battery cells stay as they are — nothing in this
+   guide touches them.
+3. Never hot-plug anything while the unit is powered.
+
+## Step 1 — Open the cabinet and find the module
+
+Open the front cover. You will see the blue electronics. In the middle is the
+small computer **module** (the board on stand-offs with a `WMU6UL…` label). You
+can lift the clear plastic guard to reach it.
+
+![The computer module sits in the middle of the blue board](images/01-module-overview.jpg)
+
+## Step 2 — Find the USB-C port and the two switches
+
+Along the edge of the module, next to the big grey inductor marked `132`
+(`L1`), there are **two different switches**. Do not mix them up:
+
+1. **`SW1` — the power switch.** A small **black slide switch** just above the
+   USB-C port, beside the `POWER ON` silkscreen. This decides where the module
+   gets its power: from the battery, or **from the USB-C port**.
+2. **`SW2` — the boot switch.** A **two-position DIP block** (printed `2 / 1`)
+   next to the `BOOT1` / `BOOT0` labels. This decides whether the module boots
+   its normal system or waits in **serial-download** mode.
+
+![USB-C port, the SW1 power switch above it, and the SW2 boot DIP beside BOOT0/BOOT1](images/02-usb-c-port-sw2.jpg)
+
+The same edge from a little further back, with the USB-C socket, the `POWER ON`
+label and both switches in view:
+
+![USB-C socket, POWER ON label and the switches on the module edge](images/07-port-and-power.jpg)
+
+The wide shot below is the best reference: the black `SW1` power switch sits
+right above the plugged-in USB-C cable, and the smaller `SW2` boot DIP is the
+dark block further down beside `BOOT0`/`BOOT1`.
+
+![The module edge with the USB-C cable plugged in](images/05-usb-c-and-cables.jpg)
+
+> **Go by location, not just the printed name**, because board silkscreens vary
+> between revisions: `SW1` = the small black slide switch above the USB-C port;
+> `SW2` = the 2-position DIP beside `BOOT0`/`BOOT1`.
+
+### The SW2 boot switch (normal boot vs serial download)
+
+| Setting | What it does |
+|---|---|
+| **Both positions OFF** | normal boot from the internal disk (eMMC) — the everyday setting |
+| **Both positions ON** | USB **serial-download** mode — the module waits for a computer to load a small program (our rescue bootloader) over the USB-C port |
+
+> If the two positions are mixed, the module behaves like **ON** (serial
+> download). Set **both** clearly.
+
+![Close-up of the two-position SW2 boot switch](images/04-sw2-boot-straps.jpg)
+
+### The SW1 power switch (battery power vs USB power)
+
+`SW1` lets you power **just the module board from the USB-C cable**, instead of
+powering the whole battery. **You want this:** it is safer and you do not need
+the battery's main supply on to work on the module. Set `SW1` to take power from
+USB before you begin.
+
+## Step 3 — Put the module into serial-download mode, powered over USB
+
+1. With the battery **powered down** (see safety above), move **both**
+   positions of the **`SW2`** boot switch to **ON** (serial download).
+2. Set **`SW1`** to power the board **from the USB-C port**.
+3. Plug the **USB-C data cable** into the module's USB-C port and into your
+   Linux computer. The module now powers up from the USB cable — you do **not**
+   switch the whole battery back on.
+
+   ![USB-C data cable plugged into the module, SW1 set to USB power](images/03-usb-cable-plugged.jpg)
+   ![The cable routed up out of the cabinet](images/06-usb-cable-inside.jpg)
+
+4. On your Linux computer, check that the chip appears:
+
+   ```sh
+   lsusb | grep -i freescale
+   ```
+
+   You should see `15a2:0080` (the i.MX6 ULL in serial-download mode).
+
+   If it does not appear: use another cable (must be **data**, not charge-only),
+   try another USB port, confirm **SW2** is both ON, and confirm **SW1** is set
+   to USB power.
+
+> If powering from USB does not bring the chip up on your setup, the fallback is
+> to power the battery normally with **SW2** both ON and the USB cable connected;
+> the serial-download behaviour is the same.
+
+## Step 4 — Load the rescue bootloader (eMMC becomes a USB drive)
+
+From the folder that contains the image:
+
+```sh
+sudo imx_usb u-boot-2024.01-ums.imx
+```
+
+This loads our bootloader into the unit's RAM (nothing is written to the disk
+yet) and starts it. The unit's internal disk now shows up on your Linux
+computer as a **normal USB drive**, about 3.6 GB:
+
+```sh
+lsblk
+```
+
+Look for a new `sdX` with two partitions:
+
+| Partition | Size | Contents |
+|---|---|---|
+| `/dev/sdX1` | ~500 MB FAT | kernel + device tree (boot) |
+| `/dev/sdX2` | ~3.1 GB ext3 | the Linux root filesystem — this is what we edit |
+
+> **One load per power session.** If `imx_usb` prints `do_command err=-7` on a
+> second attempt, the chip needs a power-cycle before it will accept an image
+> again.
+
+## Step 5 — Edit the disk to set up SSH
+
+The unit is not booted, so there is no shell — instead you work on its files
+from your Linux computer. This is exactly the "file transfer" route: change the
+files on `sdX2`, and the running system picks them up on its next boot.
+
+Mount the root partition (read-only first, to be safe):
+
+```sh
+sudo mkdir -p /mnt/emaldo-root
+sudo mount -o ro /dev/sdX2 /mnt/emaldo-root
+ls /mnt/emaldo-root/root
+```
+
+> **Confirm the device name with `lsblk` twice.** Writing to the wrong disk
+> destroys your computer's data. `sdX2` means "the *second* partition of
+> whichever disk appeared" — substitute the real letter, e.g. `sdb2`.
+
+Now remount read-write and set up SSH:
+
+```sh
+sudo mount -o remount,rw /mnt/emaldo-root
+```
+
+**a. Install your SSH key.** Put your **public** key into root's
+`authorized_keys` on the mounted disk (generate one first with
+`ssh-keygen -t ed25519`):
+
+```sh
+sudo mkdir -p /mnt/emaldo-root/root/.ssh
+sudo chmod 700 /mnt/emaldo-root/root/.ssh
+sudo sh -c 'cat ~youruser/.ssh/id_ed25519.pub >> /mnt/emaldo-root/root/.ssh/authorized_keys'
+sudo chmod 600 /mnt/emaldo-root/root/.ssh/authorized_keys
+sudo chown -R 0:0 /mnt/emaldo-root/root/.ssh
+```
+
+**b. Make sure SSH comes up at boot.** The stock system already runs
+`openssh-server` on port **59282**, key-only, root login enabled. Confirm the
+unit's `sshd_config` has these settings (create or edit the file if a partial
+one exists):
+
+```sh
+sudo sh -c 'cat >> /mnt/emaldo-root/etc/ssh/sshd_config' <<'EOF'
+Port 59282
+PermitRootLogin yes
+PubkeyAuthentication yes
+PasswordAuthentication no
+EOF
+```
+
+**c. Mind the immutable attribute.** The vendor marks many files under `/etc`
+as immutable, and on a mounted disk you will see "permission denied" even as
+root until you clear it:
+
+```sh
+sudo chattr -i /mnt/emaldo-root/etc/ssh/sshd_config     # only if the file exists and is immutable
+```
+
+After any edit, set ownership and modes so `sshd` will accept the key:
+
+```sh
+sudo chown 0:0 /mnt/emaldo-root/etc/ssh/sshd_config
+sudo chmod 644 /mnt/emaldo-root/etc/ssh/sshd_config
+```
+
+> If you are unsure whether a file is immutable, run `lsattr` on it. A capital
+> `i` in the attribute list means it is; clear it with `chattr -i` before
+> editing.
+
+**d. Flush and unmount.**
+
+```sh
+sync
+sudo umount /mnt/emaldo-root
+```
+
+## Step 6 — Return the unit to normal boot
+
+1. Power the module **off** (unplug the USB-C cable, or switch `SW1` back).
+2. Set **`SW1`** back to take power **from the battery** (its normal setting).
+3. Move **both** positions of the **`SW2`** boot switch back to **OFF** (normal
+   eMMC boot).
+4. Unplug the USB-C cable, close the cabinet, and power the battery back on
+   normally.
+
+**Power-cycle twice** before trusting any change — one successful boot is not
+proof. A healthy unit reaches its LAN address within about 30 seconds.
+
+## Step 7 — Log in over SSH
+
+Once the unit is back on your network, log in with the key you installed:
+
+```sh
+ssh -p 59282 root@<battery-lan-ip>
+```
+
+If your key and the `sshd_config` are right, you land in a root shell. If not,
+see "If it does not work" below. You have now reached the shared finish line:
+continue with **[INSTALL.md](INSTALL.md)** to stop the vendor app and install
+(and start) our driver.
+
+## If it does not work
+
+- `lsusb` never shows `15a2:0080` → cable is charge-only, switch is not both
+  ON, or the unit is still powered from the inverter side.
+- `imx_usb` fails after one success → power-cycle, then load once.
+- The USB drive appears but `sdX2` is not ext3 → you are looking at the FAT boot
+  partition (p1). Use the partition that `lsblk` labels ~3.1 GB.
+- SSH still refuses the key →
+  - check `authorized_keys` is `0600`, `.ssh` is `700`, owner `0:0`;
+  - check `sshd_config` really contains `Port 59282`, `PermitRootLogin yes`,
+    `PubkeyAuthentication yes`;
+  - make sure the file was not still immutable when you edited it (`lsattr`).
+- Unit will not boot normally afterwards → the boot switch is still ON. Power
+  off, set both OFF, and retry. Broader recovery is in
+  [../TAKEOVER_RUNBOOK.md](../TAKEOVER_RUNBOOK.md).

@@ -24,6 +24,7 @@ statement rather than kept as "correction" chains.
 | [`NETWORK_BOOT_FAULTS.md`](NETWORK_BOOT_FAULTS.md) | Boot-time networking fault modes and the safety rules that avoid them |
 | [`FACTORY_RESET_RESTORE.md`](FACTORY_RESET_RESTORE.md) | What a vendor factory reset destroys and how to restore from backup |
 | [`TAKEOVER_RUNBOOK.md`](TAKEOVER_RUNBOOK.md) | Recovering/re-homing a unit without the vendor (SSH, BLE, SDP, UMS paths) |
+| [`takeover/`](takeover/README.md) | Plain-language takeover manual: USB or network, ending with SSH access + our driver installed |
 | [`RECOVERY_HARDWARE.md`](RECOVERY_HARDWARE.md) | Physical recovery: board, eMMC boot areas, imaging |
 | [`RECOVERY_SERIAL.md`](RECOVERY_SERIAL.md) | Serial console (`ttymxc0`) parameters and wiring |
 

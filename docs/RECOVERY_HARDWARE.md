@@ -25,8 +25,11 @@ Console: `ttymxc0` at **115200 8N1**; panel SE0420NQN23; kernel 5.4.70.
 | partitions | p1 500 MiB FAT (kernel/DTB), p2 3.1 GiB ext3 root |
 
 The module board is labelled **PC1_MB-V1.1** ("WWGD-20250215-00002"). On
-its edges: **SW1 = BOOT0/BOOT1** (the boot-strap for the i.MX6 USB
-serial-download recovery below), SW2 = USER KEY, SW3 = SMS KEY, a
+its edges: **SW1 = power-source slide switch** (small black switch just above
+the USB-C port, next to `POWER ON`: battery power vs power the board from the
+USB-C cable), **SW2 = BOOT0/BOOT1 two-position DIP** (the boot-strap for the
+i.MX6 USB serial-download recovery below; both ON = SDP, both OFF = eMMC
+boot), SW3 = USER KEY, SW4 = SMS KEY, a
 red-glued **RECOVERY** pushbutton, **POWER ON**, and a TP1–TP12 test-pad
 row plus `GND`/`VC` pads. The front side carries the i.MX6 SoM
 ("WMU6UL20230614-V2"), DDR, NAND, Wi-Fi and LTE modules; the back side
@@ -116,7 +119,8 @@ If the board enumerates, it can be booted from `imx_usb_loader` into the
 vendored u-boot and the image re-flashed without opening the storage.
 
 This is the **proven recovery route on this unit**: with no console
-header found (§0), the working approach was SW1 both on (SDP), then
+header found (§0), the working approach was SW2 both on (SDP), with SW1 set to
+USB power, then
 `imx_usb` loading a custom u-boot that carries the console **over the
 same USB-C cable** (CDC-ACM gadget, see `sources/u-boot/`) or exposes
 the eMMC as USB mass storage (`u-boot-2024.01-ums.imx`,
