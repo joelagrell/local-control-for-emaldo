@@ -32,9 +32,11 @@ its disk to add your key and enable SSH). Then continue to
 - A **Linux computer** (laptop, live USB, or VM). The tools used here
   (`imx_usb`, mounting ext3, `chattr`) are Linux-only.
 - The modified **rescue bootloader** that exposes the eMMC as USB mass storage
-  (UMS): `u-boot-2024.01-ums.imx`. Build it with
-  [../../sources/u-boot/README.md](../../sources/u-boot/README.md)
-  (`./build.sh 2024.01-ums`), or use a pre-built image from a maintainer.
+  (UMS): [`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx)
+  (sha256 in [`images/SHA256SUMS`](images/SHA256SUMS)). It is checked into this
+  tutorial alongside the photos, so you do not need to build it. To rebuild it
+  yourself: [../../sources/u-boot/README.md](../../sources/u-boot/README.md)
+  (`./build.sh 2024.01-ums`).
 - The `imx_usb` tool: `sudo apt-get install imx-usb-loader` (or build it from
   [github.com/boundarydevices/imx_usb](https://github.com/boundarydevices/imx_usb)).
 
@@ -139,9 +141,12 @@ USB before you begin.
 
 ## Step 4 — Load the rescue bootloader (eMMC becomes a USB drive)
 
-From the folder that contains the image:
+From the folder that contains the image (grab
+[`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx) from this
+tutorial if you have not downloaded it):
 
 ```sh
+sha256sum -c SHA256SUMS   # optional: verify against images/SHA256SUMS
 sudo imx_usb u-boot-2024.01-ums.imx
 ```
 

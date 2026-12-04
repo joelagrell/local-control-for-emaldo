@@ -65,13 +65,16 @@ The module has, along one edge:
   on the unit carry the "immutable" attribute and only Linux's `chattr` can
   clear it.
 - Our `lce` program, built for the battery. You build it once on any Linux
-  machine (see [app/deploy/deploy.sh](../../app/deploy/deploy.sh)) or use a
-  pre-built `local-control-for-emaldo` ARMv7 binary a maintainer gives you.
+  machine (see [app/deploy/deploy.sh](../../app/deploy/deploy.sh)) or download
+  the pre-built ARMv7 bundle from the
+  [GitHub Releases](https://github.com/johanneswilm/local-control-for-emaldo/releases)
+  page.
 - The battery's **LAN address** (for logging in over SSH once access is set up)
   and a network cable, or the unit's Wi-Fi.
 
 The **USB method** additionally needs the rescue bootloader image
-(`u-boot-2024.01-ums.imx`, built per [USB.md](USB.md)); the **Wi-Fi method**
+([`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx), checked into
+this tutorial, built per [USB.md](USB.md)); the **Wi-Fi method**
 additionally needs the unit's cloud credentials and a jump host you control.
 
 ## The shared finish line

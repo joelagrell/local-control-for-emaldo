@@ -1,4 +1,12 @@
-03ba7f83ed7742e482071f5c51e032f691312a68a7c266b6a860cc0db34c5fbe  u-boot-2024.01-ums.imx
+# sha256 of the built SDP/UMS starter images.
+#
+# Reproducible since the build pins SOURCE_DATE_EPOCH/KBUILD_BUILD_TIMESTAMP
+# (see build.sh), so `./build.sh 2024.01-ums` yields the hash below every time.
+# The pre-reproducibility image (built with a live timestamp) was
+#   03ba7f83ed7742e482071f5c51e032f691312a68a7c266b6a860cc0db34c5fbe
+# it is the same code, only the embedded build date differed.
+
+e0a9140f460061d81aa1db5d39421e82d0c77a7c39c1df2c0f7673a57f83eb3c  u-boot-2024.01-ums.imx
 2953a3b01cc23d8faed98618646a0d5cee1509c91dca7fb2f07f603cc8ca1d06  u-boot-2021.04-evk-vendordcd.imx
 99d901b04fa0b72d04fc07c2fd09554a6a3f2f6b813a1e007d178fa1d0fdd4c8  u-boot-2021.04-evk-upstreamdcd.imx
 cf71896333474942ed988d5a970bce83a00c2aa86b3a7e1364910fefc6f2f692  probe/probe-detach-vendor-dcd.imx

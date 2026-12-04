@@ -26,9 +26,10 @@ page turns that access into the end state:
   ```
 
   where `emaldo-battery` is an SSH alias for the unit (host, `Port 59282`,
-  `User root`, your key). If you have no build machine, use a pre-built
-  `local-control-for-emaldo` ARMv7 binary from a maintainer and `scp` it to
-  `/root/emaldo-local/lce.new`.
+  `User root`, your key). If you have no build machine, download the pre-built ARMv7 bundle
+  (`local-control-for-emaldo-armv7.tar.gz`, the `lce` binary) from the
+  [GitHub Releases](https://github.com/johanneswilm/local-control-for-emaldo/releases)
+  page and `scp` `lce` to `/root/emaldo-local/lce.new`.
 
 ## Step 1 — Install and prove your own SSH key
 

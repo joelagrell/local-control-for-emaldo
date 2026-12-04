@@ -24,8 +24,16 @@ U-Boot tree itself is not tracked; `build.sh` recreates it from upstream.
     ./build.sh 2021.04-vendordcd     # the one that works on this board
     ./build.sh 2024.01-ums           # 2024.01 + the CDC-ACM console
 
-Cross toolchain: `gcc-arm-linux-gnueabihf`; the host tools need 32-bit
-multilib (`gcc-multilib`, `lib32z1-dev`) or they fail to link.
+Cross toolchain: `gcc-arm-linux-gnueabihf`. The **2021.04** host tools need
+32-bit multilib (`gcc-multilib`, `lib32z1-dev`) or they fail to link. The
+**2024.01** tools build against the host OpenSSL; the local patch carries an
+OpenSSL 4 ENGINE-stub fix so they link on a modern host (`rsa-sign.c` no longer
+needs the ENGINE API that OpenSSL ≥ 3 removed).
+
+The build pins `SOURCE_DATE_EPOCH` / `KBUILD_BUILD_TIMESTAMP` so a rebuild is
+byte-for-byte reproducible; `hashes.txt` records the resulting sha256 (plus the
+older, timestamped image hash for reference). The 2024.01-ums image is also
+checked into the takeover tutorial as `docs/takeover/images/u-boot-2024.01-ums.imx`.
 
 ## Why the vendor DCD matters
 
@@ -46,6 +54,7 @@ and restore. The U-Boot console over the same USB-C port is on
 
 ## Not here
 
-The full U-Boot git tree, its 214 MB build output, and any image larger than
-the patch/configs above. All are reproducible with `build.sh`; the sha256 list
-proves the result.
+The full U-Boot git tree and its 214 MB build output. Everything is
+reproducible with `build.sh`; the sha256 list proves the result. (The ready-to-use
+2024.01-ums image is shipped for end users in the takeover tutorial at
+`docs/takeover/images/u-boot-2024.01-ums.imx`, not here.)

@@ -41,17 +41,28 @@ fi
 
 cd "$WORK"
 git checkout -- . 2>/dev/null || true
+# Clean any files the patch adds so a re-run over the same workdir applies it
+# again instead of failing with "already exists".
 if [ -n "$EXTRA" ]; then
-  git apply --check "$EXTRA" 2>/dev/null && git apply "$EXTRA" || true
+  git clean -fdq -- arch/arm/dts/imx6ull-14x14-emaldo.dts \
+    board/freescale/mx6ullevk/imximage-vendor-dcd.cfg \
+    configs/mx6ull_14x14_evk_acm_defconfig 2>/dev/null || true
+  git apply "$EXTRA"   # required for this variant; fail loudly if it does not apply
 fi
 
 # The defconfig is the authoritative variant selector; the .config files are
 # recorded for diffing when a defconfig alone does not reproduce an image.
-DEFCONFIG=$HERE/$VARIANT_defconfig
-[ -f "$DEFCONFIG" ] || DEFCONFIG=$HERE/$VARIANT-ums_defconfig
-cp "$DEFCONFIG" "configs/emaldo_$VARIANT_defconfig"
+DEFCONFIG=$HERE/${VARIANT}_defconfig
+[ -f "$DEFCONFIG" ] || DEFCONFIG=$HERE/${VARIANT}-ums_defconfig
+cp "$DEFCONFIG" "configs/emaldo_${VARIANT}_defconfig"
 
-make CROSS_COMPILE=arm-linux-gnueabihf- "emaldo_$VARIANT_defconfig"
+# Pin the embedded timestamp so rebuilds are byte-for-byte reproducible (the
+# hash is then stable and safe to compare against hashes.txt).
+: "${SOURCE_DATE_EPOCH:=1735000000}"
+: "${KBUILD_BUILD_TIMESTAMP:=2026-01-01 00:00:00}"
+export SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP
+
+make CROSS_COMPILE=arm-linux-gnueabihf- "emaldo_${VARIANT}_defconfig"
 make CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)"
 
 OUT="$HERE/u-boot-$VARIANT.imx"
