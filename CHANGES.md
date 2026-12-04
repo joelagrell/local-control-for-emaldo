@@ -2,6 +2,30 @@
 
 Dated entries, newest first.
 
+## Unreleased — planner features (no external price/tariff APIs)
+
+Implements the offline planner features inspired by Martin Olesen's DP
+optimizer. External integrations (Energi Data Service tariffs) are not
+included yet; all tariff inputs are manual/static presets.
+
+- **DP planner** (`src/dp.rs`): cost-optimal planner over the horizon
+  (dynamic programming over pack-energy state), selected with
+  `[optimizer] planner = "dp"`; greedy stays the default and the fallback.
+- **Buy/sell price model** (`src/tariff.rs`): import price = spot + markup +
+  VAT, export price = spot − fee (floored); DK/SE/FI static presets. Off by
+  default (import == export == spot).
+- **Learned load forecast** (`src/loadforecast.rs`): weekday/quarter median
+  profile from `history.jsonl`, used by the DP planner.
+- **EV-charge handling**: `optimizer.ev_no_discharge` (default on) stops the
+  battery discharging while the car charges.
+- **Battery-to-grid sale**: `optimizer.sell_from_battery` (default off).
+- **Wear cost**: `optimizer.wear_eur_per_kwh`, so the DP does not cycle the
+  pack for tiny spreads.
+- **Backtest**: `GET /api/v1/backtest` replays history through no-battery /
+  greedy / DP and reports cost and savings.
+- **Learned solar model** (`src/solarcal.rs`): calibrates the physics PV
+  forecast against measured PV in the history.
+
 ## v0.6.0 — 2026-12-04
 
 **Renamed: "emaldo-local" is now "Local control for Emaldo".** The old name

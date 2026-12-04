@@ -48,6 +48,11 @@ pub trait PolicySource: Send + Sync {
         let _ = now;
         false
     }
+    /// Directory holding `history.jsonl`, for the learned load forecast.
+    /// Sources without a history directory return None (no forecast).
+    fn history_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub struct Engine {
@@ -209,7 +214,23 @@ impl Engine {
                 let plan = match &plan_cache {
                     Some((k, p)) if *k == key => p.clone(),
                     _ => {
-                        let (_, _, p) = compute_optimized(&cfg, &st);
+                        // Learned load profile and PV calibration for the DP
+                        // planner, rebuilt only when the plan itself recomputes
+                        // (not per tick).
+                        let forecast = self
+                            .src
+                            .history_dir()
+                            .map(|d| crate::loadforecast::from_dir(&d));
+                        let solar_cal = self
+                            .src
+                            .history_dir()
+                            .map(|d| crate::solarcal::learn_dir(&d));
+                        let (_, _, p) = compute_optimized_with_load(
+                            &cfg,
+                            &st,
+                            forecast.as_ref(),
+                            solar_cal.as_ref(),
+                        );
                         plan_cache = Some((key, p.clone()));
                         p
                     }
@@ -642,6 +663,18 @@ pub fn compute_optimized(
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> (i32, String, crate::optimizer::Plan) {
+    compute_optimized_with_load(policy, st, None, None)
+}
+
+/// Like `compute_optimized` but with optional learned inputs for the DP
+/// planner: a house-load forecast and a PV forecast calibration (greedy
+/// ignores both — it uses the current load and the raw PV forecast).
+pub fn compute_optimized_with_load(
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    forecast: Option<&crate::loadforecast::LoadForecast>,
+    solar_cal: Option<&crate::solarcal::SolarCalibration>,
+) -> (i32, String, crate::optimizer::Plan) {
     let o = &policy.optimizer;
     let now = crate::telemetry::now_unix() as i64;
     // A balancing window raises the cap to 100% so the BMS balances at the
@@ -649,11 +682,27 @@ pub fn compute_optimized(
     // gluing a token charge onto the current slot.
     let (balancing, _) =
         full_charge_window(o.full_charge_interval_days, o.full_charge_last, now, st.battery.soc_percent);
+    // The planner reasons over the price the house actually pays to import a
+    // kWh (spot + tariff + VAT) when the tariff model is enabled; otherwise
+    // this is the raw spot. Export pricing is handled where sales are planned.
     let prices: Vec<(i64, f64)> = st
         .prices
         .next_slots
         .iter()
-        .map(|s| (s.start as i64, s.eur_kwh))
+        .map(|s| (s.start as i64, o.tariff.import_price(s.eur_kwh)))
+        .collect();
+    // Import/export triples for the DP planner.
+    let price_triples: Vec<(i64, f64, f64)> = st
+        .prices
+        .next_slots
+        .iter()
+        .map(|s| {
+            (
+                s.start as i64,
+                o.tariff.import_price(s.eur_kwh),
+                o.tariff.export_price(s.eur_kwh),
+            )
+        })
         .collect();
     let pv: Vec<(i64, f64)> = st
         .solar
@@ -666,6 +715,8 @@ pub fn compute_optimized(
                 Some(_) => 0.0,
                 None => s.power_w,
             };
+            // Learned correction of the raw physics forecast, when available.
+            let w = solar_cal.map(|c| c.apply(s.start as i64, w)).unwrap_or(w);
             (s.start as i64, w)
         })
         .collect();
@@ -688,6 +739,80 @@ pub fn compute_optimized(
         .map(|(s, _)| *s)
         .filter(|s| schedule_slot(policy, *s) == Some(0x00))
         .collect();
+    let floor_percent = policy
+        .reserve_percent
+        .max(policy.absolute_min_percent - o.reserve_margin_percent);
+    let max_soc_percent = if balancing { 100.0 } else { o.max_soc_percent };
+    let charge_limit_w = if policy.charge_limit_w > 0 {
+        policy.charge_limit_w as f64
+    } else {
+        3000.0
+    };
+    let discharge_limit_w = if policy.discharge_limit_w > 0 {
+        policy.discharge_limit_w as f64
+    } else {
+        3000.0
+    };
+    let self_consumption_w = if o.self_consumption_w > 0.0 {
+        o.self_consumption_w
+    } else {
+        st.policy.self_consumption_w
+    };
+    let estimated_from = st
+        .prices
+        .next_slots
+        .iter()
+        .find(|s| s.estimated)
+        .map(|s| s.start as i64);
+
+    // DP planner when selected; any failure falls back to greedy, which is
+    // always safe to run.
+    if o.planner.eq_ignore_ascii_case("dp") {
+        let load_series: Vec<(i64, f64)> = match forecast {
+            // Only trust a forecast that actually learned something from the
+            // history; otherwise the DP falls back to the current load.
+            Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s))).collect(),
+            _ => Vec::new(),
+        };
+        // The car's charge draw is only known live, so only the current slot
+        // is marked when it is drawing a meaningful EV load.
+        let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
+            vec![now - now.rem_euclid(900)]
+        } else {
+            Vec::new()
+        };
+        let dp_in = crate::dp::Inputs {
+            prices: &price_triples,
+            pv: &pv,
+            load: &load_series,
+            load_w,
+            soc: st.battery.soc_percent,
+            capacity_wh,
+            reserve_percent: floor_percent,
+            reserve_margin_percent: o.reserve_margin_percent,
+            max_soc_percent,
+            charge_limit_w,
+            discharge_limit_w,
+            round_trip_eff: o.round_trip_eff,
+            min_spread: o.min_spread_eur_kwh,
+            wear_eur_per_kwh: o.wear_eur_per_kwh,
+            self_consumption_w,
+            forced_idle: &forced_idle,
+            ev_slots: &ev_slots,
+            sell_from_battery: o.sell_from_battery,
+            estimated_from,
+            now,
+            slot_secs: 900,
+        };
+        if let Some(plan) = crate::dp::plan(&dp_in) {
+            let mut w = plan.now_power_w;
+            if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
+                w = 0;
+            }
+            return (w, plan.reason.clone(), plan);
+        }
+    }
+
     let inputs = crate::optimizer::Inputs {
         prices: &prices,
         pv: &pv,

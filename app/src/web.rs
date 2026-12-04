@@ -349,6 +349,38 @@ impl WebServer {
                 let samples = crate::history::load(&self.history_dir());
                 let _ = respond_json(stream, 200, &serde_json::json!({ "samples": samples }));
             }
+            ("GET", "/api/v1/backtest") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                // Replay the recorded history through no-battery / greedy / DP
+                // and compare costs. Read-only; uses the current policy.
+                let cfg = self.cfg.get();
+                let report = crate::backtest::run_dir(&self.history_dir(), &cfg.policy);
+                let res = |r: &crate::backtest::Result| {
+                    serde_json::json!({
+                        "name": r.name,
+                        "cost_eur": r.cost_eur,
+                        "cost_per_day": r.cost_per_day,
+                        "import_kwh": r.import_kwh,
+                        "export_kwh": r.export_kwh,
+                        "throughput_kwh": r.throughput_kwh,
+                        "slots": r.slots,
+                    })
+                };
+                let _ = respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "no_battery": res(&report.no_battery),
+                        "greedy": res(&report.greedy),
+                        "dp": res(&report.dp),
+                        "greedy_saving_eur": report.greedy_saving_eur,
+                        "dp_saving_eur": report.dp_saving_eur,
+                        "dp_vs_greedy_eur": report.dp_vs_greedy_eur,
+                    }),
+                );
+            }
             ("POST", "/api/v1/role") => {
                 // Hand the box to the other role, the same one-command switch
                 // the bridge exposes: enable the target unit (Conflicts=

@@ -404,6 +404,9 @@ impl crate::policy::PolicySource for Store<Config> {
     fn control(&self) -> crate::config::ControlConfig {
         self.value.read().unwrap().control.clone()
     }
+    fn history_dir(&self) -> Option<std::path::PathBuf> {
+        self.path.parent().map(|p| p.to_path_buf())
+    }
 }
 
 /// Cloning a store shares the value: the main loop and the bridge see one

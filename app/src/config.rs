@@ -373,6 +373,34 @@ pub struct OptimizerConfig {
     /// stamps it so the first balance runs one interval later.
     #[serde(default)]
     pub full_charge_last: i64,
+    /// Planner to use in optimize mode: "greedy" (default, heuristic) or
+    /// "dp" (dynamic programming, cost-optimal over the horizon). Greedy is
+    /// always the fallback when the DP planner cannot produce a plan.
+    #[serde(default = "default_planner")]
+    pub planner: String,
+    /// Buy/sell price model: import markup, VAT and export fee/floor layered
+    /// on the spot price. Off by default (import == export == spot).
+    #[serde(default)]
+    pub tariff: crate::tariff::TariffConfig,
+    /// Do not discharge the battery while the car is charging: the car's pack
+    /// is far bigger than the house battery, so powering it from the house pack
+    /// would only drain it. Default on (Martin's standard). The planner still
+    /// charges from surplus PV in EV slots.
+    #[serde(default = "default_true")]
+    pub ev_no_discharge: bool,
+    /// Allow battery-to-grid export for profit (simplest form: a switch).
+    /// Off by default: discharge serves the house only.
+    #[serde(default)]
+    pub sell_from_battery: bool,
+    /// Wear cost per kWh of battery throughput (EUR/kWh), so the DP planner
+    /// does not cycle the pack for amounts too small to beat degradation.
+    /// 0 = ignore wear.
+    #[serde(default)]
+    pub wear_eur_per_kwh: f64,
+}
+
+fn default_planner() -> String {
+    "greedy".into()
 }
 
 impl Default for OptimizerConfig {
@@ -387,6 +415,11 @@ impl Default for OptimizerConfig {
             self_consumption_w: 0.0,
             full_charge_interval_days: default_full_charge_interval(),
             full_charge_last: 0,
+            planner: default_planner(),
+            tariff: crate::tariff::TariffConfig::default(),
+            ev_no_discharge: true,
+            sell_from_battery: false,
+            wear_eur_per_kwh: 0.0,
         }
     }
 }
@@ -1282,6 +1315,9 @@ impl crate::policy::PolicySource for Store {
     fn control(&self) -> ControlConfig {
         self.inner.read().unwrap().control.clone()
     }
+    fn history_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.dir())
+    }
     fn expire_override(&self, now: u64) -> bool {
         let mut cfg = self.get();
         if cfg.policy.override_slots.is_empty()
@@ -1527,6 +1563,15 @@ mod shared_doc_tests {
         // register path to the vendor app.
         assert!(ControlConfig::default().writes_enabled);
         assert!(!crate::bridge::config::Config::default().control.writes_enabled);
+    }
+
+    #[test]
+    fn optimizer_planner_defaults_to_greedy_and_parses_dp() {
+        assert_eq!(OptimizerConfig::default().planner, "greedy");
+        let o: OptimizerConfig = serde_json::from_value(serde_json::json!({"planner": "dp"})).unwrap();
+        assert_eq!(o.planner, "dp");
+        let o: OptimizerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(o.planner, "greedy");
     }
 
     #[test]

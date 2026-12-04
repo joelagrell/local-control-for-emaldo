@@ -14,6 +14,7 @@
 
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
+mod backtest;
 mod bridge;
 mod bus;
 mod can;
@@ -24,10 +25,12 @@ mod control;
 mod discovery;
 mod display;
 mod dns;
+mod dp;
 mod font;
 mod mcu;
 mod meter;
 mod history;
+mod loadforecast;
 mod mcu_proto;
 mod modbus;
 mod mqtt;
@@ -36,6 +39,7 @@ mod panel;
 mod poll;
 mod prices;
 mod solar;
+mod solarcal;
 mod timectl;
 mod policy;
 #[cfg(test)]
@@ -45,6 +49,7 @@ mod rs485;
 mod serial;
 mod sim;
 mod sleep;
+mod tariff;
 mod telemetry;
 mod tls;
 mod util;
