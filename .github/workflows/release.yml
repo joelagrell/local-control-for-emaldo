@@ -68,20 +68,21 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          out="dist/${{ matrix.name }}"
+          out="bundle-${{ matrix.name }}"
           mkdir -p "$out"
           cp "app/target/${{ matrix.target }}/release/local-control-for-emaldo" "$out/lce"
           cp app/deploy/install.sh app/deploy/uninstall.sh \
              app/deploy/lce.service app/deploy/lce-driver.service "$out/"
           ( cd "$out" && sha256sum lce > SHA256SUMS )
-          tar -C dist -czf "local-control-for-emaldo-${{ matrix.name }}.tar.gz" "${{ matrix.name }}"
-          ls -l dist
+          tar -czf "local-control-for-emaldo-${{ matrix.name }}.tar.gz" "$out"
+          ls -l local-control-for-emaldo-${{ matrix.name }}.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.name }}
-          path: dist/local-control-for-emaldo-${{ matrix.name }}.tar.gz
+          path: ${{ github.workspace }}/local-control-for-emaldo-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
 
   release:
     name: publish release
@@ -90,12 +91,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: bundle-*
           path: dist
           merge-multiple: true
+
+      - name: List artifacts
+        run: ls -R dist
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.tar.gz
+          files: |
+            dist/**/*.tar.gz
+            dist/*.tar.gz
           generate_release_notes: true
           fail_on_unmatched_files: true
