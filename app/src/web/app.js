@@ -136,6 +136,11 @@ function show(which) {
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
   $("nav").hidden = which === "setup" || which === "login";
   $("mode").hidden = which === "setup" || which === "login";
+  // The footer (and its sign-out link) only belongs on the authenticated app,
+  // not on the first-run setup or login cards.
+  const appPane = which !== "setup" && which !== "login";
+  const f = $("sitefoot");
+  if (f) f.hidden = !appPane;
 }
 
 function applyRolePanes() {

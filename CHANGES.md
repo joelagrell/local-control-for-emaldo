@@ -2,6 +2,13 @@
 
 Dated entries, newest first.
 
+## v0.7.2 — 2026-12-04
+
+- **Footer UI fixes**: the "sign out" link (and the whole footer) is now hidden
+  until you are actually signed in — it no longer appears on the first-run
+  setup or login cards. The footer is also centered like the header and main
+  content instead of sticking to the left edge.
+
 ## v0.7.1 — 2026-12-04
 
 Country-gating, rate limiting, UI, docs and a tagged-release workflow for the

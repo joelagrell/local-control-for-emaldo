@@ -136,6 +136,7 @@ button { background:var(--acc); color:#04140f; border:0; border-radius:8px; padd
 button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
 header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; max-width:860px; margin:0 auto; padding:16px 16px 0; }
+footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:center; line-height:1.5; }
 header nav { display:flex; gap:6px; flex-wrap:wrap; }
 header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
 header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
@@ -589,7 +590,7 @@ body:not(.adv) [data-adv] { display:none !important; }
 </section>
 </main>
 
-<footer class="muted small"><span id="foot"></span> <button id="logout" class="link">sign out</button><br>
+<footer id="sitefoot" class="muted small" hidden><span id="foot"></span> <button id="logout" class="link">sign out</button><br>
 Unofficial community project — not endorsed by or affiliated with Emaldo. Emaldo is a registered trademark of Dinsafer Innovation Co., Ltd.</footer>
 <script src="/app.js"></script>
 </body>
