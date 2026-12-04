@@ -2,6 +2,28 @@
 
 Dated entries, newest first.
 
+## v0.5.6 — 2026-12-04
+
+Optimizer: price-prioritised discharge and an estimated tomorrow.
+
+- Sale blocks are funded in descending price order, not chronologically:
+  when the energy budget is scarce, the day's best prices win it instead
+  of the first block that clears the bar. Blocks are ranked by mean price
+  (one marginal tail slot sitting on the discharge bar used to demote a
+  whole evening peak below a cheaper morning), the budget is global so an
+  earlier cheap block cannot double-spend what a later pricier block
+  reserved, and within a block the best-priced slots are served first.
+  A chronological replay at each slot's own time keeps every booking
+  inside the cap/floor, and a lower-priced block can still be funded by
+  cheap charge slots before it.
+- While Nord Pool has not yet published tomorrow's day-ahead prices
+  (usually around midday), the plan horizon is extended with today's
+  price curve shifted +24 h, flagged `estimated` — so tonight's cheap
+  slots already get charging booked against tomorrow's expected peak.
+  Estimated slots are marked in the plan JSON (`estimated: true`) and
+  drawn dashed/tinted in the web chart with a note that they are not
+  confirmed prices; the chart also gained a date marker at midnight.
+
 ## v0.5.5 — 2026-12-04
 
 Safe external control over MQTT (GitHub issue #4, from the SpotNav

@@ -723,6 +723,12 @@ pub fn compute_optimized(
         // are enforced live per tick instead — they depend on the SOC at
         // the time, which the plan cannot know).
         forced_idle: &forced_idle,
+        estimated_from: st
+            .prices
+            .next_slots
+            .iter()
+            .find(|s| s.estimated)
+            .map(|s| s.start as i64),
         sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
         now,
         slot_secs: 900,
@@ -1090,6 +1096,7 @@ mod opt_tests {
                 start: (now + i * 900) as u64,
                 local_hhmm: String::new(),
                 eur_kwh: if i < 32 { 0.10 } else if i < 64 { 0.35 } else { 0.12 },
+                estimated: false,
             })
             .collect();
         s

@@ -709,6 +709,7 @@ fn main() {
             min_spread: o.min_spread_eur_kwh,
             self_consumption_w: o.self_consumption_w,
             forced_idle: &[],
+            estimated_from: None,
             sleep_min_slots: if c.policy.sleep.enabled { c.policy.sleep.min_slots } else { 0 },
             now: timectl::now_unix(),
             slot_secs: 900,

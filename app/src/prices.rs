@@ -398,19 +398,46 @@ pub fn start(
         .expect("spawn prices refresher");
 }
 
+/// Synthetic "tomorrow": today's slots shifted +24 h. Used while the
+/// day-ahead auction for tomorrow is still unpublished (Nordpool posts it
+/// around midday) so the optimizer can already place tonight's charging
+/// against tomorrow's expected price shape. +86400 maps local wall time an
+/// hour off on DST switch days — acceptable for an estimate.
+fn estimated_tomorrow(p: &Prices, offset: i64) -> Vec<Slot> {
+    p.slots
+        .iter()
+        .filter(|s| timectl::date_string(s.start, offset) == p.today)
+        .map(|s| Slot {
+            start: s.start + 86400,
+            eur_mwh: s.eur_mwh,
+        })
+        .collect()
+}
+
 fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
     let now = timectl::now_unix();
-    let next: Vec<crate::telemetry::PriceSlot> = p
+    let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
+    let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
+        start: s.start as u64,
+        local_hhmm: timectl::local_hhmm(s.start, offset),
+        eur_kwh: s.eur_kwh(),
+        estimated,
+    };
+    let mut next: Vec<crate::telemetry::PriceSlot> = p
         .slots
         .iter()
-        .filter(|s| s.start + 900 > now && s.start <= now + 48 * 3600)
+        .filter(|s| in_window(s.start))
         .take(192)
-        .map(|s| crate::telemetry::PriceSlot {
-            start: s.start as u64,
-            local_hhmm: timectl::local_hhmm(s.start, offset),
-            eur_kwh: s.eur_kwh(),
-        })
+        .map(|s| to_slot(s, false))
         .collect();
+    if p.tomorrow.is_none() {
+        next.extend(
+            estimated_tomorrow(p, offset)
+                .iter()
+                .filter(|s| in_window(s.start))
+                .map(|s| to_slot(s, true)),
+        );
+    }
     telem.update(|st| {
         st.prices = crate::telemetry::PricesState {
             enabled: true,
@@ -455,6 +482,35 @@ mod tests {
         assert!(dir.join("prices-SE4-2026-11-25.json").exists());   // today → kept
         assert!(dir.join("prices-SE4-latest.json").exists());       // never pruned
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estimated_tomorrow_mirrors_today() {
+        let now = crate::timectl::now_unix();
+        let today = crate::timectl::date_string(now, 3600);
+        let slots: Vec<Slot> = (0..48)
+            .map(|i| Slot {
+                start: now - 24 * 3600 + i * 3600,
+                eur_mwh: 100.0 + i as f64,
+            })
+            .collect();
+        let p = Prices {
+            today: today.clone(),
+            slots,
+            ..Default::default()
+        };
+        let est = estimated_tomorrow(&p, 3600);
+        let todays: Vec<&Slot> = p
+            .slots
+            .iter()
+            .filter(|s| crate::timectl::date_string(s.start, 3600) == today)
+            .collect();
+        assert!(!est.is_empty());
+        assert_eq!(est.len(), todays.len());
+        for (e, t) in est.iter().zip(todays.iter()) {
+            assert_eq!(e.start, t.start + 86400);
+            assert_eq!(e.eur_mwh, t.eur_mwh);
+        }
     }
 
     #[test]

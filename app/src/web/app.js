@@ -565,8 +565,20 @@ function renderPlanner(st) {
   });
   const pvPts = plan.map((s, i) => x(i).toFixed(1) + "," + yPv(s.pv_w || 0).toFixed(1)).join(" ");
   g += '<polygon points="' + padL + "," + (H - padB) + " " + pvPts + " " + (W - padL) + "," + (H - padB) + '" fill="var(--solar)" opacity="0.28"/>';
-  const pricePts = plan.map((s, i) => x(i).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
-  g += '<polyline points="' + pricePts + '" fill="none" stroke="var(--grid)" stroke-width="2" opacity="0.9"/>';
+  // Estimated slots (tomorrow extrapolated from today, day-ahead not yet
+  // published) get a dashed price line and a tinted backdrop so they cannot
+  // be mistaken for confirmed prices.
+  const estIdx = plan.findIndex((s) => s.estimated);
+  if (estIdx >= 0) {
+    g += '<rect x="' + (x(estIdx) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + (W - padL - x(estIdx) + bw / 2).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#ffffff" opacity="0.05"/>';
+  }
+  const confEnd = estIdx >= 0 ? estIdx : n;
+  const confPts = plan.slice(0, confEnd + (estIdx >= 0 ? 1 : 0)).map((s, i) => x(i).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
+  g += '<polyline points="' + confPts + '" fill="none" stroke="var(--grid)" stroke-width="2" opacity="0.9"/>';
+  if (estIdx >= 0) {
+    const estPts = plan.slice(estIdx).map((s, k) => x(estIdx + k).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
+    g += '<polyline points="' + estPts + '" fill="none" stroke="var(--grid)" stroke-width="2" stroke-dasharray="5 4" opacity="0.55"/>';
+  }
   const half = (H - padB - padT) * 0.22;
   plan.forEach((s, i) => {
     const p = s.power_w || 0;
@@ -576,8 +588,15 @@ function renderPlanner(st) {
     else g += '<rect x="' + (x(i) - bw * 0.4).toFixed(1) + '" y="' + powAreaMid + '" width="' + Math.max(1, bw * 0.8).toFixed(1) + '" height="' + h.toFixed(1) + '" fill="var(--load)" opacity="0.7"/>';
   });
   let lastH = -1;
+  let lastDay = new Date(plan[0].start * 1000).getDate();
   plan.forEach((s, i) => {
-    const h = new Date((s.start) * 1000).getHours();
+    const d = new Date(s.start * 1000);
+    const h = d.getHours();
+    if (d.getDate() !== lastDay) {
+      lastDay = d.getDate();
+      g += '<line x1="' + x(i) + '" y1="' + padT + '" x2="' + x(i) + '" y2="' + (H - padB) + '" stroke="#ffffff40" stroke-width="1"/>';
+      g += '<text x="' + (x(i) + 3) + '" y="' + (padT + 10) + '" fill="var(--mut)" font-size="9">' + d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) + (plan[i].estimated ? " (estimated)" : "") + "</text>";
+    }
     if (h % 6 === 0 && h !== lastH) {
       lastH = h;
       g += '<line x1="' + x(i) + '" y1="' + padT + '" x2="' + x(i) + '" y2="' + (H - padB) + '" stroke="#ffffff18" stroke-width="1"/>';
@@ -607,7 +626,8 @@ function renderPlanner(st) {
     });
   }
   svg.innerHTML = g;
-  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %";
+  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %"
+    + (estIdx >= 0 ? " · prices after midnight are ESTIMATED (today's curve repeated; day-ahead publishes around midday)" : "");
 }
 
 // ---------------------------------------------------------------- history

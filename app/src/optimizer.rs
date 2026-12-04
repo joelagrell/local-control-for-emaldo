@@ -13,12 +13,14 @@
 //   2. Reserve floor = reserve% + margin; cap = max_soc%.
 //   3. Sale blocks: contiguous runs of slots whose price clearly beats
 //      buying (>= the median/replacement-cost bar and above the cheap
-//      bar). Each block's demand is covered by the CHEAPEST charge slots
-//      before it (PV-surplus slots first — they are free), so a capped
-//      battery fills in the genuinely cheap window rather than the first
-//      mediocre one, and discharges are funded by planned charges, not
-//      just the current SOC — a cheap night buys tomorrow's peak even
-//      when the battery starts empty.
+//      bar). Blocks are funded in DESCENDING price order, so when the
+//      energy budget is scarce the day's best prices win it, not the
+//      first block that clears the bar. Each block's demand is covered
+//      by the CHEAPEST charge slots before it (PV-surplus slots first —
+//      they are free), so a capped battery fills in the genuinely cheap
+//      window rather than the first mediocre one, and discharges are
+//      funded by planned charges, not just the current SOC — a cheap
+//      night buys tomorrow's peak even when the battery starts empty.
 //   4. A chronological walk applies the assignments with a projected pack
 //      energy (the bleed drains every slot, conservatively), adds
 //      PV-surplus charging and a half-room cheap top-up after the last
@@ -63,6 +65,10 @@ pub struct PlanSlot {
     pub intent: Intent,
     /// Planned battery power for the slot, W (+ = charge).
     pub power_w: f64,
+    /// Price is an estimate (tomorrow extrapolated from today), not a
+    /// published day-ahead price.
+    #[serde(default)]
+    pub estimated: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -102,6 +108,10 @@ pub struct Inputs<'a> {
     /// planner must not charge, discharge or hold there — those windows
     /// belong to the user's fixed schedule, not to price arbitrage.
     pub forced_idle: &'a [i64],
+    /// Slots at/after this start carry estimated prices (tomorrow
+    /// extrapolated from today because the day-ahead auction is not yet
+    /// published). They are planned normally but flagged in the output.
+    pub estimated_from: Option<i64>,
     /// Convert eligible idle/hold runs to sleep slots (inverters off) when
     /// at least this many consecutive slots qualify; 0 disables sleep
     /// planning entirely.
@@ -162,6 +172,7 @@ pub fn plan(inp: &Inputs) -> Plan {
             pv_w: pv_at(inp.pv, *s),
             intent: Intent::Idle,
             power_w: 0.0,
+            estimated: inp.estimated_from.is_some_and(|f| *s >= f),
         })
         .collect();
 
@@ -189,17 +200,38 @@ pub fn plan(inp: &Inputs) -> Plan {
     // one slot is never re-sold at the same price in the next (that would
     // just pay the round-trip loss).
     let sells = |s: &PlanSlot| s.price >= discharge_bar && s.price > cheap_bar && !surplus(s);
-    let mut proj_wh = soc_wh;
     let bleed_slot = bleed_w * slot_h;
     let n = slots.len();
 
-    // Sale blocks first: contiguous runs of sellable slots. Each block's
+    // Sale blocks first: contiguous runs of sellable slots, funded in
+    // DESCENDING price order so a scarce budget serves the day's best
+    // prices, not just the first block that clears the bar. Each block's
     // demand is covered by the CHEAPEST charge slots before it (PV surplus
     // first — free), so a capped battery fills at 0.16 in the night window
     // instead of 0.31 in the afternoon, and only as early as the cheapest
     // available slots allow.
     let mut assign = vec![0.0f64; n]; // planned charge W per slot
     let mut sale_p = vec![0.0f64; n]; // planned discharge W per slot
+
+    // Projected pack energy at slot `end` (exclusive), replaying everything
+    // booked so far in time order: charges clamp at the cap, discharges at
+    // empty, and the bleed drains every slot (conservative — the hold/sleep
+    // passes refund it later, which only grows the real budget).
+    let replay = |end: usize, assign: &[f64], sale_p: &[f64]| -> f64 {
+        let mut w = soc_wh;
+        for m in 0..end {
+            w = (w - bleed_slot).max(0.0);
+            if assign[m] > 0.0 {
+                w = (w + assign[m] * slot_h).min(cap_wh_full);
+            }
+            if sale_p[m] > 0.0 {
+                w = (w - sale_p[m] * slot_h).max(0.0);
+            }
+        }
+        w
+    };
+
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < n {
         if !(sells(&slots[i]) && !forced(slots[i].start)) {
@@ -210,10 +242,43 @@ pub fn plan(inp: &Inputs) -> Plan {
         while j < n && sells(&slots[j]) && !forced(slots[j].start) {
             j += 1;
         }
+        blocks.push((i, j));
+        i = j;
+    }
+    let block_min = |&(i, j): &(usize, usize)| {
+        (i..j).map(|k| slots[k].price).fold(f64::MAX, f64::min)
+    };
+    let block_mean = |&(i, j): &(usize, usize)| {
+        (i..j).map(|k| slots[k].price).sum::<f64>() / (j - i) as f64
+    };
+    // Highest-valued block first; ties stay chronological. Ranked by MEAN
+    // price: one marginal slot at a block's tail (e.g. the median slot that
+    // defines the bar) must not demote a run of otherwise-top prices below
+    // a uniformly cheaper block. (max_buy below still uses the min, so
+    // charge funding stays conservative.)
+    blocks.sort_by(|a, b| {
+        block_mean(b)
+            .partial_cmp(&block_mean(a))
+            .unwrap()
+            .then(a.0.cmp(&b.0))
+    });
+
+    // Energy above the floor not yet spent on any block. Kept global (not
+    // per-block) because blocks are funded out of time order: without it a
+    // cheap early block processed late would double-spend energy a pricier
+    // later block already reserved, and the chronological final walk would
+    // then starve the pricier block.
+    let mut budget_wh = (soc_wh - floor_wh).max(0.0);
+    for &(i, j) in &blocks {
         let demand: f64 = (j - i) as f64 * inp.discharge_limit_w * slot_h;
-        let block_min = (i..j).map(|k| slots[k].price).fold(f64::MAX, f64::min);
         // Charge only where buying clearly beats this block's worst sale.
-        let max_buy = (block_min - inp.min_spread) * eta;
+        let max_buy = (block_min(&(i, j)) - inp.min_spread) * eta;
+        // What this block may draw on: energy physically present at its
+        // start (replay) that no higher-priced block has reserved (budget).
+        let avail = (replay(i, &assign, &sale_p) - floor_wh)
+            .max(0.0)
+            .min(budget_wh);
+        let mut need = (demand - avail).max(0.0);
         let mut cands: Vec<usize> = (0..i)
             .filter(|&k| {
                 assign[k] == 0.0
@@ -228,7 +293,6 @@ pub fn plan(inp: &Inputs) -> Plan {
             sa.cmp(&sb).then(slots[*a].price.partial_cmp(&slots[*b].price).unwrap())
         });
         let mut added = 0.0f64;
-        let mut need = (demand - (proj_wh - floor_wh).max(0.0)).max(0.0);
         for k in cands {
             if need <= 1.0 {
                 break;
@@ -249,16 +313,7 @@ pub fn plan(inp: &Inputs) -> Plan {
             // walk's cap clamp then dumps the token remainder into the
             // earliest assigned slot — gluing a phantom "charge" onto the
             // current slot on every replan and starving the sleep plan.
-            let mut w = soc_wh;
-            for (m, a) in assign.iter().enumerate().take(k + 1) {
-                if *a > 0.0 {
-                    w = (w + a * slot_h).min(cap_wh_full);
-                }
-                if sale_p[m] > 0.0 {
-                    w = (w - sale_p[m] * slot_h).max(0.0);
-                }
-            }
-            let room = (cap_wh_full - w).max(0.0);
+            let room = (cap_wh_full - replay(k + 1, &assign, &sale_p)).max(0.0);
             let p = inp.charge_limit_w.min(need / slot_h).min(room / slot_h);
             if p > 0.0 {
                 assign[k] = p;
@@ -266,23 +321,31 @@ pub fn plan(inp: &Inputs) -> Plan {
                 need -= p * slot_h;
             }
         }
-        // Discharge amounts within the block, in time order.
-        let mut avail = (proj_wh + added - floor_wh).max(0.0);
-        for sp in sale_p[i..j].iter_mut() {
+        budget_wh += added;
+        // Discharge amounts within the block, best price first (ties stay
+        // chronological), capped by both the energy present at the block
+        // and the unreserved budget.
+        let mut avail = (replay(i, &assign, &sale_p) - floor_wh)
+            .max(0.0)
+            .min(budget_wh);
+        let mut order: Vec<usize> = (i..j).collect();
+        order.sort_by(|&a, &b| {
+            slots[b]
+                .price
+                .partial_cmp(&slots[a].price)
+                .unwrap()
+                .then(a.cmp(&b))
+        });
+        let mut alloc = 0.0f64;
+        for k in order {
             let p = inp.discharge_limit_w.min(avail / slot_h);
             if p > 1.0 {
-                *sp = p;
+                sale_p[k] = p;
                 avail -= p * slot_h;
+                alloc += p * slot_h;
             }
         }
-        // Advance the projection across the block (charges are accounted
-        // lumped at the block start; they all land before it).
-        proj_wh += added;
-        for sp in &sale_p[i..j] {
-            proj_wh = (proj_wh - bleed_slot).max(0.0);
-            proj_wh = (proj_wh - sp * slot_h).max(0.0);
-        }
-        i = j;
+        budget_wh = (budget_wh - alloc).max(0.0);
     }
 
     // Final walk in time order: apply the assignments, add PV-surplus
@@ -300,7 +363,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         }
     }
     let mut topup_left = (cap_wh_full - soc_wh).max(0.0) * 0.5;
-    proj_wh = soc_wh; // the final walk re-derives the projection slot by slot
+    let mut proj_wh = soc_wh; // the final walk re-derives the projection slot by slot
     for k in 0..n {
         if k > 0 {
             proj_wh = (proj_wh - bleed_slot).max(0.0);
@@ -461,6 +524,7 @@ mod tests {
             min_spread: 0.03,
             self_consumption_w: 0.0,
             forced_idle: &[],
+            estimated_from: None,
             sleep_min_slots: 0,
             now,
             slot_secs: 900,
@@ -598,6 +662,128 @@ mod tests {
     }
 
     #[test]
+    fn scarce_budget_serves_the_priciest_block() {
+        // Live scenario (2026-12-04): full pack, a morning peak and a
+        // pricier evening peak, no cheap slots in between. Chronological
+        // funding spent the whole budget on the morning and left the
+        // evening peak — the day's best prices — sleeping. The budget must
+        // go to the pricier block first.
+        let now = 1_000_000;
+        let prices: &'static [(i64, f64)] = Box::leak(
+            (0..96)
+                .map(|i| {
+                    let p = match i {
+                        20..=35 => 0.60, // morning peak
+                        60..=75 => 0.75, // evening peak (best prices)
+                        _ => 0.55,       // flat, too dear to arbitrage the morning
+                    };
+                    (now + i as i64 * 900, p)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut inp = base(now);
+        inp.prices = prices;
+        inp.soc = 60.0; // 9 kWh of 15, 7.2 kWh above the 12% floor
+        let p = plan(&inp);
+        let discharged: Vec<f64> = p
+            .slots
+            .iter()
+            .filter(|s| s.intent == Intent::Discharge)
+            .map(|s| s.price)
+            .collect();
+        assert!(!discharged.is_empty(), "no discharge at all: {}", p.reason);
+        assert!(
+            discharged.iter().all(|&pr| pr >= 0.75),
+            "budget leaked to the cheaper block: {discharged:?} ({})",
+            p.reason
+        );
+    }
+
+    #[test]
+    fn lower_priced_block_is_still_funded_by_cheap_charges() {
+        // The pricier evening block reserves the whole starting budget;
+        // the cheaper morning block must then be funded by the cheap night
+        // slots before it, not starve.
+        let now = 1_000_000;
+        let prices: &'static [(i64, f64)] = Box::leak(
+            (0..96)
+                .map(|i| {
+                    let p = match i {
+                        0..=15 => 0.10,  // cheap night
+                        16..=31 => 0.60, // morning peak
+                        64..=79 => 0.75, // evening peak
+                        _ => 0.35,
+                    };
+                    (now + i as i64 * 900, p)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut inp = base(now);
+        inp.prices = prices;
+        inp.soc = 20.0; // only 1.2 kWh above the floor
+        let p = plan(&inp);
+        let evening = &p.slots[64..80];
+        assert!(
+            evening.iter().all(|s| s.intent == Intent::Discharge),
+            "evening peak not fully served: {}",
+            p.reason
+        );
+        assert!(
+            p.slots[16..32].iter().any(|s| s.intent == Intent::Discharge),
+            "morning block starved although cheap night slots could fund it: {}",
+            p.reason
+        );
+        // The morning discharge must be funded by night charges, and the
+        // trajectory must respect floor and cap throughout.
+        assert!(p.slots[..16].iter().any(|s| s.intent == Intent::Charge));
+        let t = trajectory(&p, inp.soc, inp.capacity_wh);
+        assert!(t.iter().all(|&x| (12.0 - 1e-6..=100.0 + 1e-6).contains(&x)), "{t:?}");
+    }
+
+    #[test]
+    fn estimated_slots_are_flagged() {
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.estimated_from = Some(now + 32 * 900);
+        let p = plan(&inp);
+        assert!(p.slots[..32].iter().all(|s| !s.estimated));
+        assert!(p.slots[32..].iter().all(|s| s.estimated));
+    }
+
+
+    /// Live repro (2026-12-04, SE4): full pack, a morning block and a
+    /// pricier evening block whose tail slot sits exactly ON the median
+    /// discharge bar. Ranking blocks by their minimum let that one marginal
+    /// slot demote the whole evening run below the morning, so the budget
+    /// was spent at 0.63-0.71 and the 0.70-0.75 evening top slept. Blocks
+    /// are ranked by mean price and allocated best-slot-first instead.
+    #[test]
+    fn median_tail_slot_does_not_demote_the_evening_block() {
+        let now = 1796364649;
+        let prices: &'static [(i64, f64)] = Box::leak(vec![(1796364000,0.4205),(1796364900,0.54492),(1796365800,0.65043),(1796366700,0.68681),(1796367600,0.66985),(1796368500,0.65774),(1796369400,0.65653),(1796370300,0.62932),(1796371200,0.64761),(1796372100,0.63523),(1796373000,0.65859),(1796373900,0.71061),(1796374800,0.64825),(1796375700,0.69062),(1796376600,0.63292),(1796377500,0.63654),(1796378400,0.60333),(1796379300,0.59548),(1796380200,0.57414),(1796381100,0.55842),(1796382000,0.53062),(1796382900,0.53493),(1796383800,0.54605),(1796384700,0.57566),(1796385600,0.60011),(1796386500,0.59464),(1796387400,0.579),(1796388300,0.58526),(1796389200,0.57376),(1796390100,0.59549),(1796391000,0.64976),(1796391900,0.67804),(1796392800,0.64282),(1796393700,0.67754),(1796394600,0.69561),(1796395500,0.72192),(1796396400,0.71551),(1796397300,0.73593),(1796398200,0.69016),(1796399100,0.7458),(1796400000,0.71056),(1796400900,0.71531),(1796401800,0.69437),(1796402700,0.70003),(1796403600,0.69185),(1796404500,0.65003),(1796405400,0.6719),(1796406300,0.64852),(1796407200,0.66634),(1796408100,0.60388),(1796409000,0.59187),(1796409900,0.51652),(1796410800,0.53859),(1796411700,0.46574),(1796412600,0.40158),(1796413500,0.36012),(1796414400,0.36825),(1796415300,0.34706),(1796416200,0.33005),(1796417100,0.30626),(1796418000,0.32622),(1796418900,0.30573),(1796419800,0.30361),(1796420700,0.28106),(1796421600,0.2895),(1796422500,0.269),(1796423400,0.26517),(1796424300,0.25608)].into_boxed_slice());
+        let mut inp = base(now);
+        inp.prices = prices;
+        inp.soc = 99.0;
+        inp.capacity_wh = 15938.0;
+        inp.reserve_percent = 25.0;
+        inp.reserve_margin_percent = 3.0;
+        inp.max_soc_percent = 95.0;
+        let p = plan(&inp);
+        let dis: Vec<&PlanSlot> = p.slots.iter().filter(|s| s.intent == Intent::Discharge).collect();
+        assert!(!dis.is_empty(), "no discharge: {}", p.reason);
+        // The whole budget goes to the evening run: nothing before 14:30,
+        // and every discharged slot beats the morning block's 0.629 floor.
+        assert!(dis.iter().all(|s| s.start >= 1796391000), "morning discharged: {}", p.reason);
+        assert!(dis.iter().all(|s| s.price > 0.64), "cheap slot discharged: {}", p.reason);
+        // The day's best slot (0.7458) sells at full power.
+        let top = p.slots.iter().find(|s| (s.price - 0.7458).abs() < 1e-9).unwrap();
+        assert_eq!(top.intent, Intent::Discharge);
+        assert!((top.power_w + 3000.0).abs() < 1.0);
+    }
+
+    #[test]
     fn charges_cheap_discharges_expensive() {
         let now = 1_000_000;
         let p = plan(&base(now));
@@ -725,6 +911,7 @@ mod tests {
             min_spread: 0.03,
             self_consumption_w: 0.0,
             forced_idle: &[],
+            estimated_from: None,
             sleep_min_slots: 0,
             now: 0,
             slot_secs: 900,

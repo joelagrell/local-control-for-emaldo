@@ -323,6 +323,7 @@ mod tests {
                     pv_w: 0.0,
                     intent: *intent,
                     power_w: *p,
+                    estimated: false,
                 })
                 .collect(),
             ..Default::default()

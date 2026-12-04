@@ -168,7 +168,9 @@ pub struct PricesState {
     pub today_mean_eur_mwh: Option<f64>,
     pub tomorrow_mean_eur_mwh: Option<f64>,
     pub slots: usize,
-    /// Last >0..N slot summary in EUR/kWh for the next N quarter-hours.
+    /// Quarter-hour slots for the next 48 h. While tomorrow's day-ahead is
+    /// unpublished, the tail is today's curve shifted +24 h, flagged
+    /// `estimated`.
     pub next_slots: Vec<PriceSlot>,
 }
 
@@ -177,6 +179,8 @@ pub struct PriceSlot {
     pub start: u64,
     pub local_hhmm: String,
     pub eur_kwh: f64,
+    /// Extrapolated from today (day-ahead not yet published), not confirmed.
+    pub estimated: bool,
 }
 
 /// Own-model PV forecast summary.
