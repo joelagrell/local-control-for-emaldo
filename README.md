@@ -157,7 +157,7 @@ addresses — does **not** belong in git. On a battery they live in
 `~/.config/lce/` (`EMALDO_LEARN_CREDS`). Test fixtures use
 documentation address ranges only.
 
-> ## ⚠ Safety: do not flash while the vendor is alive
+> ## ⚠ Safety Notice
 >
 > Neither approach *requires* flashing the vendor firmware, but both change
 > how the module reaches its cloud. While Emaldo's servers still exist, the
