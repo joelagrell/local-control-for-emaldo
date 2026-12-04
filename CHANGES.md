@@ -2,6 +2,21 @@
 
 Dated entries, newest first.
 
+## v0.8.2 — 2026-12-04
+
+- **DP planner can sleep**: the Optimal plan now marks long battery-idle,
+  PV-free runs as Sleep (inverters off), the same condition as the Quick plan,
+  so the two are comparable in the chart.
+- **Selling to grid is configurable from the Plan page**: a "Allow selling
+  battery energy to the grid" toggle now sits under the model selector (and
+  remains in Settings → Planner). Toggling it saves the setting and redraws the
+  selected model’s plan so you can see the effect.
+- **Fix: solar panel strings dropped / "+ add" did nothing.** The per-string
+  delete button had a duplicate `class` attribute, which threw during render
+  and aborted the table — so only the first string showed and adding another
+  failed silently. Fixed, and the button is now null-safe. Label renamed to
+  “+ add panel string”.
+
 ## v0.8.1 — 2026-12-04
 
 - Plan page: the model selector now reads **Auto / Quick / Optimal** (short

@@ -164,6 +164,7 @@ fn simulate(
                 estimated_from: None,
                 now: s.t,
                 slot_secs: 900,
+                sleep_min_slots: 0,
             };
             match dp_fn(&dp_in) {
                 Some(p) => p.now_power_w as f64,

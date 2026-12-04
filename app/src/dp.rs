@@ -64,6 +64,10 @@ pub struct Inputs<'a> {
     pub estimated_from: Option<i64>,
     pub now: i64,
     pub slot_secs: i64,
+    /// Run length (slots) of battery-idle, PV-free slots that the solver marks
+    /// as Sleep (inverters off). 0 disables sleep — same condition the greedy
+    /// planner uses.
+    pub sleep_min_slots: u32,
 }
 
 fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
@@ -244,6 +248,34 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         j = to;
     }
 
+    // Sleep pass: long runs of battery-idle, PV-free slots are marked Sleep
+    // (inverters off), the same condition the greedy planner uses. DP does not
+    // model the standby draw, so this only re-labels idle runs; the energy plan
+    // is unchanged (sleep slots carry 0 W).
+    if inp.sleep_min_slots > 0 {
+        let eligible = |s: &PlanSlot| {
+            matches!(s.intent, Intent::Idle) && s.pv_w < 50.0 && !inp.forced_idle.contains(&s.start)
+        };
+        let mut i = 0;
+        while i < slots.len() {
+            if !eligible(&slots[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j2 = i;
+            while j2 < slots.len() && eligible(&slots[j2]) {
+                j2 += 1;
+            }
+            if j2 - i >= inp.sleep_min_slots as usize {
+                for s in slots.iter_mut().take(j2).skip(i) {
+                    s.intent = Intent::Sleep;
+                    s.power_w = 0.0;
+                }
+            }
+            i = j2;
+        }
+    }
+
     let now = inp.now;
     let cur = slots
         .iter()
@@ -310,6 +342,7 @@ mod tests {
             estimated_from: None,
             now,
             slot_secs: 900,
+            sleep_min_slots: 0,
         }
     }
 
@@ -396,6 +429,35 @@ mod tests {
     fn dpp_no_prices_is_none() {
         let now = 1_000_000;
         assert!(plan(&inp(now, &[], &[])).is_none());
+    }
+
+    #[test]
+    fn dpp_marks_long_idle_pv_free_runs_as_sleep() {
+        // Flat, low house load and no PV: the optimal plan simply rests, so a
+        // long idle run must be labelled Sleep once sleep is enabled.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.20, 0.20)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.soc = 50.0;
+        i.load_w = 100.0; // small, flat load; nothing to arbitrage
+        i.sleep_min_slots = 4;
+        let p = plan(&i).expect("plan");
+        let sleeps = p.slots.iter().filter(|s| s.intent == Intent::Sleep).count();
+        assert!(sleeps >= 32, "expected sleep runs, got {sleeps} ({})", p.reason);
+        // Sleep slots carry no power.
+        assert!(p.slots.iter().filter(|s| s.intent == Intent::Sleep).all(|s| s.power_w == 0.0));
+    }
+
+    #[test]
+    fn dpp_no_sleep_when_disabled() {
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.20, 0.20)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.soc = 50.0;
+        i.load_w = 100.0;
+        i.sleep_min_slots = 0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().all(|s| s.intent != Intent::Sleep));
     }
 
     #[test]

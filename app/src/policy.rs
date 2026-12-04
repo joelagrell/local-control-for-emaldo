@@ -834,6 +834,7 @@ fn compute_plan(
             estimated_from,
             now,
             slot_secs: 900,
+            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
         };
         if let Some(plan) = crate::dp::plan(&dp_in) {
             let mut w = plan.now_power_w;

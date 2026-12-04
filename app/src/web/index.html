@@ -330,6 +330,10 @@ body:not(.adv) [data-adv] { display:none !important; }
       <p><b>Quick</b> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
       <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
     </div>
+    <div class="row">
+      <div><label><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
+        <span class="muted small">— off by default; the battery only powers the home unless this is ticked.</span></div>
+    </div>
     <p>
       <button id="apply-policy" class="primary">Apply policy</button>
       <button id="undo-change">Undo my last change</button>
@@ -464,7 +468,7 @@ body:not(.adv) [data-adv] { display:none !important; }
     </div>
     <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).</p>
     <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
-    <button id="add-string" class="ghost">+ add string</button>
+    <button id="add-string" class="ghost">+ add panel string</button>
     <div class="row">
       <div><label>Find address → set lat/long</label><input id="geo_addr" placeholder="Street, city"></div>
       <button id="geo-go" class="ghost">Look up</button>

@@ -1025,6 +1025,7 @@ async function loadConfig() {
   $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
   $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
   $("cfg_sell_from_battery").checked = !!op.sell_from_battery;
+  if ($("p_sell_from_battery")) $("p_sell_from_battery").checked = !!op.sell_from_battery;
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
   $("cfg_can").value = String(!!hw.can_listen);
@@ -1049,23 +1050,26 @@ function renderSolarStrings(list) {
       + '<td><input class="ss_tilt" type="number" value="' + (st.tilt_deg || 0) + '"></td>'
       + '<td><input class="ss_az" type="number" value="' + (st.azimuth_deg || 0) + '"></td>'
       + '<td><select class="ss_bi"><option value="true">yes</option><option value="false">no</option></select></td>'
-      + '<td><button class="ghost" class="rm">×</button></td>';
+      + '<td><button type="button" class="ghost rm">×</button></td>';
     t.appendChild(tr);
     tr.querySelector(".ss_bi").value = String(!!st.bifacial);
-    tr.querySelector(".rm").addEventListener("click", () => tr.remove());
+    const rm = tr.querySelector(".rm");
+    if (rm) rm.addEventListener("click", () => tr.remove());
   });
 }
 
 function readSolarStrings() {
   const out = [];
   $("cfg_solar_strings").querySelectorAll("tr.ss").forEach((tr) => {
+    const q = (cls) => tr.querySelector("." + cls);
+    const val = (cls, d) => { const e = q(cls); return e ? e.value : d; };
     out.push({
-      name: tr.querySelector(".ss_name").value,
-      panels: parseInt(tr.querySelector(".ss_panels").value || "0"),
-      panel_wp: parseInt(tr.querySelector(".ss_wp").value || "0"),
-      tilt_deg: parseFloat(tr.querySelector(".ss_tilt").value || "0"),
-      azimuth_deg: parseFloat(tr.querySelector(".ss_az").value || "0"),
-      bifacial: tr.querySelector(".ss_bi").value === "true",
+      name: val("ss_name", ""),
+      panels: parseInt(val("ss_panels", "0") || "0"),
+      panel_wp: parseInt(val("ss_wp", "0") || "0"),
+      tilt_deg: parseFloat(val("ss_tilt", "0") || "0"),
+      azimuth_deg: parseFloat(val("ss_az", "0") || "0"),
+      bifacial: (q("ss_bi") ? q("ss_bi").value : "false") === "true",
     });
   });
   return out;
@@ -1278,6 +1282,16 @@ $("apply-policy").addEventListener("click", applyPolicy);
 // Selecting a different mode/model previews it (nothing is applied until the
 // user clicks Apply policy).
 if ($("p_mode")) $("p_mode").addEventListener("change", () => { refreshPlanView(); });
+// Selling to grid changes what the optimiser is allowed to plan, so save it
+// (dotted config key) and redraw the currently-selected model.
+if ($("p_sell_from_battery")) $("p_sell_from_battery").addEventListener("change", async () => {
+  const on = $("p_sell_from_battery").checked;
+  if ($("cfg_sell_from_battery")) $("cfg_sell_from_battery").checked = on;
+  await call("/api/v1/config", { "policy.optimizer.sell_from_battery": on });
+  if (CFG && CFG.policy && CFG.policy.optimizer) CFG.policy.optimizer.sell_from_battery = on;
+  previewPlan = null;
+  refreshPlanView();
+});
 $("switch-role-all").addEventListener("click", async () => {
   const target = ROLE === "bridge" ? "driver" : "bridge";
   if (!confirm("Hand the box to the " + target + " role? The vendor app is parked for the driver role; the page reloads on the same address.")) return;
