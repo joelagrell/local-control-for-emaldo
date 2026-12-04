@@ -1,0 +1,13 @@
+[package]
+name = "lce-planner-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Contract for pluggable battery planning models in local-control-for-emaldo"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

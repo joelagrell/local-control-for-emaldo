@@ -402,6 +402,18 @@ impl WebServer {
                     }),
                 );
             }
+            ("GET", "/api/v1/planners") => {
+                // The registered planning models (built-in + any third-party
+                // feature-gated models), for the Plan-page selector.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let list: Vec<serde_json::Value> = crate::planners::registry()
+                    .iter()
+                    .map(|e| serde_json::json!({"id": e.id, "label": e.label, "order": e.order}))
+                    .collect();
+                let _ = respond_json(stream, 200, &serde_json::json!({ "planners": list }));
+            }
             ("POST", "/api/v1/preview") => {
                 // Compute what a given model (greedy/dp) or "auto" would plan
                 // for the next ~48 h, WITHOUT applying it. The Plan page uses

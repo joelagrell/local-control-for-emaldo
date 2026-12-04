@@ -45,6 +45,7 @@ mod solar;
 mod solarcal;
 mod timectl;
 mod policy;
+mod planners;
 #[cfg(test)]
 mod ptytest;
 mod regs;

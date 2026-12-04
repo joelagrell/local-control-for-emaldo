@@ -2,6 +2,21 @@
 
 Dated entries, newest first.
 
+## Unreleased — `planner-api` branch (proof of concept, not on main)
+
+Pluggable planning models. See `docs/PLANNER_PLUGINS.md`.
+
+- New `lce-planner-api` contract crate (`bridge/crates/planner-api`): `Planner`
+  trait, `PlannerInput`, `Plan`, and `validate()`.
+- `app/src/planners.rs`: registry with built-in `greedy` + `dp`, the greedy/DP
+  `Planner` impls, an HTTP sidecar adapter, and greedy fallback on any
+  error/invalid plan.
+- `compute_plan` builds one `PlannerInput` and dispatches external planner ids
+  (registered crates or `http://…` sidecars) through the contract; built-in
+  paths unchanged.
+- `GET /api/v1/planners` lists the registered models.
+- `examples/planner-sidecar/`: dependency-free Python reference sidecar + docs.
+
 ## v0.8.2 — 2026-12-04
 
 - **DP planner can sleep**: the Optimal plan now marks long battery-idle,
