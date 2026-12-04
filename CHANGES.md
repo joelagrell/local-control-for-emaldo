@@ -2,6 +2,14 @@
 
 Dated entries, newest first.
 
+## v0.5.7 — 2026-12-04
+
+- The estimated price stretch (tomorrow extrapolated from today) is now
+  drawn as dots — same colour and width as the confirmed price line —
+  instead of a faint dash that was hard to tell apart.
+- All web responses carry `Cache-Control: no-cache`, so a cached app.js
+  no longer survives a firmware upgrade (no more hard resets).
+
 ## v0.5.6 — 2026-12-04
 
 Optimizer: price-prioritised discharge and an estimated tomorrow.

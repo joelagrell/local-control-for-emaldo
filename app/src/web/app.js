@@ -566,8 +566,8 @@ function renderPlanner(st) {
   const pvPts = plan.map((s, i) => x(i).toFixed(1) + "," + yPv(s.pv_w || 0).toFixed(1)).join(" ");
   g += '<polygon points="' + padL + "," + (H - padB) + " " + pvPts + " " + (W - padL) + "," + (H - padB) + '" fill="var(--solar)" opacity="0.28"/>';
   // Estimated slots (tomorrow extrapolated from today, day-ahead not yet
-  // published) get a dashed price line and a tinted backdrop so they cannot
-  // be mistaken for confirmed prices.
+  // published) get a dotted price line (same colour/width, round-cap dots)
+  // and a tinted backdrop so they cannot be mistaken for confirmed prices.
   const estIdx = plan.findIndex((s) => s.estimated);
   if (estIdx >= 0) {
     g += '<rect x="' + (x(estIdx) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + (W - padL - x(estIdx) + bw / 2).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#ffffff" opacity="0.05"/>';
@@ -577,7 +577,7 @@ function renderPlanner(st) {
   g += '<polyline points="' + confPts + '" fill="none" stroke="var(--grid)" stroke-width="2" opacity="0.9"/>';
   if (estIdx >= 0) {
     const estPts = plan.slice(estIdx).map((s, k) => x(estIdx + k).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
-    g += '<polyline points="' + estPts + '" fill="none" stroke="var(--grid)" stroke-width="2" stroke-dasharray="5 4" opacity="0.55"/>';
+    g += '<polyline points="' + estPts + '" fill="none" stroke="var(--grid)" stroke-width="2" stroke-linecap="round" stroke-dasharray="0.1 5" opacity="0.9"/>';
   }
   const half = (H - padB - padT) * 0.22;
   plan.forEach((s, i) => {

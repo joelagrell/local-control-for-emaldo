@@ -787,8 +787,10 @@ fn respond(stream: &mut impl Write, code: u16, ctype: &str, body: &[u8]) -> std:
         500 => "Internal Server Error",
         _ => "Error",
     };
+    // no-cache: the UI is tiny and served from the box itself; a stale
+    // cached app.js surviving a firmware upgrade is worse than a refetch.
     let head = format!(
-        "HTTP/1.1 {code} {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {status}\r\nContent-Type: {ctype}\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
