@@ -2,6 +2,26 @@
 
 Dated entries, newest first.
 
+## v0.7.1 — 2026-12-04
+
+Country-gating, rate limiting, UI, docs and a tagged-release workflow for the
+keyless integrations added in v0.7.0.
+
+- **DK tariff gating**: `POST /api/v1/tariff/dk` only works for a Danish price
+  area (`DK1`/`DK2`); the hourly overlay is cleared when the price area leaves
+  DK, so it can never be misapplied to SE/FI/NO.
+- **Rate limiting**: the keyless upstreams are throttled in the web API —
+  Nominatim (2 s), Energi Data Service (60 s), MET Norway (5 min), Open-Meteo
+  backfill (10 min). Too-soon calls return HTTP 429 with `retry_after`.
+- **Web UI**: Settings now has a Tariffs card (enable, preset, markup, VAT,
+  export fee/floor, DK netselskab fetch), a Planner card (greedy/DP, wear,
+  EV no-discharge, battery→grid sale), and buttons for address lookup, solar
+  calibration backfill, MET Norway cross-check, and the backtest.
+- **Docs**: README explains that DK is the only open hourly grid-tariff source
+  and SE/FI values are manual estimates.
+- **CI**: `.github/workflows/release.yml` builds the static ARMv7 binary (and
+  an x86_64 build) on `v*` tags and attaches tarballs to the GitHub Release.
+
 ## v0.7.0 — 2026-12-04
 
 Planner features inspired by Martin Olesen's DP optimizer, plus keyless

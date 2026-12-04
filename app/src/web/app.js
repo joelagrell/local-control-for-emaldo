@@ -891,6 +891,19 @@ async function loadConfig() {
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
   $("cfg_opt_max").value = op.max_soc_percent ?? 100;
+  const tf = op.tariff || {};
+  $("cfg_tariff_enabled").value = String(!!tf.enabled);
+  $("cfg_tariff_preset").value = tf.preset || "custom";
+  $("cfg_tariff_markup").value = tf.import_markup_eur_kwh ?? 0;
+  $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
+  $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
+  $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
+  $("cfg_tariff_export_floor").value = tf.export_floor_eur_kwh ?? 0;
+  $("cfg_planner").value = op.planner || "greedy";
+  $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
+  $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
+  $("cfg_sell_from_battery").checked = !!op.sell_from_battery;
+  updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
@@ -966,6 +979,19 @@ async function saveSettings() {
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
+    planner: $("cfg_planner").value,
+    wear_eur_per_kwh: n("cfg_wear", 0),
+    ev_no_discharge: $("cfg_ev_no_discharge").checked,
+    sell_from_battery: $("cfg_sell_from_battery").checked,
+    tariff: Object.assign((pol.optimizer && pol.optimizer.tariff) || {}, {
+      enabled: b("cfg_tariff_enabled"),
+      preset: $("cfg_tariff_preset").value,
+      import_markup_eur_kwh: n("cfg_tariff_markup", 0),
+      vat_rate: n("cfg_tariff_vat", 0),
+      vat_on_import: $("cfg_tariff_vat_import").checked,
+      export_fee_eur_kwh: n("cfg_tariff_export_fee", 0),
+      export_floor_eur_kwh: n("cfg_tariff_export_floor", 0),
+    }),
   });
   c.policy = pol;
   c.hardware = Object.assign(c.hardware || {}, {
@@ -981,6 +1007,13 @@ async function saveSettings() {
   if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); }
 }
 
+function updateDkRow() {
+  const area = ($("cfg_prices_area").value || "").toUpperCase();
+  const dk = area.startsWith("DK");
+  const row = $("eds_row");
+  if (row) row.style.display = dk ? "" : "none";
+}
+
 function wireDriverSettings() {
   $("cfg_mqtt_on").addEventListener("change", () => { $("cfg_mqtt_box").hidden = !$("cfg_mqtt_on").checked; });
   $("discover-broker").addEventListener("click", async () => {
@@ -992,6 +1025,64 @@ function wireDriverSettings() {
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
   $("save-settings").addEventListener("click", saveSettings);
   $("reload-config").addEventListener("click", loadConfig);
+  if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
+  if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
+    const address = $("geo_addr").value.trim();
+    if (!address) { msg("geo_msg", "enter an address", "warn"); return; }
+    msg("geo_msg", "looking up…");
+    const r = await call("/api/v1/geocode", { address, apply: true });
+    const j = r.j || {};
+    if (r.ok && j.result) {
+      msg("geo_msg", "set to " + j.result.latitude.toFixed(4) + ", " + j.result.longitude.toFixed(4) + " — " + (j.result.display_name || ""));
+      $("cfg_solar_lat").value = j.result.latitude.toFixed(5);
+      $("cfg_solar_lon").value = j.result.longitude.toFixed(5);
+      await loadConfig();
+    } else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
+  });
+  if ($("solar-backfill")) $("solar-backfill").addEventListener("click", async () => {
+    msg("geo_msg", "fetching history…");
+    const r = await call("/api/v1/solar/backfill", { days: 14 });
+    const j = r.j || {};
+    if (r.ok && j.result) {
+      msg("geo_msg", j.result.learned
+        ? "calibrated from " + j.result.samples + " samples (scale " + (j.result.global || 1).toFixed(2) + ")"
+        : "too little data to calibrate yet");
+    } else if (r.status === 429) { msg("geo_msg", "rate limited — try again in a bit", "warn"); }
+    else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
+  });
+  if ($("metno-check")) $("metno-check").addEventListener("click", async () => {
+    msg("geo_msg", "checking…");
+    const r = await call("/api/v1/weather/metno");
+    const j = r.j || {};
+    if (r.ok && j.points && j.points.length) {
+      const p = j.points[0];
+      msg("geo_msg", "MET Norway: " + (p.air_temp_c != null ? p.air_temp_c.toFixed(1) + " °C" : "?") + ", cloud " + (p.cloud_pct != null ? Math.round(p.cloud_pct) + "%" : "?"));
+    } else if (r.status === 429) { msg("geo_msg", "rate limited — try again in a bit", "warn"); }
+    else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
+  });
+  if ($("eds-fetch")) $("eds-fetch").addEventListener("click", async () => {
+    const owner = $("eds_owner").value.trim();
+    if (!owner) { msg("eds_msg", "enter your exact netselskab name", "warn"); return; }
+    msg("eds_msg", "fetching tariff…");
+    const r = await call("/api/v1/tariff/dk", { owner });
+    const j = r.j || {};
+    if (r.ok && j.result) {
+      msg("eds_msg", "stored tariff for " + j.result.owner + " (mean " + (j.result.mean_eur_kwh || 0).toFixed(3) + " EUR/kWh)");
+      await loadConfig();
+    } else if (r.status === 429) { msg("eds_msg", "rate limited — try again in a minute", "warn"); }
+    else { msg("eds_msg", "failed: " + (j.error || r.status), "warn"); }
+  });
+  if ($("backtest-run")) $("backtest-run").addEventListener("click", async () => {
+    msg("backtest_msg", "running…");
+    const r = await call("/api/v1/backtest");
+    const j = r.j || {};
+    if (r.ok && j.no_battery) {
+      const f = (x) => (x == null ? "?" : x.toFixed(2));
+      msg("backtest_msg", "no battery €" + f(j.no_battery.cost_eur) + " · greedy €" + f(j.greedy.cost_eur)
+        + " (saves €" + f(j.greedy_saving_eur) + ") · DP €" + f(j.dp.cost_eur) + " (saves €" + f(j.dp_saving_eur)
+        + "; DP vs greedy €" + f(j.dp_vs_greedy_eur) + ")");
+    } else { msg("backtest_msg", "failed: " + (j.error || r.status), "warn"); }
+  });
   $("do-walk").addEventListener("click", async () => {
     msg("walk-msg", "running…");
     const r = await call("/api/v1/walk", {});

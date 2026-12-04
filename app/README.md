@@ -172,14 +172,41 @@ example:
       // charge_limit_w / discharge_limit_w are WHOLE-BANK watts; the
       // controller splits them per phase inverter (3 phases -> /3).
       "optimizer": {
-        "self_consumption_w": 0          // 0 = measure the housekeeping bleed
+        "self_consumption_w": 0,         // 0 = measure the housekeeping bleed
                                          // live; >0 = fixed override (hold slots)
+        "planner": "greedy",             // "greedy" (default) or "dp" (cost-optimal)
+        "wear_eur_per_kwh": 0,           // throughput cost so DP does not cycle for pennies
+        "ev_no_discharge": true,         // don't discharge the battery into the car
+        "sell_from_battery": false,      // simplest battery→grid sale on/off
+        "tariff": {
+          "enabled": false,              // off: import == export == spot
+          "preset": "custom",            // dk | se | fi | custom (seeds defaults only)
+          "import_markup_eur_kwh": 0,    // spot + this (netselskab + tax + retail)
+          "vat_rate": 0, "vat_on_import": true,
+          "export_fee_eur_kwh": 0, "export_floor_eur_kwh": 0, "vat_on_export": false,
+          "hourly_grid_eur": []          // 24 hourly values; set by the DK fetch
+        }
       },
       "override_slots": []              // 96x15min, e2e semantics (PROTOCOL.md §8)
     }
   }
 }
 ```
+
+### Tariffs (buy/sell prices, keyless)
+
+- **Denmark** is the only country with an open hourly grid-tariff feed
+  (Energi Data Service). With a DK price area, the Settings → Tariffs card can
+  fetch it by netselskab name; it is stored as the hourly `hourly_grid_eur`
+  overlay and only applies while the area stays `DK*` (it is cleared when you
+  switch to another area).
+- **Sweden / Finland** have no equivalent open national feed; the `se`/`fi`
+  presets only pre-fill rough flat values. Enter your own netselskab/retailer
+  numbers in Settings or the config file — otherwise those values are
+  estimates.
+- The keyless upstreams (Energi Data Service, Nominatim, MET Norway,
+  Open-Meteo) are rate-limited in the web API; repeated calls return HTTP 429
+  with a `retry_after` hint.
 
 Other `[hardware]` keys (Modbus poll, MCU, CAN listener, meter timing),
 `[policy.optimizer]` and `[solar.strings]` are documented inline in

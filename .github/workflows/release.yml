@@ -1,0 +1,101 @@
+name: Release
+
+# Build the driver binary on a version tag and attach it to a GitHub Release.
+# Artifacts: the static ARMv7 Power Core binary and an x86_64 build for the
+# emulator / local testing. Everything lives in `app/` (the `bridge/` crate is
+# the shared protocol library consumed as a path dependency).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: armv7
+            target: armv7-unknown-linux-gnueabihf
+            apt: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+          - name: x86_64
+            target: x86_64-unknown-linux-gnu
+            apt: ""
+            linker: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross linker
+        if: matrix.apt != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('app/Cargo.lock') }}
+
+      - name: Configure cross linker
+        if: matrix.linker != ''
+        working-directory: app
+        run: echo "CARGO_TARGET_${TARGET}_LINKER=${{ matrix.linker }}" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Test
+        working-directory: app
+        run: cargo test --locked
+
+      - name: Build
+        working-directory: app
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          out="dist/${{ matrix.name }}"
+          mkdir -p "$out"
+          cp "app/target/${{ matrix.target }}/release/local-control-for-emaldo" "$out/lce"
+          cp app/deploy/install.sh app/deploy/uninstall.sh \
+             app/deploy/lce.service app/deploy/lce-driver.service "$out/"
+          ( cd "$out" && sha256sum lce > SHA256SUMS )
+          tar -C dist -czf "local-control-for-emaldo-${{ matrix.name }}.tar.gz" "${{ matrix.name }}"
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.name }}
+          path: dist/local-control-for-emaldo-${{ matrix.name }}.tar.gz
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true

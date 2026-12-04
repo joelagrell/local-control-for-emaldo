@@ -248,7 +248,7 @@ mod tests {
             hourly_grid_eur: hourly,
             ..Default::default()
         };
-        // Hour 17 uses the hourly value; other hours use their value too.
+        // Hour 17 uses its hourly value; a cheap hour uses its own.
         assert!((t.import_price_at(0.20, Some(17)) - 0.60).abs() < 1e-9);
         assert!((t.import_price_at(0.20, Some(3)) - 0.25).abs() < 1e-9);
         // Without an hour, the flat markup applies.

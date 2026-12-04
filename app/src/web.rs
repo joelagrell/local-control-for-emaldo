@@ -37,6 +37,10 @@ pub struct WebServer {
     on_config_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_cmd: Mutex<Option<CmdHandler>>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    /// Last external-call time per rate-limit bucket (key = route/host), so the
+    /// keyless upstreams (EDS, Nominatim, MET Norway, Open-Meteo) are not
+    /// hammered. Their terms forbid aggressive polling.
+    ext_calls: Mutex<HashMap<&'static str, Instant>>,
 }
 
 impl WebServer {
@@ -53,7 +57,24 @@ impl WebServer {
             on_config_change: Mutex::new(None),
             on_cmd: Mutex::new(None),
             tls,
+            ext_calls: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Rate-limit an external call bucket. Returns `Ok(())` and records the
+    /// call when allowed, or `Err(seconds_remaining)` when too soon.
+    fn allow_ext_call(&self, bucket: &'static str, min: Duration) -> Result<(), u64> {
+        let mut map = self.ext_calls.lock().unwrap();
+        let now = Instant::now();
+        if let Some(&last) = map.get(bucket) {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < min {
+                let wait = (min - elapsed).as_secs().max(1);
+                return Err(wait);
+            }
+        }
+        map.insert(bucket, now);
+        Ok(())
     }
 
     pub fn set_on_config_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -391,6 +412,12 @@ impl WebServer {
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let query = req["address"].as_str().unwrap_or("");
                 let apply = req["apply"].as_bool().unwrap_or(true);
+                // Nominatim allows ~1 request/second; keep a 2 s gap.
+                if let Err(wait) = self.allow_ext_call("nominatim", Duration::from_secs(2)) {
+                    let _ = respond(stream, 429, "application/json",
+                        format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                    return;
+                }
                 match crate::geo::geocode(query) {
                     Ok(Some(loc)) => {
                         if apply {
@@ -438,6 +465,20 @@ impl WebServer {
                         br#"{"ok":false,"error":"owner required"}"#);
                     return;
                 }
+                // Only meaningful for a Danish price area (DK1/DK2): the
+                // Energi Data Service tariffs are DK netselskab tariffs.
+                let area = self.cfg.get().prices.area;
+                if !area_is_dk(&area) {
+                    let _ = respond(stream, 400, "application/json",
+                        format!(r#"{{"ok":false,"error":"DK tariff requires a DK price area (current: {area})"}}"#).as_bytes());
+                    return;
+                }
+                // Energi Data Service rate-limits hard; keep a 60 s gap.
+                if let Err(wait) = self.allow_ext_call("eds", Duration::from_secs(60)) {
+                    let _ = respond(stream, 429, "application/json",
+                        format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                    return;
+                }
                 let today = crate::timectl::date_string(crate::telemetry::now_unix() as i64, 3600);
                 match crate::eds::fetch(&owner, &today) {
                     Ok(Some(t)) => {
@@ -478,6 +519,13 @@ impl WebServer {
                     return;
                 }
                 let cfg = self.cfg.get();
+                // MET Norway requires identifying requests and forbids
+                // aggressive polling; keep a 5 min gap.
+                if let Err(wait) = self.allow_ext_call("metno", Duration::from_secs(300)) {
+                    let _ = respond(stream, 429, "application/json",
+                        format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                    return;
+                }
                 match crate::metno::fetch(cfg.solar.latitude, cfg.solar.longitude) {
                     Ok(pts) => {
                         let out: Vec<serde_json::Value> = pts.iter().take(48).map(|p| serde_json::json!({
@@ -506,6 +554,12 @@ impl WebServer {
                     return;
                 }
                 let today = crate::timectl::date_string(crate::telemetry::now_unix() as i64, 0);
+                // Open-Meteo backfill is heavy; allow at most once per 10 min.
+                if let Err(wait) = self.allow_ext_call("openmeteo_backfill", Duration::from_secs(600)) {
+                    let _ = respond(stream, 429, "application/json",
+                        format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                    return;
+                }
                 match crate::solar::history(&cfg.solar, days, &today) {
                     Ok(hist) => {
                         let dir = self.history_dir();
@@ -893,6 +947,15 @@ impl WebServer {
             }
         };
         self.cfg.merge_secrets(&mut in_cfg);
+        // A DK grid-tariff overlay only makes sense for a DK price area; clear
+        // it when the area changes away from DK so it is never misapplied.
+        let new_dk = area_is_dk(&in_cfg.prices.area);
+        let old_dk = area_is_dk(&self.cfg.get().prices.area);
+        if old_dk && !new_dk && !in_cfg.policy.optimizer.tariff.hourly_grid_eur.is_empty() {
+            in_cfg.policy.optimizer.tariff.hourly_grid_eur.clear();
+            self.telem.add_event("info", "tariff",
+                "price area left DK — cleared the DK hourly grid-tariff overlay");
+        }
         match self.cfg.save(&in_cfg) {
             Ok(()) => {
                 self.telem.add_event("info", "config", "configuration updated");
@@ -950,6 +1013,12 @@ impl WebServer {
     }
 }
 
+/// True when a Nordpool price area is Danish (DK1/DK2), for which the Energi
+/// Data Service grid-tariff feed applies.
+fn area_is_dk(area: &str) -> bool {
+    area.trim().to_ascii_uppercase().starts_with("DK")
+}
+
 fn respond(stream: &mut impl Write, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
     let status = match code {
         200 => "OK",
@@ -976,4 +1045,20 @@ fn respond(stream: &mut impl Write, code: u16, ctype: &str, body: &[u8]) -> std:
 fn respond_json(stream: &mut impl Write, code: u16, v: &impl serde::Serialize) -> std::io::Result<()> {
     let body = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
     respond(stream, code, "application/json", &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dk_price_area_detection() {
+        assert!(area_is_dk("DK1"));
+        assert!(area_is_dk("dk2"));
+        assert!(area_is_dk(" DK1 "));
+        assert!(!area_is_dk("SE4"));
+        assert!(!area_is_dk("FI"));
+        assert!(!area_is_dk("NO1"));
+        assert!(!area_is_dk(""));
+    }
 }

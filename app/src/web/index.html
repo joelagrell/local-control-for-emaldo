@@ -461,6 +461,40 @@ body:not(.adv) [data-adv] { display:none !important; }
     <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).</p>
     <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
     <button id="add-string" class="ghost">+ add string</button>
+    <div class="row">
+      <div><label>Find address → set lat/long</label><input id="geo_addr" placeholder="Street, city"></div>
+      <button id="geo-go" class="ghost">Look up</button>
+      <button id="solar-backfill" class="ghost">Calibrate from past days</button>
+      <button id="metno-check" class="ghost">Weather cross-check</button>
+    </div>
+    <p class="muted small" id="geo_msg"></p>
+    <h3>Tariffs (buy / sell prices)</h3>
+    <p class="muted small">Denmark: fetch your netselskab's real hourly grid tariff below.
+      Sweden / Finland: there is no open national grid-tariff feed — enter your flat values by hand (rough presets only pre-fill).</p>
+    <div class="row">
+      <div><label>Tariff model</label><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div>
+      <div><label>Preset</label><select id="cfg_tariff_preset">
+        <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
+      <div><label>Import markup (EUR/kWh)</label><input id="cfg_tariff_markup" type="number" step="0.001"></div>
+      <div><label>VAT rate (e.g. 0.25)</label><input id="cfg_tariff_vat" type="number" step="0.001"></div>
+      <div><label><input id="cfg_tariff_vat_import" type="checkbox"> VAT on import</label></div>
+      <div><label>Export fee (EUR/kWh)</label><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
+      <div><label>Export floor (EUR/kWh)</label><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
+    </div>
+    <div class="row" id="eds_row" data-dk>
+      <div><label>DK netselskab (exact name)</label><input id="eds_owner" placeholder="TREFOR El-net Øst A/S"></div>
+      <button id="eds-fetch" class="ghost">Fetch DK grid tariff</button>
+    </div>
+    <p class="muted small" id="eds_msg"></p>
+    <h3>Planner</h3>
+    <div class="row">
+      <div><label>Planner</label><select id="cfg_planner"><option value="greedy">Greedy (default)</option><option value="dp">DP (cost-optimal)</option></select></div>
+      <div><label>Wear cost (EUR/kWh)</label><input id="cfg_wear" type="number" step="0.001"></div>
+      <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
+      <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label></div>
+    </div>
+    <button id="backtest-run" class="ghost">Run backtest (no battery vs greedy vs DP)</button>
+    <p class="muted small" id="backtest_msg"></p>
     <h3>Battery / hardware</h3>
     <div class="row">
       <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
