@@ -859,6 +859,59 @@ fn compute_plan(
 
     // DP planner when selected; any failure falls back to greedy, which is
     // always safe to run.
+    //
+    // External planners (third-party models registered behind a cargo feature,
+    // see `planners.rs` and docs/PLANNER_PLUGINS.md): if the configured id is
+    // registered but not one of the built-ins, dispatch through the contract.
+    // The built-ins keep their inline paths below so behaviour is unchanged.
+    if !planner.eq_ignore_ascii_case("greedy")
+        && !planner.eq_ignore_ascii_case("dp")
+        && (crate::planners::is_registered(planner) || crate::planners::is_sidecar(planner))
+    {
+        let load_series: Vec<(i64, f64)> = match forecast {
+            Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s))).collect(),
+            _ => Vec::new(),
+        };
+        let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
+            vec![now - now.rem_euclid(900)]
+        } else {
+            Vec::new()
+        };
+        let pin = lce_planner_api::PlannerInput {
+            prices: price_triples.clone(),
+            pv: pv.clone(),
+            load: load_series,
+            load_now_w: load_w,
+            soc: st.battery.soc_percent,
+            capacity_wh,
+            reserve_percent: floor_percent,
+            reserve_margin_percent: o.reserve_margin_percent,
+            max_soc_percent,
+            charge_limit_w,
+            discharge_limit_w,
+            round_trip_eff: o.round_trip_eff,
+            min_spread: o.min_spread_eur_kwh,
+            wear_eur_per_kwh: o.wear_eur_per_kwh,
+            self_consumption_w,
+            sell_from_battery: o.sell_from_battery,
+            forced_idle: forced_idle.clone(),
+            ev_slots,
+            now,
+            slot_secs: 900,
+            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+            history: Vec::new(),
+        };
+        let (plan, used) = crate::planners::run(planner, &pin);
+        if !plan.slots.is_empty() {
+            let mut w = plan.now_power_w;
+            if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
+                w = 0;
+            }
+            let reason = format!("[{}] {}", used, plan.reason);
+            return (w, reason, plan);
+        }
+        // Empty result → fall through to greedy below.
+    }
     if planner.eq_ignore_ascii_case("dp") {
         // The car's charge draw is only known live, so only the current slot
         // is marked when it is drawing a meaningful EV load.

@@ -12,6 +12,7 @@ statement rather than kept as "correction" chains.
 | [`PANEL_UC8276.md`](PANEL_UC8276.md) | E-ink panel: vendor fb driver internals, waveform LUTs, BUSY semantics, the userspace spidev backend |
 | [`ISSUES.md`](ISSUES.md) | Only the not-yet-resolved problems |
 | [`DECISIONS.md`](DECISIONS.md) | Architecture decisions: why the system is shaped as it is (one binary, two roles, …) |
+| [`PLANNER_PLUGINS.md`](PLANNER_PLUGINS.md) | Proposal: pluggable prediction/planning models (contract crate + feature-gated Rust crates or HTTP sidecar), greedy fallback |
 | [`PROTOCOL.md`](PROTOCOL.md) | E2E / MSCT wire protocol over UDP :1050 (MSCT frames, AES keys, packet + payload formats, command codes, override/schedule encodings) |
 | [`API.md`](API.md) | Vendor cloud REST API (RC4/APP_SECRET envelope, auth, stats) and the BMT E2E command catalogue |
 | [`BMTPSDK_WIRE_FORMAT.md`](BMTPSDK_WIRE_FORMAT.md) | Vendor SDK wire format details |

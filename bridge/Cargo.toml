@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lce-proto"]
+members = ["crates/lce-proto", "crates/planner-api"]
 
 [workspace.package]
 version = "0.9.0"
