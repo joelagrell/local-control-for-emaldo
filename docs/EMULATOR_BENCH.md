@@ -352,6 +352,17 @@ Two important qualifications found 2026-11-25:
   `F1` for `usersr` commands, add `A0="SERVER"` and omit `F1` for `cloudr`
   commands (e.g. `dc_act`). The per-message demux is independent of the login
   identity and the sender end.
+- **Live units: `scripts/e2e_tap.py` is the ready-to-run local-delivery
+  recipe.** `tap` is a transparent UDP passthrough between the module and its
+  real relay (put it in-path with a router DNAT of the module's udp/1050
+  traffic, or run it on the router) with the same loopback control socket as
+  the bridge (`state`/`rx`/`send` on 127.0.0.1:1052); `dc-act` builds the
+  `A0="SERVER"` frame above (DcActReq body, `lp=0`, fresh msgid) and injects
+  it, then prints the decrypted `DcActRsp`. Run one tap per module. The
+  vendor relay can never carry this frame — `A0="SERVER"` is also the relay's
+  own control marker, so a `dc_act` sent through the real cloud relay is
+  consumed relay-side and fails with `DECRYPT_ERROR` no matter which key
+  encrypts the payload.
 
 - **The app OTA is the proven remote-code channel.** `/bmt/get-latest-ver-url`
   returns a manifest (md5 + url + version) that the takeover server authors;
