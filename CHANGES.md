@@ -2,7 +2,12 @@
 
 Dated entries, newest first.
 
-## 2026-12-04 — Optimizer: no phantom charge on a full pack (unreleased)
+## v0.5.3 — 2026-12-04
+
+Optimizer patch release: a nearly full pack no longer glues a phantom
+"charge" onto the current slot (which kept the planned inverter sleep from
+ever engaging), and the charge ceiling default moves to what the pack can
+physically reach.
 
 A nearly full pack (raw SOC ~99%, cap 100%) left ~165 Wh of room, and the
 planner's block loop booked later sale blocks' recharge into cheap night
