@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "emaldo-proto"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes",
  "base64",

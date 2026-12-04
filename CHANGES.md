@@ -2,6 +2,18 @@
 
 Dated entries, newest first.
 
+## v0.5.4 — 2026-12-04
+
+Periodic balancing charge (the vendor's `full_charge_interval` equivalent):
+every `policy.optimizer.full_charge_interval_days` (default 14, 0 = off)
+the optimizer's charge cap rises from `max_soc_percent` to 100% for up to
+24 h, so the BMS can balance near the top of the pack — under a permanent
+95% cap balancing would never run. The window closes early once the raw SOC
+reaches 99% (the practical ceiling; the last percent is charge-taper
+territory) and the cheapest slots carry the extra charge, as with any
+planned charge. The last-run stamp (`full_charge_last`) persists in the
+config like `override_until`; window open/close appears in the event feed.
+
 ## v0.5.3 — 2026-12-04
 
 Optimizer patch release: a nearly full pack no longer glues a phantom

@@ -362,6 +362,17 @@ pub struct OptimizerConfig {
     /// slots ("hold") instead of round-tripping it through the battery.
     #[serde(default)]
     pub self_consumption_w: f64,
+    /// Periodic balancing charge (the vendor's `full_charge_interval`):
+    /// every N days the charge cap rises to 100% for up to 24 h so the BMS
+    /// can balance near the top — running permanently below `max_soc_percent`
+    /// means balancing rarely completes. 0 disables. Default 14.
+    #[serde(default = "default_full_charge_interval")]
+    pub full_charge_interval_days: u32,
+    /// Unix time the last balancing window ended (state, like
+    /// `policy.override_until`). 0 = never; the first tick after install
+    /// stamps it so the first balance runs one interval later.
+    #[serde(default)]
+    pub full_charge_last: i64,
 }
 
 impl Default for OptimizerConfig {
@@ -374,8 +385,14 @@ impl Default for OptimizerConfig {
             max_soc_percent: 95.0,
             prefer_solar: true,
             self_consumption_w: 0.0,
+            full_charge_interval_days: default_full_charge_interval(),
+            full_charge_last: 0,
         }
     }
+}
+
+fn default_full_charge_interval() -> u32 {
+    14
 }
 
 /// Phase-2 write control. THE MASTER SWITCH for bus writes is
@@ -1276,6 +1293,11 @@ impl crate::policy::PolicySource for Store {
         }
         cfg.policy.override_slots.clear();
         cfg.policy.override_until = 0;
+        self.save(&cfg).is_ok()
+    }
+    fn mark_full_charge(&self, now: u64) -> bool {
+        let mut cfg = self.get();
+        cfg.policy.optimizer.full_charge_last = now as i64;
         self.save(&cfg).is_ok()
     }
 }

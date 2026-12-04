@@ -41,6 +41,12 @@ pub trait PolicySource: Send + Sync {
         let _ = now;
         false
     }
+    /// Persist the end of a balancing (full-charge) window. Sources without
+    /// a writable optimizer section keep the default.
+    fn mark_full_charge(&self, now: u64) -> bool {
+        let _ = now;
+        false
+    }
 }
 
 pub struct Engine {
@@ -77,6 +83,8 @@ impl Engine {
         // not on every 5 s tick — the per-tick recompute used to rewrite a
         // slightly different setpoint every 30 s.
         let mut plan_cache: Option<(PlanKey, crate::optimizer::Plan)> = None;
+        // Last tick's balancing-window state, for the open/close events.
+        let mut bal_prev = false;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -104,6 +112,34 @@ impl Engine {
                     "one-shot schedule override expired after 24 h — cleared",
                 );
             }
+
+            // Balancing charge bookkeeping: compute_optimized reads the same
+            // window; the persisted stamp is written here.
+            let (bal_active, bal_mark) = full_charge_window(
+                cfg.optimizer.full_charge_interval_days,
+                cfg.optimizer.full_charge_last,
+                now as i64,
+                st.battery.soc_percent,
+            );
+            if bal_mark && self.src.mark_full_charge(now) {
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    format!(
+                        "balancing (full-charge) bookkeeping stamped; next window in {} day(s)",
+                        cfg.optimizer.full_charge_interval_days
+                    ),
+                );
+                plan_cache = None;
+            }
+            if bal_active && !bal_prev {
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    "balancing charge window open: charge cap 100% for up to 24 h",
+                );
+            }
+            bal_prev = bal_active;
 
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
@@ -314,6 +350,7 @@ struct PlanKey {
     discharge_limit_w: i32,
     reserve_milli: i32,
     sleep_min: u32,
+    balancing: bool,
 }
 
 impl PlanKey {
@@ -327,6 +364,13 @@ impl PlanKey {
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
             sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
+            balancing: full_charge_window(
+                cfg.optimizer.full_charge_interval_days,
+                cfg.optimizer.full_charge_last,
+                now as i64,
+                st.battery.soc_percent,
+            )
+            .0,
         }
     }
 }
@@ -346,6 +390,31 @@ fn local_quarter_index(t: i64) -> usize {
         libc::localtime_r(&tt, &mut tm);
         ((tm.tm_hour * 60 + tm.tm_min) / 15) as usize
     }
+}
+
+/// Balancing-charge window (the vendor's `full_charge_interval`): every
+/// `interval_days` a 24 h window opens in which the optimizer's charge cap
+/// rises to 100%, so the BMS can balance near the top of the pack — under a
+/// permanent 95% cap balancing would never run. The raw SOC stalling just
+/// below 100% (charge taper) ends the window early via the soc target.
+/// Returns (active, mark): `mark` asks the caller to persist `last = now` —
+/// on the first-ever tick (start counting), when the target is reached, or
+/// when the window has run its 24 h.
+fn full_charge_window(interval_days: u32, last: i64, now: i64, soc: f64) -> (bool, bool) {
+    if interval_days == 0 {
+        return (false, false);
+    }
+    if last == 0 {
+        return (false, true);
+    }
+    let start = last + interval_days as i64 * 86_400;
+    if now < start {
+        return (false, false);
+    }
+    if now >= start + 86_400 || soc >= 99.0 {
+        return (false, true);
+    }
+    (true, false)
 }
 
 /// The schedule override active at `t`, if any (0x80 = no override;
@@ -574,6 +643,11 @@ pub fn compute_optimized(
 ) -> (i32, String, crate::optimizer::Plan) {
     let o = &policy.optimizer;
     let now = crate::telemetry::now_unix() as i64;
+    // A balancing window raises the cap to 100% so the BMS balances at the
+    // top; the phantom-charge fix keeps the unreachable last percent from
+    // gluing a token charge onto the current slot.
+    let (balancing, _) =
+        full_charge_window(o.full_charge_interval_days, o.full_charge_last, now, st.battery.soc_percent);
     let prices: Vec<(i64, f64)> = st
         .prices
         .next_slots
@@ -625,7 +699,7 @@ pub fn compute_optimized(
             .reserve_percent
             .max(policy.absolute_min_percent - o.reserve_margin_percent),
         reserve_margin_percent: o.reserve_margin_percent,
-        max_soc_percent: o.max_soc_percent,
+        max_soc_percent: if balancing { 100.0 } else { o.max_soc_percent },
         charge_limit_w: if policy.charge_limit_w > 0 {
             policy.charge_limit_w as f64
         } else {
@@ -912,6 +986,27 @@ mod tests {
         // ... unless it is marked repeating, which ignores the deadline.
         c.override_repeat = true;
         assert_eq!(schedule_slot(&c, 3_000_000), Some(60));
+    }
+
+    #[test]
+    fn full_charge_window_cycle() {
+        let day = 86_400i64;
+        // Disabled: never active, never stamps.
+        assert_eq!(full_charge_window(0, 0, 1_000_000, 50.0), (false, false));
+        // First ever tick: stamp "now" so counting starts, no balancing yet.
+        assert_eq!(full_charge_window(14, 0, 1_000_000, 50.0), (false, true));
+        let last = 1_000_000;
+        // Before the interval is over: idle.
+        assert_eq!(full_charge_window(14, last, last + 13 * day, 50.0), (false, false));
+        // Window open: active, no stamp.
+        assert_eq!(full_charge_window(14, last, last + 14 * day, 96.0), (true, false));
+        assert_eq!(full_charge_window(14, last, last + 14 * day + day - 1, 96.0), (true, false));
+        // Target reached inside the window: close and stamp.
+        assert_eq!(full_charge_window(14, last, last + 14 * day + 3600, 99.0), (false, true));
+        // 24 h over without reaching the target: close and stamp anyway.
+        assert_eq!(full_charge_window(14, last, last + 15 * day, 97.5), (false, true));
+        // After the stamp the cycle restarts from the new last.
+        assert_eq!(full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0), (false, false));
     }
 
     #[test]
