@@ -14,7 +14,8 @@
 //   mode discharge -> -discharge_limit_w (until reserve_percent SOC)
 //   override slot  -> e2e semantics (PROTOCOL.md §8): 0x80 no override,
 //                     0 idle, 1..100 charge-to-N%, 129..255 discharge-to-
-//                     (256-N)%; 96 slots x 15 min, local time
+//                     (256-N)%; 96 slots x 15 min, local time. Local
+//                     extension: 101 = cover the house (grid net toward 0).
 //   reserve        -> discharge clamped to 0 at/below reserve_percent
 //   absolute min   -> at/below absolute_min_percent the battery is defended
 //                     under all circumstances: discharge clamps to 0 and any
@@ -755,7 +756,11 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
                 1..=100 => {
                     action = if soc < slot as f64 { "charge".into() } else { "idle".into() };
                 }
-                101..=127 => {} // invalid per spec: keep mode
+                // 101 = "cover the house" (local extension, outside the
+                // vendor's 1..=100/129..=255 space): discharge what the
+                // house imports, store a PV export — grid net toward 0.
+                101 => action = "selfuse".into(),
+                102..=127 => {} // invalid per spec: keep mode
                 _ => {
                     let target = 256 - slot as u32;
                     action = if soc > target as f64 { "discharge".into() } else { "idle".into() };
@@ -779,12 +784,22 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
                 -p.discharge_limit_w.max(0)
             }
         }
+        "selfuse" => {
+            // grid.net_w: + = import. Discharging (-) cancels an import,
+            // charging (+) absorbs an export.
+            let want = -(st.grid.net_w.round() as i32);
+            want.clamp(-p.discharge_limit_w.max(0), p.charge_limit_w.max(0))
+        }
         "idle" => 0,
         _ => 0, // auto handled by caller
     };
 
     // Reserve clamp applies to any discharge.
     if w < 0 && soc <= discharge_floor(p) {
+        w = 0;
+    }
+    // The high-SOC clamp applies to any charging action.
+    if w > 0 && soc >= p.override_high as f64 {
         w = 0;
     }
     // Basic anti-reflux: exporting more than grid_limit while discharging
@@ -1007,6 +1022,35 @@ mod tests {
         assert_eq!(full_charge_window(14, last, last + 15 * day, 97.5), (false, true));
         // After the stamp the cycle restarts from the new last.
         assert_eq!(full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0), (false, false));
+    }
+
+    #[test]
+    fn selfuse_slot_covers_the_house() {
+        let mut c = cfg_with("auto");
+        c.override_slots = vec![101u8; 96];
+        let mut s = state_with_soc(50.0);
+        // Importing: discharge what the house draws.
+        s.grid.net_w = 800.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -800);
+        // Exporting (PV surplus): store it.
+        s.grid.net_w = -600.0;
+        assert_eq!(compute_setpoint(&c, &s).0, 600);
+        // Clamped by the discharge limit ...
+        s.grid.net_w = 5000.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -1500);
+        // ... by the reserve ...
+        let mut low = state_with_soc(15.0);
+        low.grid.net_w = 800.0;
+        assert_eq!(compute_setpoint(&c, &low).0, 0);
+        // ... and by the high-SOC clamp (default override_high = 72).
+        let mut full = state_with_soc(80.0);
+        full.grid.net_w = -600.0;
+        assert_eq!(compute_setpoint(&c, &full).0, 0);
+        // 102 stays invalid per spec: the mode (auto) is kept, w = 0 here.
+        c.override_slots = vec![102u8; 96];
+        let mut s2 = state_with_soc(50.0);
+        s2.grid.net_w = 800.0;
+        assert_eq!(compute_setpoint(&c, &s2).0, 0);
     }
 
     #[test]

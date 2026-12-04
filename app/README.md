@@ -264,8 +264,35 @@ and the entities come back. Both roles publish the same topic set: the driver
 from the Modbus/CAN bus, the bridge role from the module's E2E reports
 (`src/bridge/mqtt_pub.rs`), so Home Assistant does not need to know which one is
 running — but only one of them should be publishing at a time.
-`cmd/#` is subscribed but commands are ignored in Phase 1 (logged to the event
-ring).
+
+**External control.** `<prefix>/cmd/<command>` accepts the same commands as
+the REST API (`set_mode`, `set_reserve`, `set_charge_limit`,
+`set_discharge_limit`, `set_grid_limit`, `set_override`, ...); the payload is
+the command's JSON object (or the bare scalar for the number/select
+entities). Every command answers on **`<prefix>/resp/<command>`** (QoS 1,
+not retained) with `{"ok": true, "result": ...}` or `{"ok": false,
+"error": ...}`. For safe external steering:
+
+- `<prefix>/role` (retained) says which role is publishing (`driver` /
+  `bridge`); the discovery device carries `sw_version`. The availability
+  last will takes both offline with the publisher.
+- The settings and the override table are readable at
+  `<prefix>/policy/reserve_percent`, `.../charge_limit_w`,
+  `.../discharge_limit_w`, `.../grid_limit_w` and `<prefix>/policy/override`
+  (JSON: `slots`, `repeat`, `until`, `high`, `low`).
+- `set_override` accepts an absolute deadline for a one-shot table:
+  `"until": <unix>` or `"expires_in": <seconds>` (default: 24 h), so a
+  table written mid-quarter cannot re-run that quarter tomorrow when the
+  controller is gone.
+- Clearing the table (`"slots": []`) in `auto` mode also writes one gated
+  0 W setpoint, so a clear is a safe hand-back, not "last slot keeps
+  running".
+- Slot value **101** is a local extension (outside the vendor's
+  1..=100/129..=255 space): "cover the house" — discharge what the house
+  imports, store a PV surplus, grid net driven toward 0.
+- Slot indices follow local wall-clock quarters (`localtime`, the same
+  clock Home Assistant schedules use): on DST days the skipped hour's slots
+  do not run and the repeated hour's slots run twice.
 
 ## Emulator bench
 

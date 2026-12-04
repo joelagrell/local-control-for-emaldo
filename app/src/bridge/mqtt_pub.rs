@@ -213,7 +213,7 @@ fn run(bridge: Arc<Bridge>) {
             let dev2 = dev_id.clone();
             c.set_on_connect(Arc::new(move || {
                 let Some(c) = weak.upgrade() else { return };
-                discovery::publish_availability(&c, &prefix);
+                discovery::publish_availability(&c, &prefix, "bridge");
                 if discover {
                     // The two energy-total entities are only configured when a
                     // meter is present. The bridge always integrates its own
@@ -244,13 +244,13 @@ fn run(bridge: Arc<Bridge>) {
         let age = crate::telemetry::now_unix().saturating_sub(st.updated_at);
         match if age > FRESH_S { None } else { Some(st) } {
             Some(st) => {
-                discovery::publish_state(c, &prefix, &st);
+                discovery::publish_state(c, &prefix, &st, &bridge.cfg.get().policy);
                 // Home Assistant only clears the unavailable flag on an
                 // availability message, so going back to reporting has to say
                 // so - not just push numbers.
                 if !online {
                     online = true;
-                    discovery::publish_availability(c, &prefix);
+                    discovery::publish_availability(c, &prefix, "bridge");
                 }
             }
             // No fresh report (module offline, or vendor mode where the

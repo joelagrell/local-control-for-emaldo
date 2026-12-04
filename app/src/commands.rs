@@ -34,6 +34,46 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ key: args })
 }
 
+/// Deadline for a one-shot override table. Default: 24 h from now. An
+/// external controller can pin an absolute deadline instead — `until`
+/// (unix seconds) or `expires_in` (seconds from now) — so a table written
+/// mid-quarter cannot re-run that quarter tomorrow if the controller is
+/// gone. Deadlines only make sense for one-shot tables.
+fn override_deadline(
+    args: &serde_json::Value,
+    repeat: bool,
+    clearing: bool,
+    now: u64,
+) -> Result<u64, String> {
+    let until = args["until"].as_u64();
+    let expires_in = args["expires_in"].as_u64();
+    if until.is_some() && expires_in.is_some() {
+        return Err("give either until or expires_in, not both".into());
+    }
+    if clearing || repeat {
+        if until.is_some() || expires_in.is_some() {
+            return Err("until/expires_in only applies to a one-shot table".into());
+        }
+        return Ok(0);
+    }
+    match (until, expires_in) {
+        (Some(t), None) => {
+            if t <= now {
+                return Err(format!("until {t} is not in the future"));
+            }
+            Ok(t)
+        }
+        (None, Some(d)) => {
+            if d == 0 {
+                return Err("expires_in must be positive".into());
+            }
+            Ok(now + d)
+        }
+        (None, None) => Ok(now + 24 * 3600),
+        (Some(_), Some(_)) => unreachable!(),
+    }
+}
+
 pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<String, String> {
     let args = &scalar_arg(cmd, args);
     ctx.telem
@@ -104,11 +144,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 _ => false,
             };
             let n = slots.len();
-            let until = if n == 0 || repeat {
-                0
-            } else {
-                crate::telemetry::now_unix() + 24 * 3600
-            };
+            let until = override_deadline(args, repeat, n == 0, crate::telemetry::now_unix())?;
             update_config(ctx, |c| {
                 c.policy.override_slots = slots;
                 if let Some(h) = high {
@@ -120,12 +156,26 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 c.policy.override_repeat = repeat;
                 c.policy.override_until = until;
             })?;
-            Ok(if n == 0 {
-                "override cleared".into()
-            } else if repeat {
+            if n == 0 {
+                // A clear is a hand-back: in auto mode the policy engine is
+                // hands-off, so the last slot's setpoint would keep running
+                // against hardware that nobody steers any more. One gated
+                // 0 W write stops the battery; the gates (writes_enabled,
+                // rate limit) still apply.
+                if ctx.cfg.get().policy.mode == "auto" {
+                    ctx.ctrl.request_system(
+                        crate::regs::hs_control::MAX_POWER,
+                        0,
+                        "cmd",
+                        "set_override clear: stop setpoint",
+                    );
+                }
+                return Ok("override cleared (setpoint stopped)".into());
+            }
+            Ok(if repeat {
                 format!("override set ({n} slots, repeats daily)")
             } else {
-                format!("override set ({n} slots, one-shot: each slot runs once, cleared after 24 h)")
+                format!("override set ({n} slots, one-shot, until {until})")
             })
         }
         // Direct register write for the controlled live window. Passes
@@ -202,5 +252,50 @@ mod scalar_payload {
     fn objects_pass_through() {
         let o = serde_json::json!({"percent": 15});
         assert_eq!(scalar_arg("set_reserve", &o), o);
+    }
+}
+
+#[cfg(test)]
+mod override_deadlines {
+    use super::override_deadline;
+
+    const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn default_is_24h() {
+        assert_eq!(override_deadline(&serde_json::json!({}), false, false, NOW), Ok(NOW + 24 * 3600));
+    }
+
+    #[test]
+    fn absolute_until_and_relative_expiry() {
+        assert_eq!(
+            override_deadline(&serde_json::json!({"until": NOW + 900}), false, false, NOW),
+            Ok(NOW + 900)
+        );
+        assert_eq!(
+            override_deadline(&serde_json::json!({"expires_in": 1800}), false, false, NOW),
+            Ok(NOW + 1800)
+        );
+    }
+
+    #[test]
+    fn bad_deadlines_are_refused() {
+        assert!(override_deadline(&serde_json::json!({"until": NOW}), false, false, NOW).is_err());
+        assert!(override_deadline(&serde_json::json!({"until": NOW - 5}), false, false, NOW).is_err());
+        assert!(override_deadline(&serde_json::json!({"expires_in": 0}), false, false, NOW).is_err());
+        assert!(
+            override_deadline(&serde_json::json!({"until": NOW + 900, "expires_in": 900}), false, false, NOW)
+                .is_err()
+        );
+        // A repeating table has no deadline.
+        assert!(override_deadline(&serde_json::json!({"until": NOW + 900}), true, false, NOW).is_err());
+        // ... and neither does a clear.
+        assert!(override_deadline(&serde_json::json!({"expires_in": 900}), false, true, NOW).is_err());
+    }
+
+    #[test]
+    fn repeating_and_clearing_have_no_deadline() {
+        assert_eq!(override_deadline(&serde_json::json!({}), true, false, NOW), Ok(0));
+        assert_eq!(override_deadline(&serde_json::json!({}), false, true, NOW), Ok(0));
     }
 }

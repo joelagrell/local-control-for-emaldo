@@ -9,13 +9,30 @@
 use crate::mqtt::Client;
 use crate::telemetry::State;
 
-pub fn publish_state(c: &Client, base: &str, st: &State) {
+pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config::PolicyConfig) {
     let base = base.trim_end_matches('/');
     let p = |t: &str, v: serde_json::Value| {
         if let Ok(b) = serde_json::to_vec(&v) {
             c.publish(&format!("{base}/{t}"), &b, 0);
         }
     };
+    // The settings and override table, so an external controller can read
+    // back what it wrote (the number/select entities' stat_t topics live
+    // here too).
+    p("policy/reserve_percent", policy.reserve_percent.into());
+    p("policy/charge_limit_w", policy.charge_limit_w.into());
+    p("policy/discharge_limit_w", policy.discharge_limit_w.into());
+    p("policy/grid_limit_w", policy.grid_limit_w.into());
+    p(
+        "policy/override",
+        serde_json::json!({
+            "slots": policy.override_slots,
+            "repeat": policy.override_repeat,
+            "until": policy.override_until,
+            "high": policy.override_high,
+            "low": policy.override_low,
+        }),
+    );
     if let Some(v) = optimizer_values(st) {
         for (t, val) in v {
             p(t.as_str(), val);
@@ -90,11 +107,15 @@ pub fn publish_state(c: &Client, base: &str, st: &State) {
     }
 }
 
-/// Retained availability flag. Kept separate from the configs so it is
-/// published even when Home Assistant discovery is turned off.
-pub fn publish_availability(c: &Client, base: &str) {
+/// Retained availability flag plus the role marker. Kept separate from the
+/// configs so they are published even when Home Assistant discovery is off.
+/// An external controller can require `<base>/role` before steering (and the
+/// discovery device's sw_version); the availability last will takes the
+/// retained role offline with the publisher, so a stale role cannot mislead.
+pub fn publish_availability(c: &Client, base: &str, role: &str) {
     let base = base.trim_end_matches('/');
     c.publish_retained(&format!("{base}/status"), b"online");
+    c.publish_retained(&format!("{base}/role"), role.as_bytes());
 }
 
 /// The policy engine's and write controller's own topics: what was decided,

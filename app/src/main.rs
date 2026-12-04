@@ -1038,11 +1038,14 @@ fn main() {
             let prefix = cfg.mqtt.topic_prefix.clone();
             let telem2 = telem.clone();
             let cmd_prefix = format!("{prefix}/cmd/");
+            let resp_prefix = format!("{}/resp/", prefix.trim_end_matches('/'));
             let handler: mqtt::Handler = {
                 let store = store.clone();
                 let telem = telem.clone();
                 let ctrl = ctrl.clone();
                 let cmd_prefix = cmd_prefix.clone();
+                let resp_prefix = resp_prefix.clone();
+                let weak = Arc::downgrade(&mc);
                 Arc::new(move |m: mqtt::Message| {
                     if let Some(cmd) = m.topic.strip_prefix(&cmd_prefix) {
                         let args: serde_json::Value =
@@ -1053,9 +1056,21 @@ fn main() {
                             ctrl: ctrl.clone(),
                             walk: None,
                         };
-                        match commands::dispatch(cmd, &args, &ctx) {
-                            Ok(msg) => telem.add_event("info", "mqtt", format!("cmd {cmd}: {msg}")),
-                            Err(e) => telem.add_event("warn", "mqtt", format!("cmd {cmd} failed: {e}")),
+                        // Every command answers on <prefix>/resp/<cmd> so an
+                        // external controller can confirm the write. Not
+                        // retained: a stale answer must not confirm a new write.
+                        let reply = match commands::dispatch(cmd, &args, &ctx) {
+                            Ok(msg) => {
+                                telem.add_event("info", "mqtt", format!("cmd {cmd}: {msg}"));
+                                serde_json::json!({"ok": true, "result": msg})
+                            }
+                            Err(e) => {
+                                telem.add_event("warn", "mqtt", format!("cmd {cmd} failed: {e}"));
+                                serde_json::json!({"ok": false, "error": e})
+                            }
+                        };
+                        if let (Some(mc), Ok(b)) = (weak.upgrade(), serde_json::to_vec(&reply)) {
+                            mc.publish(&format!("{resp_prefix}{cmd}"), &b, 1);
                         }
                     } else {
                         telem2.add_event(
@@ -1090,7 +1105,7 @@ fn main() {
                 let weak = Arc::downgrade(&mc);
                 mc.set_on_connect(Arc::new(move || {
                     let Some(c) = weak.upgrade() else { return };
-                    discovery::publish_availability(&c, &base);
+                    discovery::publish_availability(&c, &base, "driver");
                     if discover {
                         let n = discovery::publish_discovery(
                             &c, &dpfx, &dev2, &name, &telem3.current(), &base, &uniq,
@@ -1119,7 +1134,7 @@ fn main() {
                             continue;
                         }
                         if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
-                            discovery::publish_state(mc, &cfg.mqtt.topic_prefix, &st);
+                            discovery::publish_state(mc, &cfg.mqtt.topic_prefix, &st, &cfg.policy);
                         }
                     }
                     Err(_) => return,

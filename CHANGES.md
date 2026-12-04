@@ -2,6 +2,31 @@
 
 Dated entries, newest first.
 
+## v0.5.5 — 2026-12-04
+
+Safe external control over MQTT (GitHub issue #4, from the SpotNav
+integration):
+
+- `<prefix>/role` (retained) names the publishing role (`driver`/`bridge`);
+  together with the discovery device's `sw_version` (0.5.2) a controller
+  can require driver >= 0.5.0 before steering.
+- `set_override` takes an absolute deadline for one-shot tables: `"until"`
+  (unix) or `"expires_in"` (seconds), default unchanged at 24 h — a table
+  written mid-quarter can no longer re-run that quarter the next day when
+  the controller is gone.
+- Clearing the override table in `auto` mode writes one gated 0 W setpoint,
+  so a clear is a hand-back instead of "the last slot keeps running".
+- Slot value **101** ("cover the house", a local extension outside the
+  vendor's value space): discharge what the house imports, store a PV
+  surplus — grid net driven toward 0, clamped by the usual limits/reserve.
+- The settings and the override table are published for read-back:
+  `<prefix>/policy/{reserve_percent,charge_limit_w,discharge_limit_w,
+  grid_limit_w}` and `<prefix>/policy/override` (slots/repeat/until/high/low).
+- Every MQTT command answers on `<prefix>/resp/<command>` with
+  `{"ok":...}` — a write can be confirmed.
+- Confirmed + documented: slot indices follow local wall-clock quarters
+  (`localtime_r`), i.e. exactly what Home Assistant does on DST days.
+
 ## v0.5.4 — 2026-12-04
 
 Periodic balancing charge (the vendor's `full_charge_interval` equivalent):
