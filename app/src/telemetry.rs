@@ -92,6 +92,11 @@ pub struct PolicyInfo {
     pub self_consumption_w: f64,
     /// Cost-aware plan (present when mode = "optimize").
     pub plan: crate::optimizer::Plan,
+    /// Active planner id ("greedy" | "dp" | a third-party id), from the
+    /// config. Lets consumers tell "quick" from "optimal" when mode is
+    /// optimize.
+    #[serde(default)]
+    pub planner: String,
 }
 
 /// Inverter sleep state (sleep.rs), driven by the optimizer's sleep slots.

@@ -259,7 +259,7 @@ never with a second URL. Session cookie `emaldo_sid`, CSRF header
 | `POST /api/v1/password` | change the operator password (PBKDF2, 100k) | both |
 | `POST /api/v1/role` | hand over to the other systemd unit | both |
 | `POST /api/v1/walk` | read-only slave walk 1–10, 240–250 (result in `raw.slave_walk`) | driver |
-| `POST /api/v1/cmd` | Phase-2 commands: `set_mode`, `set_charge_limit`, `set_discharge_limit`, `set_reserve`, `set_grid_limit`, `set_override`, `write_register` (gated), `read_register` (read-only), `rollback`, `walk` | driver |
+| `POST /api/v1/cmd` | Phase-2 commands: `set_mode`, `set_charge_limit`, `set_discharge_limit`, `set_reserve`, `set_grid_limit`, `set_override`, `set_override_default`, `write_register` (gated), `read_register` (read-only), `rollback`, `walk` | driver |
 | `/api/v1/schedule`, `/api/v1/settings/*`, `/api/v1/mode`, `/api/v1/lte`, `/api/v1/backups`, `/api/v1/restart`, `/api/v1/refresh`, `/api/v1/logs`, `/api/v1/relay` | vendor-front verb (see `BRIDGE.md`) | bridge |
 
 All writes pass the controller gates: writable table (HiSolar
@@ -272,10 +272,14 @@ the config. Rollback: `POST /api/v1/cmd {"cmd":"rollback"}` or
 
 State topics under `<topic_prefix>/...` (`grid/net_w`,
 `battery/soc_percent`, `pv/power_w`, `load/net_w`, `inverter/N/...`,
-`mcu/...`, and - once the policy engine has ticked - `policy/mode`,
+`mcu/...`, and - once the policy engine has ticked - `policy/mode`
+(**retained**, and one of `auto`, `quick`, `optimal`, `idle`, `charge`,
+`discharge`: the two Cost-optimizer planners are `quick` (greedy) and
+`optimal` (DP), so a controller can tell when the box plans for itself),
 `policy/setpoint_w`, `policy/reason`, `policy/status` (plan summary as entity
-attributes), `control/writes_enabled`, `control/write_count`,
-`control/last_result`), availability `<topic_prefix>/status`, discovery configs under
+attributes), `policy/override_default`, `control/writes_enabled`,
+`control/write_count`, `control/last_result`), availability
+`<topic_prefix>/status`, discovery configs under
 `homeassistant/sensor/<device-id>/<object>/config`. Both the availability flag
 and the configs are published **retained, QoS 1**: without retain, Home
 Assistant never received them (it subscribes after the publish and a non-retained
@@ -313,10 +317,26 @@ not retained) with `{"ok": true, "result": ...}` or `{"ok": false,
   controller is gone.
 - Clearing the table (`"slots": []`) in `auto` mode also writes one gated
   0 W setpoint, so a clear is a safe hand-back, not "last slot keeps
-  running".
+  running". The same applies when a one-shot table expires: past `until`,
+  in `auto` with `override_default = 0x80`, the engine writes the same gated
+  0 W so the last slot's setpoint does not keep running.
+- `override_default` (`<prefix>/policy/override_default`, set with
+  `set_override_default` or `set_override`'s `"default"` field) chooses what an
+  **empty** table or a **`0x80`** quarter means in `auto` mode: `0x80` = idle
+  (hands-off, default) or `101` = cover the house. A controller can therefore
+  hand back to "cover the house" with `override_default = 101` instead of
+  writing a daily 96×101 table.
 - Slot value **101** is a local extension (outside the vendor's
-  1..=100/129..=255 space): "cover the house" — discharge what the house
-  imports, store a PV surplus, grid net driven toward 0.
+  1..=100/129..=255 space): "cover the house" — the setpoint targets the
+  *house's own demand*, `battery.power_w − grid.net_w` (grid net already
+  includes the battery, so using it directly made the loop oscillate), i.e.
+  discharge what the house imports and store a PV surplus.
+- `set_override` that only extends `until` (identical table/repeat/high/low/
+  default) is applied in RAM only — no config save — so frequent renewals do
+  not rewrite the config file every few minutes.
+- Every reply echoes an optional correlation id: send `"id": ...` with a
+  command and the `resp/<command>` payload carries it back as `"id"`, so a
+  controller can match a reply to its own request.
 - Slot indices follow local wall-clock quarters (`localtime`, the same
   clock Home Assistant schedules use): on DST days the skipped hour's slots
   do not run and the repeated hour's slots run twice.

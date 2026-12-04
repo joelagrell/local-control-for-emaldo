@@ -21,6 +21,22 @@ pub struct CmdCtx {
 /// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
 /// command handlers read a named field. Wrap a scalar into the field that
 /// command expects so both callers work unchanged.
+/// Map "quick"/"optimal" to (mode, planner); pass plain modes through.
+fn mode_and_planner(mode: &str) -> Result<(&'static str, Option<&'static str>), String> {
+    match mode {
+        "quick" => Ok(("optimize", Some("greedy"))),
+        "optimal" => Ok(("optimize", Some("dp"))),
+        "auto" => Ok(("auto", None)),
+        "idle" => Ok(("idle", None)),
+        "charge" => Ok(("charge", None)),
+        "discharge" => Ok(("discharge", None)),
+        "optimize" => Ok(("optimize", None)),
+        other => Err(format!(
+            "invalid mode {other:?} (auto|quick|optimal|idle|charge|discharge|optimize)"
+        )),
+    }
+}
+
 fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
     if args.is_object() {
         return args.clone();
@@ -81,11 +97,22 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
     match cmd {
         "set_mode" => {
             let mode = args["mode"].as_str().ok_or("missing mode")?;
-            if !["auto", "idle", "charge", "discharge", "optimize"].contains(&mode) {
-                return Err(format!("invalid mode {mode:?} (auto|idle|charge|discharge|optimize)"));
-            }
-            update_config(ctx, |c| c.policy.mode = mode.to_string())?;
-            Ok(format!("mode set to {mode}"))
+            // "quick" / "optimal" are the two Cost-optimizer planners; they map
+            // to mode=optimize + the matching planner, so an HA select whose
+            // state is the modes topic (auto|quick|optimal|idle|…) round-trips.
+            let (mode, planner) = mode_and_planner(mode)?;
+            update_config(ctx, |c| {
+                c.policy.mode = mode.to_string();
+                if let Some(p) = planner {
+                    c.policy.optimizer.planner = p.to_string();
+                }
+            })?;
+            let label = match planner {
+                Some("dp") => "optimal",
+                Some(_) => "quick",
+                None => mode,
+            };
+            Ok(format!("mode set to {label}"))
         }
         "set_charge_limit" => {
             let w = args["watts"].as_i64().ok_or("missing watts")?;
@@ -145,24 +172,57 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             };
             let n = slots.len();
             let until = override_deadline(args, repeat, n == 0, crate::telemetry::now_unix())?;
-            update_config(ctx, |c| {
-                c.policy.override_slots = slots;
-                if let Some(h) = high {
-                    c.policy.override_high = h;
+            // Optional default (empty-table / 0x80 meaning) in the same call.
+            let default = args["default"].as_u64().map(|v| v as u8);
+            if let Some(d) = default {
+                if !matches!(d, 0x80 | 0x00 | 101) {
+                    return Err("default must be 0x80 (idle), 0x00 or 101 (cover house)".into());
                 }
-                if let Some(l) = low {
-                    c.policy.override_low = l;
+            }
+            // A renewal that only moves `until` (same table, same repeat/high/
+            // low/default) and keeps the table non-empty changes nothing the
+            // controller relies on, so keep it in RAM and skip the disk write —
+            // a 5-minute renewal would otherwise rewrite the config 288×/day.
+            let cur = ctx.cfg.get();
+            let content_unchanged = n > 0
+                && cur.policy.override_slots == slots
+                && cur.policy.override_repeat == repeat
+                && default.is_none_or(|d| d == cur.policy.override_default)
+                && high.is_none_or(|h| h == cur.policy.override_high)
+                && low.is_none_or(|l| l == cur.policy.override_low);
+            if content_unchanged {
+                let mut cfg = cur.clone();
+                cfg.policy.override_until = until;
+                if let Some(d) = default {
+                    cfg.policy.override_default = d;
                 }
-                c.policy.override_repeat = repeat;
-                c.policy.override_until = until;
-            })?;
+                ctx.cfg.set_runtime(cfg);
+            } else {
+                update_config(ctx, |c| {
+                    c.policy.override_slots = slots;
+                    if let Some(h) = high {
+                        c.policy.override_high = h;
+                    }
+                    if let Some(l) = low {
+                        c.policy.override_low = l;
+                    }
+                    if let Some(d) = default {
+                        c.policy.override_default = d;
+                    }
+                    c.policy.override_repeat = repeat;
+                    c.policy.override_until = until;
+                })?;
+            }
             if n == 0 {
                 // A clear is a hand-back: in auto mode the policy engine is
                 // hands-off, so the last slot's setpoint would keep running
                 // against hardware that nobody steers any more. One gated
                 // 0 W write stops the battery; the gates (writes_enabled,
-                // rate limit) still apply.
-                if ctx.cfg.get().policy.mode == "auto" {
+                // rate limit) still apply. Skip it when override_default is an
+                // active action (e.g. 101), since the next tick then drives
+                // that instead of idling.
+                let pol = ctx.cfg.get().policy;
+                if pol.mode == "auto" && pol.override_default == 0x80 {
                     ctx.ctrl.request_system(
                         crate::regs::hs_control::MAX_POWER,
                         0,
@@ -177,6 +237,19 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             } else {
                 format!("override set ({n} slots, one-shot, until {until})")
             })
+        }
+        "set_override_default" => {
+            // What an empty table / 0x80 quarter means in auto mode:
+            // 0x80 = idle (hands-off, default), 101 = cover the house.
+            let v = args["value"]
+                .as_u64()
+                .or_else(|| args["default"].as_u64())
+                .ok_or("missing value")? as u8;
+            if !matches!(v, 0x80 | 0x00 | 101) {
+                return Err("override_default must be 0x80 (idle), 0x00 or 101 (cover house)".into());
+            }
+            update_config(ctx, |c| c.policy.override_default = v)?;
+            Ok(format!("override_default set to {v:#04x}"))
         }
         // Direct register write for the controlled live window. Passes
         // every control gate (table, range, rate limit, writes_enabled).
@@ -297,5 +370,23 @@ mod override_deadlines {
     fn repeating_and_clearing_have_no_deadline() {
         assert_eq!(override_deadline(&serde_json::json!({}), true, false, NOW), Ok(0));
         assert_eq!(override_deadline(&serde_json::json!({}), false, true, NOW), Ok(0));
+    }
+}
+
+#[cfg(test)]
+mod mode_mapping {
+    use super::mode_and_planner;
+
+    #[test]
+    fn quick_and_optimal_select_the_planner() {
+        assert_eq!(mode_and_planner("quick"), Ok(("optimize", Some("greedy"))));
+        assert_eq!(mode_and_planner("optimal"), Ok(("optimize", Some("dp"))));
+    }
+
+    #[test]
+    fn plain_modes_pass_through() {
+        assert_eq!(mode_and_planner("auto"), Ok(("auto", None)));
+        assert_eq!(mode_and_planner("optimize"), Ok(("optimize", None)));
+        assert!(mode_and_planner("bogus").is_err());
     }
 }

@@ -2,6 +2,33 @@
 
 Dated entries, newest first.
 
+## v0.9.0 — 2026-12-04
+
+External-control ergonomics and fixes requested by the SpotNav developer.
+
+- **One-shot expiry in auto writes 0 W.** When a one-shot override table
+  expires in `auto` mode (with the default idle hand-back), the engine now
+  writes the same gated 0 W setpoint as an explicit clear, instead of leaving
+  the last slot's setpoint running.
+- **Slot 101 no longer oscillates.** "Cover the house" now targets the house's
+  own demand (`battery.power_w − grid.net_w`) rather than raw `grid.net_w`,
+  which already included the battery and made the setpoint swing.
+- **`override_default` setting.** What an empty table or a `0x80` quarter means
+  in `auto`: `0x80` = idle (default) or `101` = cover the house. Published at
+  `<prefix>/policy/override_default`; set via `set_override_default` or
+  `set_override`'s `"default"`. Lets a controller hand back to "cover the
+  house" without a daily 96×101 table.
+- **Renewals no longer rewrite the config.** A `set_override` that only extends
+  `until` (same table) is applied in RAM only, so frequent 5-minute renewals
+  don't save the config 288×/day.
+- **Correlation id in `resp/`.** A command may carry `"id"`; the
+  `resp/<command>` reply echoes it as `"id"`.
+- **Retained `policy/mode` with planner distinction.** `policy/mode` is now
+  published retained and is one of `auto`, `quick` (greedy), `optimal` (DP),
+  `idle`, `charge`, `discharge`, so a controller (and the HA `work_mode`
+  select, whose options now match) can tell when the box plans for itself.
+  `set_mode` accepts `quick`/`optimal` and maps them to optimize + planner.
+
 ## v0.8.2 — 2026-12-04
 
 - **DP planner can sleep**: the Optimal plan now marks long battery-idle,

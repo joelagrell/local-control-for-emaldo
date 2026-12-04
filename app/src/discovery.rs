@@ -9,7 +9,51 @@
 use crate::mqtt::Client;
 use crate::telemetry::State;
 
+/// The externally meaningful mode: distinguishes the two Cost-optimizer
+/// planners ("quick" = greedy, "optimal" = DP) from the plain modes, so a
+/// controller can tell when the box plans for itself and keep its hands off.
+/// `auto` and the manual modes pass through unchanged.
+pub fn mode_label(st: &State) -> String {
+    match st.policy.mode.as_str() {
+        "optimize" => match st.policy.planner.as_str() {
+            "dp" => "optimal".to_string(),
+            _ => "quick".to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// Last retained `policy/mode` published per base topic, so the retained
+/// update is sent only on change (not on every telemetry tick).
+static LAST_MODE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn publish_mode_retained(c: &Client, base: &str, st: &State) {
+    if st.policy.mode.is_empty() {
+        return;
+    }
+    let label = mode_label(st);
+    let changed = {
+        let mut g = LAST_MODE.lock().unwrap();
+        match g.iter_mut().find(|(b, _)| b == base) {
+            Some(entry) if entry.1 == label => false,
+            Some(entry) => {
+                entry.1 = label.clone();
+                true
+            }
+            None => {
+                g.push((base.to_string(), label.clone()));
+                true
+            }
+        }
+    };
+    if changed {
+        c.publish_retained(&format!("{base}/policy/mode"), label.as_bytes());
+    }
+}
+
 pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config::PolicyConfig) {
+    let base = base.trim_end_matches('/');
+    publish_mode_retained(c, base, st);
     let base = base.trim_end_matches('/');
     let p = |t: &str, v: serde_json::Value| {
         if let Ok(b) = serde_json::to_vec(&v) {
@@ -23,6 +67,7 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("policy/charge_limit_w", policy.charge_limit_w.into());
     p("policy/discharge_limit_w", policy.discharge_limit_w.into());
     p("policy/grid_limit_w", policy.grid_limit_w.into());
+    p("policy/override_default", policy.override_default.into());
     p(
         "policy/override",
         serde_json::json!({
@@ -127,7 +172,7 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
         return None;
     }
     Some(vec![
-        ("policy/mode".into(), st.policy.mode.clone().into()),
+        ("policy/mode".into(), mode_label(st).into()),
         ("policy/setpoint_w".into(), st.policy.setpoint_w.into()),
         ("policy/reason".into(), st.policy.reason.clone().into()),
         (
@@ -154,7 +199,8 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
         (
             "policy/status".into(),
             serde_json::json!({
-                "mode": st.policy.mode,
+                "mode": mode_label(st),
+                "planner": st.policy.planner,
                 "setpoint_w": st.policy.setpoint_w,
                 "reason": st.policy.reason,
                 "plan_slots": st.policy.plan.slots.len(),
@@ -254,7 +300,7 @@ pub fn publish_discovery(
     add("select", "work_mode", "Work mode", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
-        "options": ["auto", "idle", "charge", "discharge", "optimize"],
+        "options": ["auto", "quick", "optimal", "idle", "charge", "discharge"],
         "entity_category": "config"}));
     add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
         "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));
@@ -339,8 +385,22 @@ fn uniq_id(prefix: &str, device_id: &str, object_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{optimizer_values, uniq_id};
+    use super::{mode_label, optimizer_values, uniq_id};
     use crate::telemetry::State;
+
+    #[test]
+    fn mode_label_distinguishes_planners() {
+        let mut st = State::default();
+        st.policy.mode = "auto".into();
+        assert_eq!(mode_label(&st), "auto");
+        st.policy.mode = "optimize".into();
+        st.policy.planner = "greedy".into();
+        assert_eq!(mode_label(&st), "quick");
+        st.policy.planner = "dp".into();
+        assert_eq!(mode_label(&st), "optimal");
+        st.policy.mode = "idle".into();
+        assert_eq!(mode_label(&st), "idle");
+    }
 
     #[test]
     fn unique_id_honours_the_configured_namespace() {
@@ -374,14 +434,18 @@ mod tests {
 
     #[test]
     fn the_optimizer_topics_carry_the_decision_and_the_write_result() {
-        let vals = optimizer_values(&state_with_policy()).expect("policy is on");
+        let mut stp = state_with_policy();
+        stp.policy.planner = "dp".into();
+        let vals = optimizer_values(&stp).expect("policy is on");
         let get = |t: &str| {
             vals.iter()
                 .find(|(k, _)| k == t)
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default()
         };
-        assert_eq!(get("policy/mode"), serde_json::json!("optimize"));
+        // optimize + dp → "optimal" (quick = greedy). This is the mode a
+        // controller reads to know the box is planning for itself.
+        assert_eq!(get("policy/mode"), serde_json::json!("optimal"));
         assert_eq!(get("policy/setpoint_w"), serde_json::json!(-1200));
         assert_eq!(
             get("control/writes_enabled"),

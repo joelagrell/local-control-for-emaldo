@@ -1068,7 +1068,7 @@ fn main() {
                         // Every command answers on <prefix>/resp/<cmd> so an
                         // external controller can confirm the write. Not
                         // retained: a stale answer must not confirm a new write.
-                        let reply = match commands::dispatch(cmd, &args, &ctx) {
+                        let mut reply = match commands::dispatch(cmd, &args, &ctx) {
                             Ok(msg) => {
                                 telem.add_event("info", "mqtt", format!("cmd {cmd}: {msg}"));
                                 serde_json::json!({"ok": true, "result": msg})
@@ -1078,6 +1078,13 @@ fn main() {
                                 serde_json::json!({"ok": false, "error": e})
                             }
                         };
+                        // Echo an optional correlation id so a controller can
+                        // match the reply to its own request unambiguously.
+                        if let Some(id) = args.get("id") {
+                            if !id.is_null() {
+                                reply["id"] = id.clone();
+                            }
+                        }
                         if let (Some(mc), Ok(b)) = (weak.upgrade(), serde_json::to_vec(&reply)) {
                             mc.publish(&format!("{resp_prefix}{cmd}"), &b, 1);
                         }

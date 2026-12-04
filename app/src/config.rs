@@ -287,6 +287,13 @@ pub struct PolicyConfig {
     pub override_high: u8,
     #[serde(default = "default_marker_low")]
     pub override_low: u8,
+    /// What an empty override table — or a 0x80 ("no override") quarter —
+    /// means in auto mode: 0x80 = idle (today's behaviour), 101 = cover the
+    /// house (self-use: battery supplies the house's own demand). Lets a
+    /// controller hand back to "cover the house" without a daily 96-slot
+    /// table. Applied only in auto mode; otherwise the mode decides.
+    #[serde(default = "default_override_default")]
+    pub override_default: u8,
     /// Cost-aware optimizer settings (used when mode = "optimize").
     #[serde(default)]
     pub optimizer: OptimizerConfig,
@@ -499,6 +506,9 @@ fn default_marker_high() -> u8 {
 fn default_marker_low() -> u8 {
     20
 }
+fn default_override_default() -> u8 {
+    0x80
+}
 fn default_power_scale() -> i32 {
     10
 }
@@ -527,6 +537,7 @@ impl Default for PolicyConfig {
             override_until: 0,
             override_high: default_marker_high(),
             override_low: default_marker_low(),
+            override_default: default_override_default(),
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
         }

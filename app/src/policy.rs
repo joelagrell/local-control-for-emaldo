@@ -117,6 +117,15 @@ impl Engine {
                     "policy",
                     "one-shot schedule override expired after 24 h — cleared",
                 );
+                // In auto mode an empty table writes nothing, so the last
+                // slot's setpoint would keep running — but only when the
+                // effective default is idle (0x80). If override_default is an
+                // active action (e.g. 101 cover-the-house), the next tick
+                // simply drives that instead, so no stop is needed.
+                if cfg.mode == "auto" && cfg.override_default == 0x80 {
+                    self.act.apply(0, "one-shot override expired: stop setpoint");
+                    last_sent = None;
+                }
             }
 
             // Balancing charge bookkeeping: compute_optimized reads the same
@@ -314,6 +323,7 @@ impl Engine {
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
                 s.policy.mode = cfg.mode.clone();
+                s.policy.planner = cfg.optimizer.planner.clone();
                 s.policy.setpoint_w = setpoint_w;
                 s.policy.reason = reason.clone();
                 s.policy.summary = summary;
@@ -324,7 +334,10 @@ impl Engine {
                 s.control.last_plain = cs.last_plain.clone();
                 s.control.snapshot_taken = cs.snapshot_taken;
             });
-            if cfg.mode == "auto" && cfg.override_slots.is_empty() {
+            if cfg.mode == "auto"
+                && cfg.override_slots.is_empty()
+                && cfg.override_default == 0x80
+            {
                 last_sent = None; // hands off; next non-auto tick writes fresh
                 continue;
             }
@@ -899,6 +912,23 @@ fn compute_plan(
     (w, plan.reason.clone(), plan)
 }
 
+/// Map an override slot code to the action string for `compute_setpoint`.
+/// Shared by the table lookup and the `override_default` fallback so both
+/// interpret 0x00 / 1..=100 / 101 / 129..=255 identically.
+fn action_for_slot(p: &crate::config::PolicyConfig, slot: u8, soc: f64) -> String {
+    match slot {
+        0x80 => p.mode.clone(), // no override: keep the static mode
+        0x00 => "idle".into(),
+        1..=100 => if soc < slot as f64 { "charge" } else { "idle" }.into(),
+        101 => "selfuse".into(),
+        102..=127 => p.mode.clone(), // invalid per spec
+        _ => {
+            let target = 256 - slot as u32;
+            if soc > target as f64 { "discharge" } else { "idle" }.into()
+        }
+    }
+}
+
 /// Compute the desired battery power setpoint in watts (+ = charge).
 /// Returns (setpoint, human-readable reason).
 pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> (i32, String) {
@@ -914,7 +944,14 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             let slot = p.override_slots[idx];
             slot_note = format!(" slot[{idx}]={slot:#04x};");
             match slot {
-                0x80 => {} // no override: keep mode
+                // 0x80 = "no override". In auto mode this falls back to the
+                // configured override_default (idle or cover-the-house);
+                // otherwise the static mode decides.
+                0x80 => {
+                    if p.mode == "auto" && p.override_default != 0x80 {
+                        action = action_for_slot(p, p.override_default, soc);
+                    }
+                }
                 0x00 => action = "idle".into(),
                 1..=100 => {
                     action = if soc < slot as f64 { "charge".into() } else { "idle".into() };
@@ -930,6 +967,11 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
                 }
             }
         }
+    } else if p.mode == "auto" && p.override_default != 0x80 {
+        // Empty table in auto: the configured default (e.g. cover the house)
+        // instead of idling. This is what lets a controller hand back to
+        // "cover the house" without a daily 96-slot table.
+        action = action_for_slot(p, p.override_default, soc);
     }
 
     let mut w: i32 = match action.as_str() {
@@ -948,9 +990,16 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             }
         }
         "selfuse" => {
-            // grid.net_w: + = import. Discharging (-) cancels an import,
-            // charging (+) absorbs an export.
-            let want = -(st.grid.net_w.round() as i32);
+            // Cover only the house's own demand. grid.net_w already includes
+            // the battery's current power, so subtracting battery.power_w
+            // gives the house load independent of what the battery is doing —
+            // otherwise the setpoint feeds back on itself and oscillates
+            // (swinging between −limit and 0, or sitting near half).
+            //   house = grid.net_w − battery.power_w   (+ = import)
+            // To reach 0 W at the grid the battery must supply `house`:
+            //   battery_power = −house = battery.power_w − grid.net_w
+            let house = st.grid.net_w - st.battery.power_w;
+            let want = -house.round() as i32;
             want.clamp(-p.discharge_limit_w.max(0), p.charge_limit_w.max(0))
         }
         "idle" => 0,
@@ -1224,6 +1273,44 @@ mod tests {
         let mut s2 = state_with_soc(50.0);
         s2.grid.net_w = 800.0;
         assert_eq!(compute_setpoint(&c, &s2).0, 0);
+    }
+
+    #[test]
+    fn selfuse_uses_house_load_not_raw_grid() {
+        // The setpoint must target the house demand, excluding the battery's
+        // own contribution — otherwise it oscillates. House = grid − battery.
+        // Here the battery is already discharging 800 W and the house draws
+        // 1000 W, so the grid reads 200 W import: the target is still −1000
+        // (the house), not −200 (which would starve the house), and it is
+        // stable if fed back (grid → 0 with battery at −1000).
+        let mut c = cfg_with("auto");
+        c.override_slots = vec![101u8; 96];
+        let mut s = state_with_soc(60.0);
+        s.grid.net_w = 200.0;
+        s.battery.power_w = -800.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -1000);
+        // Feeding the result back (battery −1000, house 1000) yields grid 0,
+        // and the target stays −1000 — no oscillation.
+        s.grid.net_w = 0.0;
+        s.battery.power_w = -1000.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -1000);
+    }
+
+    #[test]
+    fn override_default_cover_house_in_auto() {
+        // Empty table + auto + override_default=101 → cover the house, not idle.
+        let mut c = cfg_with("auto");
+        c.override_default = 101;
+        let mut s = state_with_soc(60.0);
+        s.grid.net_w = 700.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -700);
+        // 0x80 slot in auto also falls back to the default.
+        c.override_slots = vec![0x80u8; 96];
+        assert_eq!(compute_setpoint(&c, &s).0, -700);
+        // Default 0x80 keeps the old hands-off (idle) behaviour: w = 0.
+        c.override_default = 0x80;
+        c.override_slots.clear();
+        assert_eq!(compute_setpoint(&c, &s).0, 0);
     }
 
     #[test]
