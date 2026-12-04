@@ -2,6 +2,29 @@
 
 Dated entries, newest first.
 
+## 2026-12-04 — Optimizer: no phantom charge on a full pack (unreleased)
+
+A nearly full pack (raw SOC ~99%, cap 100%) left ~165 Wh of room, and the
+planner's block loop booked later sale blocks' recharge into cheap night
+slots without checking the cap room *at those slots' own time*. The final
+walk's cap clamp then dumped the token remainder into the earliest assigned
+slot — the current one — on every replan: the current slot was glued to a
+~660 W "charge" the BMS (tapering at ~40 W) could never deliver, the
+planned sleep never engaged, and the buy landed on a non-cheapest price.
+
+The block loop now measures cap room chronologically (replaying everything
+booked so far) and refuses a candidate whose segment's room is already
+owned by a cheaper charge booked later in the same segment; charges the
+cap clamp shrinks below 100 W are dropped as phantoms instead of blocking
+the hold/sleep passes. On the live scenario the night now plans as sleep
+with the one real top-up at the cheapest slot.
+
+Operational note: the driver reads the raw per-pack BMS SOC, which stalls
+at ~99% (the vendor's displayed SOC is a separate, massaged register —
+`docs/REGISTERS.md` 0x102E), so a 100% cap is practically unreachable.
+`driver.policy.optimizer.max_soc_percent = 95` is set on the live box so
+"full" means what the pack can actually reach.
+
 ## v0.5.2 — 2026-12-03
 
 Housekeeping release: the superseded Go skeleton and the pre-bridge

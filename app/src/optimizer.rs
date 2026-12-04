@@ -120,6 +120,12 @@ fn pv_at(pv: &[(i64, f64)], t: i64) -> f64 {
 }
 
 /// Build a plan. Only slots at/after `now` are planned.
+///
+/// A planned charge below this power (W) is dropped: at 15 min per slot it
+/// moves less than 25 Wh, which no real charge acceptance near a full pack
+/// will even deliver — keeping it would only block the hold/sleep passes.
+const MIN_CHARGE_W: f64 = 100.0;
+
 pub fn plan(inp: &Inputs) -> Plan {
     let eta = inp.round_trip_eff.clamp(0.5, 1.0);
     let floor = (inp.reserve_percent + inp.reserve_margin_percent).clamp(0.0, 100.0);
@@ -227,7 +233,32 @@ pub fn plan(inp: &Inputs) -> Plan {
             if need <= 1.0 {
                 break;
             }
-            let room = (cap_wh_full - proj_wh - added).max(0.0);
+            // A cheaper charge already booked LATER in the same charge
+            // segment (no sale in between) owns the room: booking k would
+            // chronologically displace it, and the final walk would keep
+            // the dearer slot. Skip k instead.
+            let seg_end = ((k + 1)..n).find(|&m| sale_p[m] > 0.0).unwrap_or(n);
+            if assign[k + 1..seg_end].iter().any(|a| *a > 0.0) {
+                continue;
+            }
+            // Cap room at the candidate's own time, not at this block's
+            // start: a pack that is full now only gains room where earlier
+            // sale blocks actually discharge, so replay everything booked so
+            // far in time order. Without this, later blocks double-book
+            // night charging the full pack cannot take, and the final
+            // walk's cap clamp then dumps the token remainder into the
+            // earliest assigned slot — gluing a phantom "charge" onto the
+            // current slot on every replan and starving the sleep plan.
+            let mut w = soc_wh;
+            for (m, a) in assign.iter().enumerate().take(k + 1) {
+                if *a > 0.0 {
+                    w = (w + a * slot_h).min(cap_wh_full);
+                }
+                if sale_p[m] > 0.0 {
+                    w = (w - sale_p[m] * slot_h).max(0.0);
+                }
+            }
+            let room = (cap_wh_full - w).max(0.0);
             let p = inp.charge_limit_w.min(need / slot_h).min(room / slot_h);
             if p > 0.0 {
                 assign[k] = p;
@@ -304,7 +335,10 @@ pub fn plan(inp: &Inputs) -> Plan {
         // pass below labels it Hold (net-zero from the grid).
         if p > 0.0 && (bleed_w <= 0.0 || p > bleed_w) {
             let p = p.min((cap_wh_full - proj_wh).max(0.0) / slot_h);
-            if p > 0.0 {
+            // A charge the cap clamp shrank below a meaningful power is a
+            // phantom: the pack is effectively full, and labelling the slot
+            // "charge" for a token trickle keeps it out of the sleep pass.
+            if p >= MIN_CHARGE_W {
                 slots[k].intent = Intent::Charge;
                 slots[k].power_w = p;
                 proj_wh += p * slot_h;
@@ -470,6 +504,97 @@ mod tests {
         inp5.forced_idle = pin;
         let p5 = plan(&inp5);
         assert!(!p5.slots.iter().any(|s| s.intent == Intent::Sleep));
+    }
+
+    /// Live repro (2026-12-04): a nearly full pack (99% of 16.5 kWh, cap
+    /// 100%) leaves ~165 Wh of room. Later sale blocks used to book their
+    /// recharge into cheap night slots before the first discharge block
+    /// without checking the room at those slots' own time; the final walk's
+    /// cap clamp then dumped the token remainder into the earliest assigned
+    /// slot — the current one — on every replan, so the planned sleep never
+    /// engaged and the pack trickle-charged at a price that was not even
+    /// the cheapest.
+    fn full_pack_inputs(now: i64, soc: f64) -> Inputs<'static> {
+        // 20 cheap night slots (cheapest at index 5, slot 0 deliberately
+        // NOT the cheapest), a 16-slot morning peak, 34 midday slots, an
+        // 8-slot evening peak, then flat.
+        let prices: &'static [(i64, f64)] = Box::leak(
+            (0..96)
+                .map(|i| {
+                    let p = match i {
+                        0 => 0.280,
+                        1..=4 => 0.270 - 0.002 * i as f64,
+                        5 => 0.240,
+                        6..=19 => 0.285,
+                        20..=35 => 0.650,
+                        36..=69 => 0.300,
+                        70..=77 => 0.620,
+                        _ => 0.400,
+                    };
+                    (now + i as i64 * 900, p)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut inp = base(now);
+        inp.prices = prices;
+        inp.soc = soc;
+        inp.capacity_wh = 16543.0;
+        inp.reserve_percent = 25.0;
+        inp.reserve_margin_percent = 3.0;
+        inp.sleep_min_slots = 4;
+        inp
+    }
+
+    #[test]
+    fn full_pack_phantom_charge_does_not_pin_the_current_slot() {
+        let now = 1_000_000;
+        let inp = full_pack_inputs(now, 99.0);
+        let p = plan(&inp);
+        assert_ne!(
+            p.slots[0].intent,
+            Intent::Charge,
+            "the current slot must not be glued to a phantom charge: {}",
+            p.reason
+        );
+        assert_eq!(p.slots[0].intent, Intent::Sleep, "night run should sleep: {}", p.reason);
+        // Everything charged before the first discharge must fit the real
+        // room (~165 Wh), and no slot may carry a sub-threshold trickle.
+        let first_discharge = p.slots.iter().position(|s| s.intent == Intent::Discharge).unwrap();
+        let pre_wh: f64 = p.slots[..first_discharge]
+            .iter()
+            .filter(|s| s.intent == Intent::Charge)
+            .map(|s| s.power_w * 0.25)
+            .sum();
+        assert!(pre_wh <= 170.0, "pre-discharge charge {pre_wh} Wh exceeds the real room");
+        assert!(
+            p.slots.iter().all(|s| s.intent != Intent::Charge || s.power_w >= MIN_CHARGE_W),
+            "token charge slot left in the plan: {}",
+            p.reason
+        );
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "peak sale missing");
+    }
+
+    #[test]
+    fn token_topup_below_min_charge_is_dropped() {
+        let now = 1_000_000;
+        // Single evening peak; 99.9% of 16.5 kWh leaves ~17 Wh of room, so
+        // the top-up the peak's need asks for is a ~66 W trickle, which
+        // must not become a Charge slot.
+        let prices: &'static [(i64, f64)] = Box::leak(
+            (0..96)
+                .map(|i| (now + i as i64 * 900, if (20..36).contains(&i) { 0.650 } else { 0.300 }))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut inp = full_pack_inputs(now, 99.9);
+        inp.prices = prices;
+        let p = plan(&inp);
+        assert!(
+            !p.slots.iter().any(|s| s.intent == Intent::Charge),
+            "phantom top-up planned: {}",
+            p.reason
+        );
     }
 
     #[test]
