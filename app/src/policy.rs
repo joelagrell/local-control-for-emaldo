@@ -1322,4 +1322,36 @@ mod opt_tests {
         assert!(g.reason.contains("optimize"), "greedy reason: {}", g.reason);
         assert!(d.reason.starts_with("dp"), "dp reason: {}", d.reason);
     }
+
+    #[test]
+    fn preview_greedy_and_dp_differ_on_a_spread() {
+        // The whole point of the Plan-page model switch: the two models must
+        // produce different schedules on the same input. Use a day with two
+        // peaks and a cheap night so the DP's global optimum differs from the
+        // greedy bars.
+        let now = crate::telemetry::now_unix() as i64;
+        let mut s = State::default();
+        s.battery.soc_percent = 60.0;
+        s.battery.capacity_wh = 15000.0;
+        s.load.net_w = 500.0;
+        s.prices.next_slots = (0..192)
+            .map(|i| {
+                let p = match i {
+                    0..=23 => 0.08,    // cheap night
+                    24..=39 => 0.55,   // morning peak
+                    40..=151 => 0.20,  // flat day
+                    152..=167 => 0.70, // evening peak (best)
+                    _ => 0.30,
+                };
+                PriceSlot { start: (now + i * 900) as u64, local_hhmm: String::new(), eur_kwh: p, estimated: false }
+            })
+            .collect();
+        let c = cfg_opt();
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None).expect("greedy");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None).expect("dp");
+        let sig = |p: &crate::optimizer::Plan| -> Vec<(i64, i32)> {
+            p.slots.iter().map(|s| (s.start, s.power_w as i32)).collect()
+        };
+        assert_ne!(sig(&g), sig(&d), "greedy and dp produced identical plans");
+    }
 }

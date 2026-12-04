@@ -316,16 +316,19 @@ body:not(.adv) [data-adv] { display:none !important; }
     <div class="row">
       <div><label>Mode</label>
         <select id="p_mode">
-          <option value="auto">Limits &amp; schedule</option>
-          <option value="optimize">Cost Optimizer</option>
-          <option value="idle">Idle</option>
-          <option value="charge">Charge</option>
-          <option value="discharge">Discharge</option>
+          <option value="auto">Auto</option>
+          <option value="optimize:greedy">Quick</option>
+          <option value="optimize:dp">Optimal</option>
         </select>
       </div>
       <div><label>Charge limit (W)</label><input id="p_charge" type="number" value="0"></div>
       <div><label>Discharge limit (W)</label><input id="p_discharge" type="number" value="0"></div>
       <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="20"></div>
+    </div>
+    <div class="muted small" id="p_mode_explain">
+      <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
+      <p><b>Quick</b> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
+      <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
     </div>
     <p>
       <button id="apply-policy" class="primary">Apply policy</button>

@@ -120,14 +120,14 @@ function fsChart(svg) {
   if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
   if (svg.requestFullscreen) {
     svg.requestFullscreen().then(() => {
-      setTimeout(() => { if (svg.id === "histchart") renderHistory(); else renderPlanner(snap || {}); }, 120);
+      setTimeout(() => { if (svg.id === "histchart") renderHistory(); else refreshPlanView(); }, 120);
     }).catch(() => {});
   }
 }
 document.addEventListener("fullscreenchange", () => {
-  if (!document.fullscreenElement) { renderHistory(); if (snap) renderPlanner(snap); }
+  if (!document.fullscreenElement) { renderHistory(); refreshPlanView(); }
 });
-window.addEventListener("resize", () => { renderHistory(); if (snap) renderPlanner(snap); });
+window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
   ["setup", "login", "overview", "history", "plan", "schedule", "settings", "system", "logs"]
@@ -287,14 +287,14 @@ const MODE_HELP = {
 // Values: "auto", "optimize:greedy", "optimize:dp", plus the manual modes
 // (advanced only). Labels are written for laypeople.
 const PLAN_OPTIONS_BASIC = [
-  ["auto", "Auto — follow the battery's own behaviour (no price plan)"],
-  ["optimize:greedy", "Cost optimizer — quick plan (fast, follows obvious cheap/expensive hours)"],
-  ["optimize:dp", "Cost optimizer — full optimal plan (plans the whole day for the lowest bill)"],
+  ["auto", "Auto"],
+  ["optimize:greedy", "Quick"],
+  ["optimize:dp", "Optimal"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
-  ["idle", "Idle — hold at 0 W"],
-  ["charge", "Charge — charge regardless of price"],
-  ["discharge", "Discharge — discharge regardless of price"],
+  ["idle", "Idle"],
+  ["charge", "Charge"],
+  ["discharge", "Discharge"],
 ]);
 // Mode key ("auto"/"optimize"/"idle"/...) from a combined selector value.
 function planOptMode(v) { return (v || "").split(":")[0]; }
@@ -318,25 +318,26 @@ function setAdv(on) {
   try { localStorage.setItem("emaldo_adv", on ? "1" : "0"); } catch (e) {}
   const t = $("adv-toggle");
   if (t) t.classList.toggle("on", on);
-  // Preserve the current combined selection across the basic/advanced rebuild.
-  const v = $("p_mode") && $("p_mode").value;
-  fillModeSelect(planOptMode(v), planOptPlanner(v));
+  // Rebuild the option list for the new level, keeping the current selection.
+  fillModeSelect();
 }
-/// Rebuild the Plan selector. Basic shows Auto + the two Cost Optimizer
-/// models; advanced adds the manual modes. `mode`/`planner` are the currently
-/// applied settings (kept selectable so the display never lies).
-function fillModeSelect(mode, planner) {
+/// Rebuild the Plan selector's option list for the current level (basic vs
+/// advanced). Does NOT change the user's current selection unless `select` is
+/// given — so a background status refresh never yanks the choice back to the
+/// applied value.
+function fillModeSelect(select) {
   const sel = $("p_mode");
   if (!sel) return;
   const opts = advOn() ? PLAN_OPTIONS_ADV : PLAN_OPTIONS_BASIC;
-  sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join("");
-  const want = (mode === "optimize") ? "optimize:" + (planner || "greedy") : (mode || "auto");
-  // If the applied value is not among the options (e.g. a manual mode while
-  // advanced is off), append it so the current state is always shown.
-  if (!opts.some(([v]) => v === want)) {
-    sel.insertAdjacentHTML("beforeend", `<option value="${esc(want)}">${esc(MODE_NAME[mode] || want)}</option>`);
+  const have = Array.from(sel.options).map((o) => o.value);
+  const want = opts.map(([v]) => v);
+  const same = have.length === want.length && want.every((v) => have.includes(v));
+  if (!same) {
+    const cur = sel.value;
+    sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join("");
+    if (cur) sel.value = cur;
   }
-  if (document.activeElement !== sel) sel.value = want;
+  if (select !== undefined && document.activeElement !== sel) sel.value = select;
 }
 
 function renderBridge(s) {
@@ -536,7 +537,6 @@ function renderDriverState(st) {
   $("s_raw").innerHTML = keys.length ? html : "";
 
   renderPolicy({ policy: pol, actuator: st.control || {}, prices: st.prices, solar: st.solar }, null);
-  renderPlanner(st);
 }
 
 // ---------------------------------------------------------------- plan
@@ -561,15 +561,21 @@ function renderPolicy(o, bridgeSnap) {
   $("c_writes").style.background = "#7a2e2e";
   $("c_wcount").textContent = ctl.write_count ?? 0;
   $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
-  // Sync the selector to the applied state (mode + model) unless the user is
-  // mid-selection.
-  if (document.activeElement !== $("p_mode")) {
-    fillModeSelect(pol.mode || "auto", (pol.optimizer && pol.optimizer.planner) || appliedPlanner());
+  // Keep the option list in sync with the basic/advanced level, but do not
+  // override the user's current selection on every status tick. The chart is
+  // drawn by refreshPlanView(), which honours the selection (applied plan or
+  // preview for a model that has not been applied yet).
+  fillModeSelect();
+  // First render: reflect the applied mode/model in the selector.
+  if (!planInited && pol.mode) {
+    planInited = true;
+    fillModeSelect(pol.mode === "optimize" ? "optimize:" + appliedPlanner() : pol.mode);
   }
-  renderPlanner(bridgeSnap && bridgeSnap.policy ? bridgeSnap : { policy: pol });
+  refreshPlanView();
   const links = $("c_links");
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
+let planInited = false;
 
 // The planner saved in config (used to label the currently-applied plan).
 function appliedPlanner() {
@@ -579,8 +585,9 @@ function appliedPlanner() {
 // Draw the plan for the option currently chosen in the Plan selector: the
 // applied plan when it matches, otherwise a live preview from the backend
 // (without applying anything). Auto shows an explicit "no forecast" panel.
-let previewTimer = null;
-let lastPreviewKey = "";
+let previewPlan = null;      // last previewed plan (for redraw on resize)
+let previewPlanner = "";     // which model previewPlan is for
+let previewInFlight = "";
 async function refreshPlanView() {
   const sel = $("p_mode");
   const opt = sel ? sel.value : "auto";
@@ -597,29 +604,54 @@ async function refreshPlanView() {
     renderPlanner({ policy: snap.policy });
     return;
   }
-  // Preview (not applied): ask the backend to compute this model's plan now.
-  const key = planner + "|" + ((snap && snap.policy && snap.policy.mode) || "");
-  if (key === lastPreviewKey && $("planner") && $("planner").dataset.preview === "1") return;
-  lastPreviewKey = key;
-  showPlanMessage("Computing “" + (planner === "dp" ? "full optimal plan" : "quick plan") + "” preview…");
+  // Non-applied model: show the cached preview if it is for this model, else
+  // fetch it once (do not refetch on every status tick).
+  if (previewPlan && previewPlanner === planner) {
+    renderPlanner({ policy: { plan: previewPlan, mode: "optimize" } });
+    setPlanNote("Preview — " + planLabel(planner) + " (not applied). Click “Apply policy” to use it.");
+    return;
+  }
+  if (previewInFlight === planner) return; // already fetching this model
+  previewInFlight = planner;
+  showPlanMessage("Computing “" + planLabel(planner) + "” preview…");
   const r = await call("/api/v1/preview", { planner, mode: "optimize" });
+  previewInFlight = "";
   const j = r.j || {};
   if (!r.ok) { showPlanMessage("Preview failed: " + (j.error || r.status)); return; }
   if (j.plannable && j.plan && j.plan.slots && j.plan.slots.length) {
-    const svg = $("planner");
-    svg.dataset.preview = "1";
-    renderPlanner({ policy: { plan: j.plan, mode: "optimize" } });
-    const note = $("#planner_note");
-    if (note) note.textContent = "Preview — " + (planner === "dp" ? "full optimal plan" : "quick plan") + " (not applied). Click “Apply policy” to use it.";
+    previewPlan = j.plan;
+    previewPlanner = planner;
+    // The user may have changed the selection while the fetch was in flight.
+    const nowOpt = $("p_mode") ? $("p_mode").value : "auto";
+    if (planOptMode(nowOpt) === "optimize" && planOptPlanner(nowOpt) === planner) {
+      renderPlanner({ policy: { plan: previewPlan, mode: "optimize" } });
+      setPlanNote("Preview — " + planLabel(planner) + " (not applied). Click “Apply policy” to use it.");
+    }
   } else {
     showPlanMessage("No forecast available yet (need prices and, ideally, a PV forecast).");
   }
 }
 
+// After the user applies a policy, the applied plan is what the selector now
+// matches; drop the preview cache so the live plan is drawn again.
+function onPolicyApplied() {
+  previewPlan = null;
+  previewPlanner = "";
+  planInited = false;
+}
+
+function planLabel(planner) {
+  return planner === "dp" ? "Optimal plan" : "Quick plan";
+}
+function setPlanNote(text) {
+  const note = $("planner_note");
+  if (note) note.textContent = text;
+}
+
 // Replace the plan chart with a short message (no graph).
 function showPlanMessage(text) {
   const svg = $("planner");
-  if (svg) { svg.innerHTML = ""; svg.dataset.preview = ""; }
+  if (svg) { svg.innerHTML = ""; }
   const note = $("#planner_note");
   if (note) note.textContent = text;
 }
@@ -1195,13 +1227,14 @@ function applyPolicy() {
     // The bridge engine reads its plan mode from config; the limits are the
     // module's own settings, so they travel as the vendor settings command.
     postSetting("/api/v1/config", { "policy.mode": mode, "policy.reserve_percent": p.reserve }, "p-msg");
+    onPolicyApplied();
     return;
   }
   msg("p-msg", "applying…");
   call("/api/v1/cmd", { cmd: "set_mode", args: { mode } })
     .then(() => call("/api/v1/cmd", { cmd: "set_charge_limit", args: { watts: p.charge } }))
     .then(() => call("/api/v1/cmd", { cmd: "set_discharge_limit", args: { watts: p.discharge } }))
-    .then((r) => { msg("p-msg", r.ok ? "applied" : "failed: " + r.status, r.ok ? "" : "warn"); lastPreviewKey = ""; });
+    .then((r) => { msg("p-msg", r.ok ? "applied" : "failed: " + r.status, r.ok ? "" : "warn"); onPolicyApplied(); });
 }
 
 // ---------------------------------------------------------------- events / logs
@@ -1244,7 +1277,7 @@ $("logout").addEventListener("click", doLogout);
 $("apply-policy").addEventListener("click", applyPolicy);
 // Selecting a different mode/model previews it (nothing is applied until the
 // user clicks Apply policy).
-if ($("p_mode")) $("p_mode").addEventListener("change", () => { lastPreviewKey = ""; refreshPlanView(); });
+if ($("p_mode")) $("p_mode").addEventListener("change", () => { refreshPlanView(); });
 $("switch-role-all").addEventListener("click", async () => {
   const target = ROLE === "bridge" ? "driver" : "bridge";
   if (!confirm("Hand the box to the " + target + " role? The vendor app is parked for the driver role; the page reloads on the same address.")) return;

@@ -2,6 +2,12 @@
 
 Dated entries, newest first.
 
+## v0.8.1 — 2026-12-04
+
+- Plan page: the model selector now reads **Auto / Quick / Optimal** (short
+  labels that fit the box) with a plain-language explanation of all three just
+  below the Mode + limits row.
+
 ## v0.8.0 — 2026-12-04
 
 Activate the DP planner in the UI and let the Plan page preview each model.
