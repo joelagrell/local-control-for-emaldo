@@ -282,10 +282,33 @@ const MODE_HELP = {
   "charge": "Charge — charge at the charge limit (up to the max SOC), regardless of price.",
   "discharge": "Discharge — discharge at the discharge limit (down to the reserve), regardless of price.",
 };
-// Modes an operator needs day to day; the manual override modes appear with
-// the Advanced toggle.
+// The Plan selector combines the mode with the Cost Optimizer's model, so a
+// user can compare the two planning methods side by side before applying.
+// Values: "auto", "optimize:greedy", "optimize:dp", plus the manual modes
+// (advanced only). Labels are written for laypeople.
+const PLAN_OPTIONS_BASIC = [
+  ["auto", "Auto — follow the battery's own behaviour (no price plan)"],
+  ["optimize:greedy", "Cost optimizer — quick plan (fast, follows obvious cheap/expensive hours)"],
+  ["optimize:dp", "Cost optimizer — full optimal plan (plans the whole day for the lowest bill)"],
+];
+const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
+  ["idle", "Idle — hold at 0 W"],
+  ["charge", "Charge — charge regardless of price"],
+  ["discharge", "Discharge — discharge regardless of price"],
+]);
+// Mode key ("auto"/"optimize"/"idle"/...) from a combined selector value.
+function planOptMode(v) { return (v || "").split(":")[0]; }
+// Planner key ("greedy"/"dp") from a combined selector value (optimize only).
+function planOptPlanner(v) { const parts = (v || "").split(":"); return parts[1] || "greedy"; }
+
 const MODES_BASIC = ["auto", "optimize"];
 const MODES_ALL = ["auto", "optimize", "idle", "charge", "discharge"];
+
+// Plain-language help for the Cost Optimizer's planning method.
+const PLANNER_HELP = {
+  "greedy": "Quick heuristic: charges in clearly cheap quarters and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings.",
+  "dp": "Full cost-optimal plan: works out the cheapest possible schedule for the whole planning horizon at once, taking the buy and sell prices, solar and your usage into account. Uses a little more CPU but typically saves a bit more.",
+};
 
 // ---------------------------------------------------------------- advanced
 
@@ -295,18 +318,25 @@ function setAdv(on) {
   try { localStorage.setItem("emaldo_adv", on ? "1" : "0"); } catch (e) {}
   const t = $("adv-toggle");
   if (t) t.classList.toggle("on", on);
-  fillModeSelect($("p_mode") && $("p_mode").value);
+  // Preserve the current combined selection across the basic/advanced rebuild.
+  const v = $("p_mode") && $("p_mode").value;
+  fillModeSelect(planOptMode(v), planOptPlanner(v));
 }
-/// Rebuild the mode select for the current level: basic shows the two
-/// everyday modes; the current mode is always kept selectable so the display
-/// never lies about what is active.
-function fillModeSelect(current) {
+/// Rebuild the Plan selector. Basic shows Auto + the two Cost Optimizer
+/// models; advanced adds the manual modes. `mode`/`planner` are the currently
+/// applied settings (kept selectable so the display never lies).
+function fillModeSelect(mode, planner) {
   const sel = $("p_mode");
   if (!sel) return;
-  let modes = advOn() ? MODES_ALL.slice() : MODES_BASIC.slice();
-  if (current && !modes.includes(current)) modes.push(current);
-  sel.innerHTML = modes.map((m) => `<option value="${m}">${MODE_NAME[m]}</option>`).join("");
-  if (current) sel.value = current;
+  const opts = advOn() ? PLAN_OPTIONS_ADV : PLAN_OPTIONS_BASIC;
+  sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join("");
+  const want = (mode === "optimize") ? "optimize:" + (planner || "greedy") : (mode || "auto");
+  // If the applied value is not among the options (e.g. a manual mode while
+  // advanced is off), append it so the current state is always shown.
+  if (!opts.some(([v]) => v === want)) {
+    sel.insertAdjacentHTML("beforeend", `<option value="${esc(want)}">${esc(MODE_NAME[mode] || want)}</option>`);
+  }
+  if (document.activeElement !== sel) sel.value = want;
 }
 
 function renderBridge(s) {
@@ -531,12 +561,67 @@ function renderPolicy(o, bridgeSnap) {
   $("c_writes").style.background = "#7a2e2e";
   $("c_wcount").textContent = ctl.write_count ?? 0;
   $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
-  const wrap = $("planner_wrap");
-  if (wrap) wrap.hidden = pol.mode !== "optimize";
+  // Sync the selector to the applied state (mode + model) unless the user is
+  // mid-selection.
+  if (document.activeElement !== $("p_mode")) {
+    fillModeSelect(pol.mode || "auto", (pol.optimizer && pol.optimizer.planner) || appliedPlanner());
+  }
   renderPlanner(bridgeSnap && bridgeSnap.policy ? bridgeSnap : { policy: pol });
-  if (document.activeElement !== $("p_mode")) fillModeSelect(pol.mode || "auto");
   const links = $("c_links");
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
+}
+
+// The planner saved in config (used to label the currently-applied plan).
+function appliedPlanner() {
+  return (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner) || "greedy";
+}
+
+// Draw the plan for the option currently chosen in the Plan selector: the
+// applied plan when it matches, otherwise a live preview from the backend
+// (without applying anything). Auto shows an explicit "no forecast" panel.
+let previewTimer = null;
+let lastPreviewKey = "";
+async function refreshPlanView() {
+  const sel = $("p_mode");
+  const opt = sel ? sel.value : "auto";
+  const mode = planOptMode(opt);
+  const planner = planOptPlanner(opt);
+  const appliedMode = (snap && snap.policy && snap.policy.mode) || "";
+  const applied = appliedPlanner();
+  const matches = mode === appliedMode && (mode !== "optimize" || planner === applied);
+  if (mode !== "optimize") {
+    showPlanMessage("This model doesn't allow for predicted outcomes. Switch to a Cost optimizer plan to see what it would do over the next 48 hours.");
+    return;
+  }
+  if (matches && snap && snap.policy && snap.policy.plan && snap.policy.plan.slots && snap.policy.plan.slots.length) {
+    renderPlanner({ policy: snap.policy });
+    return;
+  }
+  // Preview (not applied): ask the backend to compute this model's plan now.
+  const key = planner + "|" + ((snap && snap.policy && snap.policy.mode) || "");
+  if (key === lastPreviewKey && $("planner") && $("planner").dataset.preview === "1") return;
+  lastPreviewKey = key;
+  showPlanMessage("Computing “" + (planner === "dp" ? "full optimal plan" : "quick plan") + "” preview…");
+  const r = await call("/api/v1/preview", { planner, mode: "optimize" });
+  const j = r.j || {};
+  if (!r.ok) { showPlanMessage("Preview failed: " + (j.error || r.status)); return; }
+  if (j.plannable && j.plan && j.plan.slots && j.plan.slots.length) {
+    const svg = $("planner");
+    svg.dataset.preview = "1";
+    renderPlanner({ policy: { plan: j.plan, mode: "optimize" } });
+    const note = $("#planner_note");
+    if (note) note.textContent = "Preview — " + (planner === "dp" ? "full optimal plan" : "quick plan") + " (not applied). Click “Apply policy” to use it.";
+  } else {
+    showPlanMessage("No forecast available yet (need prices and, ideally, a PV forecast).");
+  }
+}
+
+// Replace the plan chart with a short message (no graph).
+function showPlanMessage(text) {
+  const svg = $("planner");
+  if (svg) { svg.innerHTML = ""; svg.dataset.preview = ""; }
+  const note = $("#planner_note");
+  if (note) note.textContent = text;
 }
 
 function renderPlanner(st) {
@@ -1096,8 +1181,16 @@ function wireDriverSettings() {
 }
 
 function applyPolicy() {
-  const mode = $("p_mode").value;
+  const opt = $("p_mode").value;
+  const mode = planOptMode(opt);
+  const planner = planOptPlanner(opt);
   const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0 };
+  // Persist the planner choice (only meaningful for the Cost Optimizer) so the
+  // policy loop uses it. Dotted key updates just this field.
+  if (mode === "optimize") {
+    postSetting("/api/v1/config", { "policy.optimizer.planner": planner }, "p-msg",
+      "applied — " + (planner === "dp" ? "full optimal plan" : "quick plan") + " selected");
+  }
   if (ROLE === "bridge") {
     // The bridge engine reads its plan mode from config; the limits are the
     // module's own settings, so they travel as the vendor settings command.
@@ -1108,7 +1201,7 @@ function applyPolicy() {
   call("/api/v1/cmd", { cmd: "set_mode", args: { mode } })
     .then(() => call("/api/v1/cmd", { cmd: "set_charge_limit", args: { watts: p.charge } }))
     .then(() => call("/api/v1/cmd", { cmd: "set_discharge_limit", args: { watts: p.discharge } }))
-    .then((r) => msg("p-msg", r.ok ? "applied" : "failed: " + r.status, r.ok ? "" : "warn"));
+    .then((r) => { msg("p-msg", r.ok ? "applied" : "failed: " + r.status, r.ok ? "" : "warn"); lastPreviewKey = ""; });
 }
 
 // ---------------------------------------------------------------- events / logs
@@ -1149,6 +1242,9 @@ $("do-login").addEventListener("click", doLogin);
 $("li_pw").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
 $("logout").addEventListener("click", doLogout);
 $("apply-policy").addEventListener("click", applyPolicy);
+// Selecting a different mode/model previews it (nothing is applied until the
+// user clicks Apply policy).
+if ($("p_mode")) $("p_mode").addEventListener("change", () => { lastPreviewKey = ""; refreshPlanView(); });
 $("switch-role-all").addEventListener("click", async () => {
   const target = ROLE === "bridge" ? "driver" : "bridge";
   if (!confirm("Hand the box to the " + target + " role? The vendor app is parked for the driver role; the page reloads on the same address.")) return;

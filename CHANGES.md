@@ -2,6 +2,22 @@
 
 Dated entries, newest first.
 
+## v0.8.0 — 2026-12-04
+
+Activate the DP planner in the UI and let the Plan page preview each model.
+
+- The Cost optimizer now has two selectable models — **quick plan** (greedy)
+  and **full optimal plan** (DP) — alongside Auto in the Plan page selector,
+  in plain language for laypeople.
+- Selecting a model **previews** its 48-hour plan in the graph without
+  applying anything; the choice only takes effect on **Apply policy**.
+- Auto shows “This model doesn't allow for predicted outcomes” instead of a
+  plan, since it has no price-driven forecast.
+- New `POST /api/v1/preview` computes a plan for a given model from the live
+  telemetry and learned inputs without saving or steering the battery.
+- The DP planner (pack-energy dynamic programming) is now reachable from the
+  UI; greedy remains the default and the fallback.
+
 ## v0.7.2 — 2026-12-04
 
 - **Footer UI fixes**: the "sign out" link (and the whole footer) is now hidden

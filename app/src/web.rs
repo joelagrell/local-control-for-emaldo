@@ -402,6 +402,51 @@ impl WebServer {
                     }),
                 );
             }
+            ("POST", "/api/v1/preview") => {
+                // Compute what a given model (greedy/dp) or "auto" would plan
+                // for the next ~48 h, WITHOUT applying it. The Plan page uses
+                // this to show the graph for the option the user is hovering /
+                // has selected but not yet saved.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let planner = req["planner"].as_str().unwrap_or("greedy").to_string();
+                let mode = req["mode"].as_str().unwrap_or("optimize");
+                if mode != "optimize" {
+                    // Auto (and the manual modes) have no price-driven plan.
+                    let _ = respond_json(stream, 200, &serde_json::json!({
+                        "ok": true, "plannable": false, "planner": planner, "mode": mode,
+                    }));
+                    return;
+                }
+                let cfg = self.cfg.get();
+                let st = self.telem.current();
+                // Learned inputs, same as the live engine (rebuilt here per
+                // request; the preview is user-initiated, not per tick).
+                let forecast = crate::loadforecast::from_dir(&self.history_dir());
+                let solar_cal = crate::solarcal::learn_dir(&self.history_dir());
+                match crate::policy::preview_plan_with_inputs(
+                    &cfg.policy,
+                    &st,
+                    &planner,
+                    Some(&forecast),
+                    Some(&solar_cal),
+                ) {
+                    Some(plan) => {
+                        let _ = respond_json(stream, 200, &serde_json::json!({
+                            "ok": true, "plannable": true, "planner": planner, "mode": mode,
+                            "plan": plan,
+                        }));
+                    }
+                    None => {
+                        let _ = respond_json(stream, 200, &serde_json::json!({
+                            "ok": true, "plannable": false, "planner": planner, "mode": mode,
+                            "note": "no prices / PV yet",
+                        }));
+                    }
+                }
+            }
             ("POST", "/api/v1/geocode") => {
                 // Address -> lat/long (Nominatim, keyless). Writes the resolved
                 // coordinates into the solar config so the PV forecast uses
@@ -683,6 +728,19 @@ impl WebServer {
             self.handle_config_put(stream, &serde_json::to_vec(c).unwrap_or_default());
             return;
         }
+        // Dotted-key partial update, e.g. {"policy.optimizer.planner": "dp"}.
+        // Lets the Plan page change one field without round-tripping the
+        // whole (secret-masked) document.
+        if let Some(obj) = req.as_object() {
+            if obj.keys().any(|k| k.contains('.')) {
+                let mut val = serde_json::to_value(self.cfg.get()).unwrap_or_default();
+                for (k, v) in obj {
+                    set_dotted(&mut val, k, v.clone());
+                }
+                self.handle_config_put(stream, &serde_json::to_vec(&val).unwrap_or_default());
+                return;
+            }
+        }
         let masked = config::Store::masked(&self.cfg.get());
         let _ = respond_json(stream, 200, &masked);
     }
@@ -874,6 +932,7 @@ impl WebServer {
     /// power flows, SOC, prices, PV forecast, grid energy counters.
     fn day_summary(&self) -> serde_json::Value {
         let st = self.telem.current();
+        let planner = self.cfg.get().policy.optimizer.planner;
         // Current-quarter-hour price (EUR/kWh) and next few.
         let now = crate::telemetry::now_unix() as i64;
         let cur_price = st
@@ -898,6 +957,7 @@ impl WebServer {
                 "mode": st.policy.mode,
                 "setpoint_w": st.policy.setpoint_w,
                 "intent": format!("{:?}", st.policy.plan.now_intent).to_lowercase(),
+                "planner": planner,
             },
             "batteries": st.can.batteries.iter().map(|b| serde_json::json!({
                 "cabinet": b.cabinet, "position": b.position,
@@ -1017,6 +1077,25 @@ impl WebServer {
 /// Data Service grid-tariff feed applies.
 fn area_is_dk(area: &str) -> bool {
     area.trim().to_ascii_uppercase().starts_with("DK")
+}
+
+/// Set `path` (dot-separated, e.g. "policy.optimizer.planner") in a JSON
+/// object to `v`, creating intermediate objects as needed.
+fn set_dotted(root: &mut serde_json::Value, path: &str, v: serde_json::Value) {
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut cur = root;
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        if !cur.is_object() {
+            *cur = serde_json::json!({});
+        }
+        let map = cur.as_object_mut().unwrap();
+        if last {
+            map.insert((*part).to_string(), v);
+            return;
+        }
+        cur = map.entry((*part).to_string()).or_insert(serde_json::json!({}));
+    }
 }
 
 fn respond(stream: &mut impl Write, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {

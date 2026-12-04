@@ -675,7 +675,36 @@ pub fn compute_optimized_with_load(
     forecast: Option<&crate::loadforecast::LoadForecast>,
     solar_cal: Option<&crate::solarcal::SolarCalibration>,
 ) -> (i32, String, crate::optimizer::Plan) {
+    compute_plan(policy, st, forecast, solar_cal, None)
+}
+
+/// Compute a plan for a specific planner ("greedy" | "dp"), ignoring the one in
+/// config. Used by the Plan page preview so the user can see what each model
+/// would do *before* applying it. Returns None when no plan can be built.
+/// `forecast`/`solar_cal` are the learned inputs the live engine would use.
+pub fn preview_plan_with_inputs(
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    planner: &str,
+    forecast: Option<&crate::loadforecast::LoadForecast>,
+    solar_cal: Option<&crate::solarcal::SolarCalibration>,
+) -> Option<crate::optimizer::Plan> {
+    let (_, _reason, plan) = compute_plan(policy, st, forecast, solar_cal, Some(planner));
+    if plan.slots.is_empty() {
+        return None;
+    }
+    Some(plan)
+}
+
+fn compute_plan(
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    forecast: Option<&crate::loadforecast::LoadForecast>,
+    solar_cal: Option<&crate::solarcal::SolarCalibration>,
+    planner_override: Option<&str>,
+) -> (i32, String, crate::optimizer::Plan) {
     let o = &policy.optimizer;
+    let planner = planner_override.unwrap_or(o.planner.as_str());
     let now = crate::telemetry::now_unix() as i64;
     // A balancing window raises the cap to 100% so the BMS balances at the
     // top; the phantom-charge fix keeps the unreachable last percent from
@@ -769,7 +798,7 @@ pub fn compute_optimized_with_load(
 
     // DP planner when selected; any failure falls back to greedy, which is
     // always safe to run.
-    if o.planner.eq_ignore_ascii_case("dp") {
+    if planner.eq_ignore_ascii_case("dp") {
         let load_series: Vec<(i64, f64)> = match forecast {
             // Only trust a forecast that actually learned something from the
             // history; otherwise the DP falls back to the current load.
@@ -1279,5 +1308,18 @@ mod opt_tests {
             wh += slot.power_w * 0.25;
             assert!(wh >= 15000.0 * 0.23 - 1.0, "floor crossed at {:?}", slot);
         }
+    }
+
+    #[test]
+    fn preview_returns_a_plan_for_greedy_and_dp() {
+        // The Plan-page preview must produce a plan for both models without
+        // applying anything (config is untouched).
+        let c = cfg_opt();
+        let s = st_with(50.0);
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None).expect("greedy plan");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None).expect("dp plan");
+        assert!(!g.slots.is_empty() && !d.slots.is_empty());
+        assert!(g.reason.contains("optimize"), "greedy reason: {}", g.reason);
+        assert!(d.reason.starts_with("dp"), "dp reason: {}", d.reason);
     }
 }
