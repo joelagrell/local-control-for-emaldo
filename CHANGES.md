@@ -23,7 +23,10 @@ Operational note: the driver reads the raw per-pack BMS SOC, which stalls
 at ~99% (the vendor's displayed SOC is a separate, massaged register —
 `docs/REGISTERS.md` 0x102E), so a 100% cap is practically unreachable.
 `driver.policy.optimizer.max_soc_percent = 95` is set on the live box so
-"full" means what the pack can actually reach.
+"full" means what the pack can actually reach, and the code default moves
+from 100 to 95 to match. (The vendor's own ceiling is configurable via its
+`battery_charge_level` key; the vendor default is compiled into its binary
+and not yet recovered.)
 
 ## v0.5.2 — 2026-12-03
 

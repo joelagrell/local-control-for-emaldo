@@ -348,7 +348,10 @@ pub struct OptimizerConfig {
     pub round_trip_eff: f64,
     /// Reserve safety margin added to `policy.reserve_percent`.
     pub reserve_margin_percent: f64,
-    /// Upper SOC to charge toward (%). 100 = full.
+    /// Upper SOC to charge toward (%). The raw per-pack BMS SOC stalls at
+    /// ~99% (charge taper/balancing; the vendor masks this with a separate
+    /// display SOC, MCU 0x102E), so a 100% target is practically
+    /// unreachable and only buys a phantom top-up — default 95.
     pub max_soc_percent: f64,
     /// Prefer using PV surplus to charge before grid.
     pub prefer_solar: bool,
@@ -368,7 +371,7 @@ impl Default for OptimizerConfig {
             min_spread_eur_kwh: 0.03,
             round_trip_eff: 0.90,
             reserve_margin_percent: 3.0,
-            max_soc_percent: 100.0,
+            max_soc_percent: 95.0,
             prefer_solar: true,
             self_consumption_w: 0.0,
         }
