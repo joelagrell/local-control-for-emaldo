@@ -13,7 +13,7 @@ the hardware itself (Modbus/CAN/MCU/meter). The obvious structure looked
 like a shared core crate plus two binaries.
 
 **Decision.** Do **not** split the tree. Ship one static ARMv7 binary,
-`emaldo-local`, running in one of two roles chosen by the leading command
+`lce`, running in one of two roles chosen by the leading command
 word (`run|mode|certs|…` → bridge, `driver`/driver flags → driver):
 `mode = "bridge"` or `mode = "driver"`. One config file, one web UI, one
 telemetry model (`telemetry::State`), one MQTT publisher, one set of
@@ -96,7 +96,7 @@ the battery pays, as it should — that energy is already stored.
 
 ## D4 — Vendor stack stays the boot default until the driver proves a clean week (2026-12-01)
 
-**Context.** `emaldo-local-driver` is not enabled at boot, so a reboot
+**Context.** `lce-driver` is not enabled at boot, so a reboot
 returns to the vendor stack — a deliberate safe default from before the
 driver controlled the hardware. Self-reliance argues for booting the
 driver; caution argues that the driver just had its first week of real
@@ -104,7 +104,7 @@ control after the grid/capacity/setpoint/cap fixes.
 
 **Decision.** Keep the vendor stack as the boot default until the
 week-long monitoring of the fixed driver (deployed 2026-12-01) has been
-reviewed. If the week is clean, enable `emaldo-local-driver` at boot and
+reviewed. If the week is clean, enable `lce-driver` at boot and
 disable `monitor`/`monitor-dog`; the bridge stays disabled either way.
 
 **Consequences.**
@@ -153,14 +153,14 @@ monitoring week. The day the monitoring started, the MCU-link work
 showed the driver is now the operational owner in practice, and every
 reboot silently flipping back to the vendor app (with its cloud logins
 and setpoint behaviour) is itself a risk — during the con_power test the
-first manual `systemctl start emaldo-local-driver` after a power event
+first manual `systemctl start lce-driver` after a power event
 was a recurring footgun. The original caution (a broken driver owning
 the hardware at boot) is covered by the failsafe already in the driver
 unit (`--zero-setpoint` on pre-start/stop) and by the bootp recovery
 path, which does not depend on the module's software.
 
-**Decision.** Enable `emaldo-local-driver` at boot; disable
-`emaldo-local` (bridge), `monitor`, and `monitor-dog`. Install
+**Decision.** Enable `lce-driver` at boot; disable
+`lce` (bridge), `monitor`, and `monitor-dog`. Install
 `/usr/local/bin/emaldo-mode` on the box with `driver` / `vendor` /
 `status` subcommands so the default can be flipped in one command,
 vendor mode still starting the bridge before the app so the module's

@@ -226,13 +226,13 @@ impl WebServer {
                 let p = self.cfg.get().policy;
                 let (high, low) = (p.override_high, p.override_low);
                 let slots: Vec<u8> = if p.override_slots.is_empty() {
-                    vec![emaldo_proto::cmds::SLOT_NONE; emaldo_proto::cmds::SLOTS_PER_DAY]
+                    vec![lce_proto::cmds::SLOT_NONE; lce_proto::cmds::SLOTS_PER_DAY]
                 } else {
                     p.override_slots.clone()
                 };
                 let labels: Vec<String> = slots
                     .iter()
-                    .map(|s| emaldo_proto::cmds::slot_label(*s, low, high))
+                    .map(|s| lce_proto::cmds::slot_label(*s, low, high))
                     .collect();
                 let body = serde_json::json!({
                     "high": high,
@@ -279,13 +279,13 @@ impl WebServer {
                     .map(|s| match s {
                         serde_json::Value::Number(n) => n.as_u64().unwrap_or(0x80) as u8,
                         serde_json::Value::String(t) => {
-                            emaldo_proto::cmds::slot_action(t, low, high)
-                                .unwrap_or(emaldo_proto::cmds::SLOT_NONE)
+                            lce_proto::cmds::slot_action(t, low, high)
+                                .unwrap_or(lce_proto::cmds::SLOT_NONE)
                         }
-                        _ => emaldo_proto::cmds::SLOT_NONE,
+                        _ => lce_proto::cmds::SLOT_NONE,
                     })
                     .collect();
-                if enable && slots.len() != emaldo_proto::cmds::SLOTS_PER_DAY {
+                if enable && slots.len() != lce_proto::cmds::SLOTS_PER_DAY {
                     let _ = respond(stream, 400, "application/json", format!(
                         r#"{{"ok":false,"error":"{} slots: expected 96"}}"#, slots.len()).as_bytes());
                     return;
@@ -358,8 +358,8 @@ impl WebServer {
                 }
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let target = match req["role"].as_str().unwrap_or("") {
-                    "bridge" => "emaldo-local.service",
-                    "driver" => "emaldo-local-driver.service",
+                    "bridge" => "lce.service",
+                    "driver" => "lce-driver.service",
                     other => {
                         let _ = respond(stream, 400, "application/json",
                             format!(r#"{{"error":"unknown role {other}"}}"#).as_bytes());

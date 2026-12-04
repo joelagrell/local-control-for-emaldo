@@ -1,11 +1,11 @@
-# emaldo-local (Rust) — one binary, two roles
+# lce (Rust) — one binary, two roles
 
-`emaldo-local` runs on the Power Core module in one of two roles:
+`lce` runs on the Power Core module in one of two roles:
 
 | role | how you start it | what it is |
 |---|---|---|
-| **bridge** | `emaldo-local run --config /root/emaldo-local/config.json` (unit `emaldo-local.service`, `Before=monitor.service`) | the vendor front: REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; the vendor Go app stays the hardware controller with no cloud egress. Details: [`BRIDGE.md`](BRIDGE.md), operations: [`OPERATIONS.md`](OPERATIONS.md) |
-| **driver** | `emaldo-local driver [--config PATH]` (unit `emaldo-local-driver.service`) | this driver: Modbus/CAN/MCU/meter telemetry, TLS web UI `:4443`, MQTT/Home Assistant discovery; the vendor app and its supervisor are parked when it controls the hardware |
+| **bridge** | `lce run --config /root/emaldo-local/config.json` (unit `lce.service`, `Before=monitor.service`) | the vendor front: REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; the vendor Go app stays the hardware controller with no cloud egress. Details: [`BRIDGE.md`](BRIDGE.md), operations: [`OPERATIONS.md`](OPERATIONS.md) |
+| **driver** | `lce driver [--config PATH]` (unit `lce-driver.service`) | this driver: Modbus/CAN/MCU/meter telemetry, TLS web UI `:4443`, MQTT/Home Assistant discovery; the vendor app and its supervisor are parked when it controls the hardware |
 
 The role is chosen by the leading word — `run|mode|certs|config|lte|version` go
 to the bridge, `driver` (or any driver flag) to the driver — before any TLS
@@ -96,7 +96,7 @@ so prefer IP literals for the MQTT broker.
 ## Run
 
 ```bash
-emaldo-local driver [--config /root/emaldo-local/config.json]   # default path shown
+lce driver [--config /root/emaldo-local/config.json]   # default path shown
 
 # read-only diagnostics (never write setpoints; safe to run while the
 # vendor app owns the MCU only if the port is free):
@@ -239,7 +239,7 @@ All writes pass the controller gates: writable table (HiSolar
 0x0FD3..0x0FF6), range, rate limits, `writes_enabled`, pre-write
 snapshot, read-back verify. Journal: `writes.log` (JSON lines) next to
 the config. Rollback: `POST /api/v1/cmd {"cmd":"rollback"}` or
-`emaldo-local driver --rollback`.
+`lce driver --rollback`.
 
 ## MQTT / Home Assistant
 
@@ -258,7 +258,7 @@ HA marks the device unavailable if the process dies, and discovery is
 re-published after **every** CONNACK — a broker or HA restart re-registers the
 device without restarting the driver. Unique ids are
 `<unique_prefix>:<device-id>:<object>` (`mqtt.unique_prefix`, default
-`emaldo-local`); HA tombstones deleted entity ids, so the namespace is a config
+`lce`); HA tombstones deleted entity ids, so the namespace is a config
 value rather than a bare constant — bump it after deleting entities in the HA UI
 and the entities come back. Both roles publish the same topic set: the driver
 from the Modbus/CAN bus, the bridge role from the module's E2E reports

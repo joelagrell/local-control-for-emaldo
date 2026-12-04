@@ -407,7 +407,7 @@ impl Panel {
     }
 }
 
-/// Standalone hardware diagnostic: `emaldo-local panel-probe`.
+/// Standalone hardware diagnostic: `lce panel-probe`.
 /// Logs every BUSY transition (ms from start) while running a full-paper
 /// update, then two diff updates, with idle gaps in between. Used to see
 /// exactly how the controller reacts to each submission; run with the

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-build and push `emaldo-local` to a target box.
+# Cross-build and push `local-control-for-emaldo` (lce) to a target box.
 #
 #   app/deploy/deploy.sh [ssh-target] [--install] [--identity]
 #
@@ -26,12 +26,12 @@ TARGET=${TARGET:-emaldo-battery}
 
 cd "$(dirname "$0")/.."
 cargo build --release --target armv7-unknown-linux-gnueabihf
-BIN=target/armv7-unknown-linux-gnueabihf/release/emaldo-local
+BIN=target/armv7-unknown-linux-gnueabihf/release/local-control-for-emaldo
 
 ssh "$TARGET" 'mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/backups'
-scp -q "$BIN" "$TARGET:/root/emaldo-local/emaldo-local.new"
-scp -q deploy/install.sh deploy/uninstall.sh deploy/emaldo-local.service "$TARGET:/root/emaldo-local/"
-ssh "$TARGET" 'chmod 700 /root/emaldo-local/emaldo-local.new /root/emaldo-local/install.sh /root/emaldo-local/uninstall.sh'
+scp -q "$BIN" "$TARGET:/root/emaldo-local/lce.new"
+scp -q deploy/install.sh deploy/uninstall.sh deploy/lce.service deploy/lce-driver.service "$TARGET:/root/emaldo-local/"
+ssh "$TARGET" 'chmod 700 /root/emaldo-local/lce.new /root/emaldo-local/install.sh /root/emaldo-local/uninstall.sh'
 echo "pushed $(ls -l "$BIN" | awk '{print $5}') bytes to $TARGET"
 
 if [ "$IDENTITY" = 1 ]; then

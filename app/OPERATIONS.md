@@ -16,7 +16,7 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
 ```
 
 `deploy.sh` cross-builds (`armv7-unknown-linux-gnueabihf`), copies the binary to
-`/root/emaldo-local/emaldo-local.new`, and runs `install.sh` on the device, which:
+`/root/emaldo-local/lce.new`, and runs `install.sh` on the device, which:
 
 1. notes which role is running (bridge or driver; a fresh install defaults to
    the **driver**), stops it, swaps the binary (`0700`);
@@ -30,10 +30,10 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
    device's system trust store - the vendor app validates `api.emaldo.com`
    against the system bundle;
 5. installs both units and enables + starts **the role from step 1** — exactly
-   one of `emaldo-local.service` (bridge) / `emaldo-local-driver.service` is
+   one of `lce.service` (bridge) / `lce-driver.service` is
    enabled at a time (they `Conflicts=` with each other).
 
-Layout: `/root/emaldo-local/{emaldo-local,config.json,state,logs,backups}`.
+Layout: `/root/emaldo-local/{lce,config.json,state,logs,backups}`.
 Nothing outside that directory is touched, except the managed blocks described
 under "Mode switch".
 
@@ -61,7 +61,7 @@ same-origin guard). Passwords are PBKDF2-HMAC-SHA256, 100 000 iterations, random
 ## Mode switch (one command, reversible)
 
 ```sh
-E=/root/emaldo-local/emaldo-local
+E=/root/emaldo-local/lce
 $E --config /root/emaldo-local/config.json mode status
 $E --config /root/emaldo-local/config.json mode local
 $E --config /root/emaldo-local/config.json mode vendor
@@ -134,7 +134,7 @@ re-assertion (`/etc/resolv.conf was rewritten: ...`).
 
 ## Troubleshooting
 
-- Config edits from the shell: `emaldo-local config key=value`, and dotted keys
+- Config edits from the shell: `lce config key=value`, and dotted keys
   reach the nested sections (`policy.enabled=true`, `control.writes_enabled=true`,
   `prices.area=SE4`, `solar.latitude=55.72486`). The type follows the value the
   key already holds: booleans, integers, decimals, comma-separated lists. Edit
@@ -145,7 +145,7 @@ re-assertion (`/etc/resolv.conf was rewritten: ...`).
   and restart for the diagnostic lines - rejected E2E replies, metrics uploads,
   DNS re-pins) and `logs/access.log`
   (one line per `/bmt` call: method, path, gm, peer, request key names - never
-  encrypted material). `journalctl -u emaldo-local` for start/stop.
+  encrypted material). `journalctl -u lce` for start/stop.
 - Is the module talking to us? `grep peer=<battery-ip> logs/access.log` for
   `/bmt/login` and `ss -unp | grep -E ':1050|:1051'` for the E2E session; the
   poller logs `module E2E session is live` when telemetry starts.
@@ -180,12 +180,12 @@ re-assertion (`/etc/resolv.conf was rewritten: ...`).
 - Restarting the bridge signs every UI session out (sessions are in memory) and
   drops the E2E session for a few seconds; the module re-establishes it from its
   own frames, the poller logs `module E2E session is live` again.
-- Resource budget on the unit: RSS ~3.8 MB (`grep VmRSS /proc/$(pidof emaldo-local)/status`),
+- Resource budget on the unit: RSS ~3.8 MB (`grep VmRSS /proc/$(pidof lce)/status`),
   negligible CPU, 4.0 MB binary. `df -h /` had ~908 MB free after install.
 - Updating: `app/deploy/deploy.sh emaldo-battery --install` keeps the three
-  previous binaries in `state/../backups/emaldo-local-<stamp>`; roll back with
-  `cp /root/emaldo-local/backups/emaldo-local-<stamp> /root/emaldo-local/emaldo-local`
-  and `systemctl restart emaldo-local.service`.
+  previous binaries in `state/../backups/lce-<stamp>`; roll back with
+  `cp /root/emaldo-local/backups/lce-<stamp> /root/emaldo-local/lce`
+  and `systemctl restart lce.service`.
 - What the module says about itself: `state/metrics-last.json` (0600) holds the
   last `submit-v2` / `submit-high-freq-data` upload, decrypted
   (`data[]` records with `ac`, `b`, `bct`, `bh`, `bid`, `brt`, `cl`, `fm`, `is`,

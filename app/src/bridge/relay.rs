@@ -33,9 +33,9 @@ use std::thread;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::{aes_cbc_decrypt, unix_s};
-use emaldo_proto::cmds;
-use emaldo_proto::msct::{self, AckStyle, Frame};
+use lce_proto::codec::{aes_cbc_decrypt, unix_s};
+use lce_proto::cmds;
+use lce_proto::msct::{self, AckStyle, Frame};
 
 use crate::bridge::config::write_atomic;
 use crate::bridge::log::Level;
@@ -555,12 +555,12 @@ impl Relay {
         };
         let nonce = msct::nonce();
         let pt = ov.read_blob();
-        let ct = emaldo_proto::codec::aes_cbc_encrypt(chat.as_bytes(), nonce.as_bytes(), &pt);
+        let ct = lce_proto::codec::aes_cbc_encrypt(chat.as_bytes(), nonce.as_bytes(), &pt);
         let mid = f
             .msgid()
             .map(|m| String::from_utf8_lossy(m).into_owned())
             .unwrap_or_else(|| format!("hs_{}", unix_s() % 100_000));
-        let frame = emaldo_proto::msct::build(
+        let frame = lce_proto::msct::build(
             msct::HEAD_RESPONSE,
             &[
                 msct::Opt::new(msct::OPT_END_ID, f.sender().unwrap_or(b"").to_vec()),
@@ -932,7 +932,7 @@ fn rewrite_receiver(d: &[u8], new_end: &str) -> Vec<u8> {
 }
 
 fn hex(b: &[u8]) -> String {
-    emaldo_proto::codec::hex_encode(b)
+    lce_proto::codec::hex_encode(b)
 }
 
 fn load_overrides(dir: &std::path::Path) -> HashMap<String, Override> {
@@ -940,7 +940,7 @@ fn load_overrides(dir: &std::path::Path) -> HashMap<String, Override> {
     if let Ok(s) = std::fs::read_to_string(crate::bridge::state::override_path(dir)) {
         if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&s) {
             for (g, h) in map {
-                if let Some(b) = emaldo_proto::codec::hex_decode(&h) {
+                if let Some(b) = lce_proto::codec::hex_decode(&h) {
                     if let Some(o) = Override::from_blob(&b) {
                         out.insert(g, o);
                     }

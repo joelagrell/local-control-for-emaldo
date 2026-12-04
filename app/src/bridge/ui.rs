@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::rand_hex;
-use emaldo_proto::cmds;
+use lce_proto::codec::rand_hex;
+use lce_proto::cmds;
 
 use crate::bridge::config::{new_user, verify_user, CloudMode};
 use crate::bridge::log::Level;
@@ -122,7 +122,7 @@ impl Ui {
         if ctype.starts_with("application/json") || req.body.first() == Some(&b'{') {
             serde_json::from_slice(&req.body).unwrap_or(Value::Null)
         } else {
-            let map: serde_json::Map<String, Value> = emaldo_proto::codec::form_decode(&req.body)
+            let map: serde_json::Map<String, Value> = lce_proto::codec::form_decode(&req.body)
                 .into_iter()
                 .map(|(k, v)| (k, json!(v)))
                 .collect();
@@ -787,7 +787,7 @@ impl Ui {
         match body.get("role").and_then(|v| v.as_str()).unwrap_or("") {
             "driver" => {
                 let ok = std::process::Command::new("systemctl")
-                    .args(["enable", "--now", "emaldo-local-driver.service"])
+                    .args(["enable", "--now", "lce-driver.service"])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
@@ -796,7 +796,7 @@ impl Ui {
                     "ui",
                     format!("role switch to the driver role: {}", if ok { "started" } else { "failed" }),
                 );
-                Resp::json(json!({"ok": ok, "unit": "emaldo-local-driver.service"}).to_string().into_bytes())
+                Resp::json(json!({"ok": ok, "unit": "lce-driver.service"}).to_string().into_bytes())
             }
             other => Resp::json(
                 json!({"ok": false, "error": format!("cannot switch to {other} from the bridge role")})

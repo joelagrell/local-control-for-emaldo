@@ -3,7 +3,7 @@
 A sandbox that runs the **official Emaldo module firmware** (the 31 MB Go
 application from the IoT module) on a virtual Power Core, with a fake local
 cloud, so you can study, poke, and test it without touching real hardware.
-This is the test bench `emaldo-local` development uses for the OTA round-trip
+This is the test bench `lce` (local-control-for-emaldo) development uses for the OTA round-trip
 and protocol experiments.
 
 > Status: **the official app boots and stays up** (verified 2026-11-23). The

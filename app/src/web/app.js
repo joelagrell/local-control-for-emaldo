@@ -1,4 +1,4 @@
-// emaldo-local operator UI. One page for both roles: the backend says what it
+// local-control-for-emaldo operator UI. One page for both roles: the backend says what it
 // is (`api/role`) and the panes marked data-pane=bridge|driver appear only for
 // the role that can actually serve them. No external assets.
 "use strict";

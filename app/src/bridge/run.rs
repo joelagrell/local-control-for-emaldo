@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
-//! `emaldo-local bridge` — the on-battery bridge. See `bridge/mod.rs` for the
+//! `lce bridge` — the on-battery bridge. See `bridge/mod.rs` for the
 //! module map.
 //!
 //! Startup order (the systemd unit orders this service *before*
@@ -33,9 +33,9 @@ extern "C" fn on_signal(sig: c_int) {
 }
 
 const USAGE: &str = "\
-emaldo-local — local-first bridge for the Emaldo Power Core
+local-control-for-emaldo (lce) — local-first bridge for the Emaldo Power Core
 
-usage: emaldo-local [command] [options]
+usage: lce [command] [options]
 
 commands:
   run                 start the bridge (default)
@@ -156,7 +156,7 @@ pub fn cli(argv: &[String]) -> std::process::ExitCode {
         "lte" => lte_cli(Path::new(&config_path), state_override.as_deref(), &sub),
         "version" => {
             println!(
-                "emaldo-local {} (protocol: vendor bmt + msct e2e)",
+                "local-control-for-emaldo {} (protocol: vendor bmt + msct e2e)",
                 env!("CARGO_PKG_VERSION")
             );
             std::process::ExitCode::SUCCESS
@@ -263,7 +263,7 @@ fn run(config_path: &Path, state_override: Option<&str>) -> std::process::ExitCo
         log::Level::Info,
         "start",
         format!(
-            "emaldo-local {} starting: mode {:?} · device {} · state {} · logs {}",
+            "local-control-for-emaldo {} starting: mode {:?} · device {} · state {} · logs {}",
             env!("CARGO_PKG_VERSION"),
             cfg.mode,
             if id.device_id.is_empty() { "unset" } else { id.device_id.as_str() },

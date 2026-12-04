@@ -149,7 +149,7 @@ fn run(bridge: Arc<Bridge>, relay: Arc<Relay>) {
             *bridge.vendor_health.write().unwrap() = v;
             bridge
                 .vendor_health_at
-                .store(emaldo_proto::codec::unix_s(), std::sync::atomic::Ordering::Relaxed);
+                .store(lce_proto::codec::unix_s(), std::sync::atomic::Ordering::Relaxed);
         }
 
         if !device_seen {

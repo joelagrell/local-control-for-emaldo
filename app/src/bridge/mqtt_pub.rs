@@ -35,7 +35,7 @@ fn num(v: &Value, key: &str) -> f64 {
 /// The plant state as the module reported it. `None` while no fresh power-flow
 /// report exists (module offline, bridge in vendor mode, or just started).
 pub fn state_from_bridge(b: &Bridge) -> Option<telemetry::State> {
-    let now = emaldo_proto::codec::unix_s();
+    let now = lce_proto::codec::unix_s();
     let pf = b.telemetry("power_flow")?;
     if now.saturating_sub(pf.ts) > FRESH_S {
         return None;

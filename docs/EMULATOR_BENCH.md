@@ -415,7 +415,7 @@ Two important qualifications found 2026-11-25:
 
 ## Running the app against the bridge role
 
-What has to be true for the firmware in the guest to talk to `emaldo-local
+What has to be true for the firmware in the guest to talk to `lce
 run` instead of the python sandbox, in the order that actually took:
 
 1. **Name resolution.** `/etc/hosts` carries the bridge's managed block
@@ -446,7 +446,7 @@ run` instead of the python sandbox, in the order that actually took:
    `sockets/ble.(*Ble).Advertise` a couple of minutes in (the reload/reboot
    gate, see `firmware/BT_RELOAD_RE.md`).
 6. **Prices without egress**: the bridge's price feed has no route out of the
-   guest, so seed its cache - `emaldo-local --prices-probe` on the host, then
+   guest, so seed its cache - `lce --prices-probe` on the host, then
    copy `prices-<AREA>-<DATE>.json` into the bridge's **state dir** (not the
    config dir). A failed fetch falls back to that cache and the plan builds.
 7. **MQTT is in-guest only**: qemu `restrict=on` does not carry the guest to the

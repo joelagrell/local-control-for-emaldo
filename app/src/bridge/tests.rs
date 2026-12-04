@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::{aes_cbc_decrypt, aes_cbc_encrypt, unix_s};
-use emaldo_proto::cmds;
-use emaldo_proto::envelope;
-use emaldo_proto::msct::{self, Creds, Frame};
+use lce_proto::codec::{aes_cbc_decrypt, aes_cbc_encrypt, unix_s};
+use lce_proto::cmds;
+use lce_proto::envelope;
+use lce_proto::msct::{self, Creds, Frame};
 
 use crate::bridge::api::Api;
 use crate::bridge::config::{Config, Identity, Store};
@@ -655,7 +655,7 @@ fn mode_switch_rewrites_only_the_managed_hosts_block() {
 
     mode::pin_hosts(&bridge, "203.0.113.10").unwrap();
     let text = std::fs::read_to_string(&hosts).unwrap();
-    for h in emaldo_proto::params::VENDOR_API_HOSTS {
+    for h in lce_proto::params::VENDOR_API_HOSTS {
         assert!(text.contains("203.0.113.10"), "{h} not pinned: {text}");
         assert!(text.contains(h), "{h} missing from the pin line");
     }

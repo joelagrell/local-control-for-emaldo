@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::cmds::PowerFlow;
-use emaldo_proto::codec::unix_s;
+use lce_proto::cmds::PowerFlow;
+use lce_proto::codec::unix_s;
 
 use crate::bridge::config::{CloudMode, Config, Identity, Store};
 use crate::bridge::log::{Level, Log};

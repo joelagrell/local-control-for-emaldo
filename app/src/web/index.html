@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>emaldo-local</title>
+<title>Local control for Emaldo</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg">
 <style>
@@ -155,7 +155,7 @@ body:not(.adv) [data-adv] { display:none !important; }
 </head>
 <body>
 <header>
-  <h1>emaldo-local</h1>
+  <h1>Local control for Emaldo</h1>
   <nav id="nav">
     <button data-tab="overview" class="on">Overview</button>
     <button data-tab="history" data-pane="history">History</button>
@@ -499,7 +499,7 @@ body:not(.adv) [data-adv] { display:none !important; }
     <h2>Role</h2>
     <p class="muted small">Bridge: the vendor app stays the hardware controller and this service fronts its cloud.
       Driver: this service replaces the vendor app on the Modbus/CAN/MCU buses and the vendor supervisor is parked.
-      Either direction is one unit command (<code>systemctl enable --now emaldo-local[-driver]</code>) and the page
+      Either direction is one unit command (<code>systemctl enable --now lce[-driver]</code>) and the page
       comes back on the same address and port.</p>
     <div id="role-state" class="mono small"></div>
     <p><button id="switch-role-all" class="ghost">Switch to the other role</button> <span id="role-msg" class="muted small"></span></p>
@@ -555,7 +555,8 @@ body:not(.adv) [data-adv] { display:none !important; }
 </section>
 </main>
 
-<footer class="muted small"><span id="foot"></span> <button id="logout" class="link">sign out</button></footer>
+<footer class="muted small"><span id="foot"></span> <button id="logout" class="link">sign out</button><br>
+Unofficial community project — not endorsed by or affiliated with Emaldo. Emaldo is a registered trademark of Dinsafer Innovation Co., Ltd.</footer>
 <script src="/app.js"></script>
 </body>
 </html>

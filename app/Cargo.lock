@@ -401,37 +401,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "emaldo-local"
-version = "0.5.7"
-dependencies = [
- "emaldo-proto",
- "libc",
- "pbkdf2",
- "rcgen",
- "ring",
- "rustls",
- "rustls-pemfile",
- "rustls-rustcrypto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "emaldo-proto"
-version = "0.5.7"
-dependencies = [
- "aes 0.8.4",
- "base64",
- "cbc",
- "rc4",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -570,10 +539,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "lce-proto"
+version = "0.6.0"
+dependencies = [
+ "aes 0.8.4",
+ "base64",
+ "cbc",
+ "rc4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "local-control-for-emaldo"
+version = "0.6.0"
+dependencies = [
+ "lce-proto",
+ "libc",
+ "pbkdf2",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "webpki-roots 0.26.11",
+]
 
 [[package]]
 name = "memchr"

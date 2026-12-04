@@ -23,8 +23,8 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
-use emaldo_proto::codec::{rand_alnum, rand_hex};
-use emaldo_proto::params::*;
+use lce_proto::codec::{rand_alnum, rand_hex};
+use lce_proto::params::*;
 
 /// Cloud egress policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -274,7 +274,7 @@ impl Default for Config {
             hosts_file: "/etc/hosts".into(),
             app_config_file: "/root/config.toml".into(),
             pin_app_url: true,
-            bridge_unit: "emaldo-local.service".into(),
+            bridge_unit: "lce.service".into(),
             monitor_units: vec!["monitor.service".into(), "monitor-dog.service".into()],
         }
     }
@@ -535,7 +535,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn hash_password(password: &str, salt: &str, iterations: u32) -> String {
     let mut out = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt.as_bytes(), iterations, &mut out);
-    emaldo_proto::codec::hex_encode(&out)
+    lce_proto::codec::hex_encode(&out)
 }
 
 pub fn new_user(password: &str) -> User {

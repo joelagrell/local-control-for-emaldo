@@ -2,6 +2,37 @@
 
 Dated entries, newest first.
 
+## v0.6.0 — 2026-12-04
+
+**Renamed: "emaldo-local" is now "Local control for Emaldo".** The old name
+led with a registered trademark (EUTM 018807363, Dinsafer Innovation Co.,
+Ltd.) as the product name of this package; the new name uses it
+descriptively instead. The README and the web UI now also state clearly
+that this is an unofficial community project, not endorsed by or affiliated
+with Emaldo.
+
+What changes:
+
+- Package/binary: `emaldo-local` → `local-control-for-emaldo`, invoked as
+  `lce` (the deploy installs `/root/emaldo-local/lce` and keeps an
+  `emaldo-local` compatibility symlink).
+- systemd units: `emaldo-local.service` / `emaldo-local-driver.service` →
+  `lce.service` / `lce-driver.service`. `install.sh` migrates in place:
+  it detects the role from the old units, retires them, updates the
+  persisted `bridge_unit`, and keeps the running role.
+- Shared crate `emaldo-proto` → `lce-proto`.
+- Repository: `johanneswilm/emaldo-local` →
+  `johanneswilm/local-control-for-emaldo` (GitHub redirects the old URL);
+  docs at `johanneswilm.github.io/local-control-for-emaldo/`.
+- Web UI, docs and Cargo metadata use the new name.
+
+What deliberately does NOT change (interface constants and on-device
+state, so nothing breaks): the MQTT topic prefix (`emaldo/powercore`),
+the Home Assistant unique-id namespace default, the `emaldo_local` HA
+integration domain, the `x-emaldo-local` CSRF header and `emaldo_sid`
+cookie, the on-device directory `/root/emaldo-local`, and the
+`(managed)` markers the bridge writes into `/etc/hosts`/resolv.conf.
+
 ## v0.5.7 — 2026-12-04
 
 - The estimated price stretch (tomorrow extrapolated from today) is now

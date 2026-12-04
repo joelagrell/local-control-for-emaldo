@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::{rand_alnum, rand_hex, unix_ms, unix_s};
-use emaldo_proto::envelope;
-use emaldo_proto::params::*;
+use lce_proto::codec::{rand_alnum, rand_hex, unix_ms, unix_s};
+use lce_proto::envelope;
+use lce_proto::params::*;
 
 use crate::bridge::config::CloudMode;
 use crate::bridge::log::Level;
@@ -107,7 +107,7 @@ impl Handler for Api {
             Answer::Result(v) if r.gm == 2 => envelope::answer_gm2(&v, r.iv.as_deref()),
             Answer::Result(v) => envelope::answer_gm1(&v),
         };
-        Resp::bytes("application/json", body).header("server", "emaldo-local")
+        Resp::bytes("application/json", body).header("server", "local-control-for-emaldo")
     }
 }
 
@@ -209,7 +209,7 @@ impl Api {
             let shape = json!({
                 "bytes": raw.len(),
                 "head": raw.chars().take(600).collect::<String>(),
-                "form": emaldo_proto::codec::form_decode(body)
+                "form": lce_proto::codec::form_decode(body)
                     .into_iter()
                     .map(|(k, v)| (k, v.len()))
                     .collect::<Vec<(String, usize)>>(),

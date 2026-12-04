@@ -1,6 +1,6 @@
 # Shared documentation
 
-Reference material for the single `emaldo-local` binary in either role
+Reference material for the single `lce` binary in either role
 ([driver](../app/README.md) | [bridge](../app/BRIDGE.md)). Each document
 states current facts; superseded claims are folded into the current
 statement rather than kept as "correction" chains.

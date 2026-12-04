@@ -78,7 +78,7 @@ impl Log {
         if lvl_byte(level) > self.level.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let ts = emaldo_proto::codec::unix_s();
+        let ts = lce_proto::codec::unix_s();
         let line = serde_json::json!({"ts": ts, "lvl": level.name(), "tag": tag, "msg": msg.as_ref()});
         let line = format!("{line}\n");
         let _ = self.ring.lock().map(|mut r| {

@@ -212,7 +212,7 @@ fn read_request(rd: &mut std::io::BufReader<Tls>, peer: SocketAddr) -> std::io::
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (
             p.to_string(),
-            emaldo_proto::codec::form_decode(q.as_bytes()),
+            lce_proto::codec::form_decode(q.as_bytes()),
         ),
         None => (target.clone(), Vec::new()),
     };

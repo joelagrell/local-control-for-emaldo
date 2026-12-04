@@ -1,14 +1,14 @@
-# Bridge role — cloud takeover inside `emaldo-local`
+# Bridge role — cloud takeover inside `lce`
 
 The bridge role keeps the **stock vendor app** (`/root/bin/app`) as the
 hardware controller and pins/redirects the endpoints that app talks to (its
 cloud) back to the box, so the battery runs locally while the vendor app
-believes it is online. It is one role of the single `emaldo-local` binary: it
+believes it is online. It is one role of the single `lce` binary: it
 serves the vendor REST API on `:443`, the E2E relay on `:1050/:1051`, a local
 DNS resolver on `:53`, a control socket on `:1052`, and the operator UI on
 `:4443`.
 
-Status: **running on the live Power Core** (unit `emaldo-local.service`,
+Status: **running on the live Power Core** (unit `lce.service`,
 `mode local`). The module logs in, the E2E session comes up within seconds of a
 restart, the optimizer's `set_override` path works, and vendor egress is closed
 with `prohibit` routes.
@@ -34,11 +34,11 @@ OPERATIONS.md) or by the driver role's MQTT discovery.
 
 | path | role |
 |---|---|
-| `app/Cargo.toml` | the one package (workspace root); binary `emaldo-local` |
+| `app/Cargo.toml` | the one package (workspace root); binary `lce` |
 | `app/src/bridge/` | bridge role: REST front, E2E relay, DNS, mode switch, operator UI (`run.rs` holds the startup order) |
 | `app/src/web/` | operator UI assets (embedded) |
-| `app/deploy/` | `deploy.sh`, `install.sh`, `uninstall.sh`, `emaldo-local.service`, `seed_identity.py` |
-| `../bridge/crates/emaldo-proto/` | vendor wire protocol: REST envelopes, MSCT/E2E frames, command codecs (path dependency, no sockets, no state) |
+| `app/deploy/` | `deploy.sh`, `install.sh`, `uninstall.sh`, `lce.service`, `seed_identity.py` |
+| `../bridge/crates/lce-proto/` | vendor wire protocol: REST envelopes, MSCT/E2E frames, command codecs (path dependency, no sockets, no state) |
 | `OPERATIONS.md` | operating the bridge on a battery: install, mode switch, backup, troubleshooting |
 
 ## Build
@@ -48,7 +48,7 @@ Cross-build for the module (i.MX6 ULL, ARMv7), from `app/`:
 ```sh
 rustup target add armv7-unknown-linux-gnueabihf
 cargo build --release --target armv7-unknown-linux-gnueabihf
-# -> target/armv7-unknown-linux-gnueabihf/release/emaldo-local
+# -> target/armv7-unknown-linux-gnueabihf/release/lce
 ```
 
 The target has to be given explicitly: `app/.cargo/config.toml` only carries
@@ -61,7 +61,7 @@ step (see [`OPERATIONS.md`](OPERATIONS.md)).
 ## Configuration (`/root/emaldo-local/config.json`)
 
 Written by `install.sh` (sane defaults) and edited through the operator UI or
-`emaldo-local config k=v`. Key fields: `mode` (`local` | `vendor`),
+`lce config k=v`. Key fields: `mode` (`local` | `vendor`),
 binds/ports (`api_bind/api_port=443`, `relay_bind/relay_port=1050`,
 `util_port=1051`, `ui_port=4443`, `control_port=1052`, `dns_port=53`),
 `lan_only`/`lan_cidrs`, and the managed-block switches (`pin_dns`,
@@ -74,7 +74,7 @@ The optional `mqtt` block (same shape as the driver's `[mqtt]` TOML section:
 the plant over MQTT/Home Assistant discovery from the module's E2E reports —
 see [README.md](README.md) (MQTT / Home Assistant). Empty `broker_url`, the
 default, publishes nothing. Only one role should publish at a time: with the
-bridge publishing, `emaldo-local-driver.service` must be stopped, or both write the
+bridge publishing, `lce-driver.service` must be stopped, or both write the
 same topics.
 
 ### Cost-aware control in this role

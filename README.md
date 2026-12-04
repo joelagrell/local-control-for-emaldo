@@ -1,4 +1,7 @@
-# emaldo-local — community local operation for the Emaldo Power Core
+# Local control for Emaldo
+
+**Unofficial community project — not endorsed by or affiliated with Emaldo.
+Emaldo is a registered trademark of Dinsafer Innovation Co., Ltd.**
 
 The Emaldo **Power Core** is a home battery (i.MX6 ULL IoT module, Debian 11,
 vendor app v2.35.x, ~236 MiB RAM) whose IoT module normally depends on
@@ -6,8 +9,9 @@ Emaldo's cloud for everything: telemetry, schedules, price optimisation, OTA.
 When the vendor cloud goes away (the company's bankruptcy is the working
 assumption), a stock unit becomes an unmanaged battery.
 
-This repository is a community effort to keep Power Core batteries **fully
-local**. One Rust binary, `emaldo-local`, does the work in one of **two
+This repository ("Local control for Emaldo") is a community effort to keep
+Power Core batteries **fully local**. One Rust binary, `lce`
+(`local-control-for-emaldo`), does the work in one of **two
 roles** — it either keeps the vendor app and takes over its cloud, or it
 replaces the vendor app on the buses — plus shared reverse-engineering and
 test bench tooling. The roles differ in what they keep and what they give up.
@@ -15,27 +19,27 @@ test bench tooling. The roles differ in what they keep and what they give up.
 ## Documentation & screenshots
 
 Curious what this looks like before installing anything? The
-**[user manual](https://johanneswilm.github.io/emaldo-local/manual/)** walks
+**[user manual](https://johanneswilm.github.io/local-control-for-emaldo/manual/)** walks
 through the web app with screenshots — the live dashboard, the cost
 optimizer's plan, the day schedule and the settings. The full documentation
 (installation, access, protocol internals, recovery) is published at
-**[johanneswilm.github.io/emaldo-local](https://johanneswilm.github.io/emaldo-local/)**
+**[johanneswilm.github.io/local-control-for-emaldo](https://johanneswilm.github.io/local-control-for-emaldo/)**
 and lives in the [`docs/`](docs/) folder of this repository.
 
 ## One binary, two roles
 
 The two approaches are **one Rust package** (`app/`, binary
-`emaldo-local`) with two roles selected by the leading command word:
+`lce`) with two roles selected by the leading command word:
 
 | role | command | what it does |
 |---|---|---|
-| **bridge** | `emaldo-local run --config /root/emaldo-local/config.json` | keeps the **stock vendor app** as hardware controller and intercepts its cloud: vendor REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; `mode local` pins the vendor names in a managed `/etc/hosts` block, adds `prohibit` routes for vendor + public-DNS addresses, closes cellular; `mode vendor` undoes all of it. Details: [`app/BRIDGE.md`](app/BRIDGE.md), operations: [`app/OPERATIONS.md`](app/OPERATIONS.md) |
-| **driver** | `emaldo-local driver --config /root/emaldo-local/config.json` | becomes the hardware controller itself: Modbus inverter, CAN BMS, b-sensor grid meter, MCU link, Nordpool prices + Open-Meteo PV forecast, on-box planner, web UI on `:4443`, MQTT/Home Assistant discovery. Bus writes are **on by default**; `--read-only` makes a run observe only |
+| **bridge** | `lce run --config /root/emaldo-local/config.json` | keeps the **stock vendor app** as hardware controller and intercepts its cloud: vendor REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; `mode local` pins the vendor names in a managed `/etc/hosts` block, adds `prohibit` routes for vendor + public-DNS addresses, closes cellular; `mode vendor` undoes all of it. Details: [`app/BRIDGE.md`](app/BRIDGE.md), operations: [`app/OPERATIONS.md`](app/OPERATIONS.md) |
+| **driver** | `lce driver --config /root/emaldo-local/config.json` | becomes the hardware controller itself: Modbus inverter, CAN BMS, b-sensor grid meter, MCU link, Nordpool prices + Open-Meteo PV forecast, on-box planner, web UI on `:4443`, MQTT/Home Assistant discovery. Bus writes are **on by default**; `--read-only` makes a run observe only |
 
 On the live Power Core both roles currently run side by side from one artifact
-(`/root/emaldo-local/emaldo-local`): the bridge unit `emaldo-local.service`
+(`/root/emaldo-local/lce`): the bridge unit `lce.service`
 (`Before=monitor.service`, so the front listens before the vendor app dials) and
-the driver unit `emaldo-local-driver.service` in read-only telemetry mode. Bridge RSS
+the driver unit `lce-driver.service` in read-only telemetry mode. Bridge RSS
 3.8 MB, driver RSS 3.1 MB.
 
 ## Access & isolation
@@ -80,7 +84,7 @@ described in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
 | HA-side optimizer (automations using the integration) | **no** — it speaks the bridge's REST/e2e surface | **yes** |
 | Vendor cloud egress | closed (8 `prohibit` routes) | closed by the bridge's pins |
 | Cellular fallback | closeable (`lte off`) | closeable |
-| Starts itself after a reboot | **no** — `emaldo-local-driver` is disabled at boot, so a reboot returns to the vendor stack | yes |
+| Starts itself after a reboot | **no** — `lce-driver` is disabled at boot, so a reboot returns to the vendor stack | yes |
 
 The driver is the stronger **observer**: it reads the battery from CAN, the
 meter from the B-Sensor, and publishes everything to Home Assistant directly,
@@ -103,13 +107,13 @@ recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ```
 README.md            this file
-app/                 the single Rust package (binary `emaldo-local`, two roles)
+app/                 the single Rust package (binary `lce`, two roles)
   README.md            driver role + the shared runtime (telemetry, web, MQTT)
   BRIDGE.md            bridge role design
   OPERATIONS.md        operating it on a battery: install, mode switch, rollback
-  deploy/              deploy.sh, install.sh, uninstall.sh, emaldo-local.service
+  deploy/              deploy.sh, install.sh, uninstall.sh, lce.service
   src/  src/bridge/  src/web/  static/  Cargo.toml  build.rs  .cargo/
-bridge/              now only `crates/emaldo-proto` (vendor wire codec), consumed
+bridge/              now only `crates/lce-proto` (vendor wire codec), consumed
                      by app/ as a path dependency
 docs/                shared docs — index in docs/README.md
   REGISTERS.md  DRIVER_OPERATION.md  PANEL_UC8276.md  ISSUES.md  DECISIONS.md
@@ -150,7 +154,7 @@ specific to one installation — the E2E identity (`end_id`, `end_secret`,
 `chat_secret`, `group_id`), `device_id`/`home_id`, LAN/BLE MACs, home
 addresses — does **not** belong in git. On a battery they live in
 `/root/emaldo-local/state/` (0600); on a workstation under
-`~/.config/emaldo-local/` (`EMALDO_LEARN_CREDS`). Test fixtures use
+`~/.config/lce/` (`EMALDO_LEARN_CREDS`). Test fixtures use
 documentation address ranges only.
 
 > ## ⚠ Safety: do not flash while the vendor is alive
@@ -164,7 +168,7 @@ documentation address ranges only.
 > - The **driver** role can run *alongside* the vendor app in read-only mode
 >   (no bus writes, passive CAN). That is safe to run today.
 > - The **bridge** role deliberately redirects the vendor app's cloud. It works
->   and is reversible in one command (`emaldo-local mode vendor`), but it
+>   and is reversible in one command (`lce mode vendor`), but it
 >   rewrites `/etc/hosts`, routes and the resolver — read
 >   [`app/OPERATIONS.md`](app/OPERATIONS.md) before doing it on a live box.
 >

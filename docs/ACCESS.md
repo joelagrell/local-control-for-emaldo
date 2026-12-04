@@ -52,7 +52,7 @@ e2e channel") and [`PROTOCOL.md` §5b.1](PROTOCOL.md); in short:
 - **You need a jump host you control** (any SSH server you can authorize keys
   on) and the device's live e2e session (your own credentials for the module's
   e2e channel, or the captured session, handled by `emaldo_re/e2e.py` and the
-  bridge's `emaldo-proto` builder — `bridge/crates/emaldo-proto/src/msct.rs`).
+  bridge's `lce-proto` builder — `bridge/crates/lce-proto/src/msct.rs`).
 - Build the `dc_act` command frame and **append a duplicate `A0="SERVER"`
   option** (and omit `F1`): that routes the frame to the `cloudr` handler that
   owns `diagchan.Activate` instead of the user router (which refuses it).
@@ -197,7 +197,7 @@ installed; the detailed behaviour lives in
 6. restart `monitor.service` + `monitor-dog.service` so the app re-resolves.
 
 ```sh
-E=/root/emaldo-local/emaldo-local
+E=/root/emaldo-local/lce
 $E --config /root/emaldo-local/config.json mode local
 $E --config /root/emaldo-local/config.json mode status
 ```
@@ -292,7 +292,7 @@ longer answers.
 ### Bridge — `mode vendor`
 
 ```sh
-E=/root/emaldo-local/emaldo-local
+E=/root/emaldo-local/lce
 $E --config /root/emaldo-local/config.json mode vendor
 ```
 

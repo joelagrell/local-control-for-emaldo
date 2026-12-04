@@ -119,17 +119,17 @@ pub fn ensure(
     let ca_created = if issued.ca_created != 0 {
         issued.ca_created
     } else {
-        emaldo_proto::codec::unix_s() as i64
+        lce_proto::codec::unix_s() as i64
     };
     let ca_stamp = time::OffsetDateTime::from_unix_timestamp(ca_created)
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
 
     let mut ca_params =
-        rcgen::CertificateParams::new(vec!["emaldo-local".to_string()]).map_err(|e| e.to_string())?;
+        rcgen::CertificateParams::new(vec!["local-control-for-emaldo".to_string()]).map_err(|e| e.to_string())?;
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "emaldo-local CA");
+        .push(rcgen::DnType::CommonName, "Local control for Emaldo CA");
     ca_params.not_before = ca_stamp;
     ca_params.not_after = ca_stamp + time::Duration::days(3650);
     let ca_key = match std::fs::read_to_string(&ca_key_path) {

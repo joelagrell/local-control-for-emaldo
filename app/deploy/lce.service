@@ -1,5 +1,5 @@
 [Unit]
-Description=emaldo-local bridge (vendor front, e2e relay, operator UI)
+Description=lce bridge (local-control-for-emaldo) (vendor front, e2e relay, operator UI)
 After=network-online.target
 Wants=network-online.target
 # The bridge must hold the vendor REST/e2e ports before the vendor app starts,
@@ -8,7 +8,7 @@ Before=monitor.service
 
 [Service]
 Type=simple
-ExecStart=/root/emaldo-local/emaldo-local run --config /root/emaldo-local/config.json
+ExecStart=/root/emaldo-local/lce run --config /root/emaldo-local/config.json
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

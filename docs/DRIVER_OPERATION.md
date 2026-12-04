@@ -12,10 +12,10 @@ bus. Two claimants run the module the same way, so they cannot coexist:
 | Claimant | Units | Owns |
 |---|---|---|
 | vendor stack | `monitor.service`, `monitor-dog.service` (`/root/bin/app`) | MCU, CAN, display, cloud |
-| our driver | `emaldo-local-driver.service` | MCU, CAN, display, MQTT |
-| our bridge | `emaldo-local.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** |
+| our driver | `lce-driver.service` | MCU, CAN, display, MQTT |
+| our bridge | `lce.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** |
 
-`emaldo-local-driver.service` declares `Conflicts=emaldo-local.service
+`lce-driver.service` declares `Conflicts=lce.service
 monitor.service`, so starting it stops the other two automatically. That is
 intended, but do not rely on it: `monitor-dog` has `Restart=always`, so if it is
 still active it resurrects `/root/bin/app` within 10 s and the two processes
@@ -33,15 +33,15 @@ manual sequence it replaces:
 
     systemctl stop  monitor-dog      # must be first: Restart=always
     systemctl stop  monitor          # stops the vendor app
-    systemctl stop  emaldo-local     # stops the bridge (ports 443, 1050/1051)
+    systemctl stop  lce     # stops the bridge (ports 443, 1050/1051)
     pkill -x app                     # any orphan the supervisor left behind
-    systemctl start emaldo-local-driver
+    systemctl start lce-driver
 
 Verify:
 
-    systemctl is-active emaldo-local-driver          # active
+    systemctl is-active lce-driver          # active
     pgrep -x app                                    # nothing
-    pgrep -f "emaldo-local run"                     # nothing: bridge is down
+    pgrep -f "lce run"                     # nothing: bridge is down
     timeout 4 candump can0 | wc -l                  # >0 once can_poll is on
 
 ## Switching back to the vendor stack
@@ -52,9 +52,9 @@ stops + disables the driver, then starts the bridge first (it holds the
 vendor REST/e2e ports so the app's first login stays on the box), then
 `monitor`, then `monitor-dog`. The manual sequence:
 
-    systemctl stop  emaldo-local-driver
+    systemctl stop  lce-driver
     systemctl reset-failed monitor
-    systemctl start emaldo-local     # bridge, before the app
+    systemctl start lce     # bridge, before the app
     systemctl start monitor
     systemctl start monitor-dog
 
@@ -69,7 +69,7 @@ vendor REST/e2e ports so the app's first login stays on the box), then
 |---|---|---|
 | 1 | `monitor-dog.service` | `Restart=always` resurrects the app within 10 s |
 | 2 | `monitor.service` | supervises `/root/bin/app`, the MCU owner |
-| 3 | `emaldo-local.service` | the bridge holds 443/1050/1051 and the web port 4443 |
+| 3 | `lce.service` | the bridge holds 443/1050/1051 and the web port 4443 |
 
 The driver binds 4443 as well. If the bridge is left running the driver exits
 with `web: bind 0.0.0.0:4443: Address already in use`, which looks like a crash
@@ -77,8 +77,8 @@ but is a port conflict.
 
 ## Boot behaviour
 
-Enabled at boot: `emaldo-access`, `emaldo-local-driver`. The vendor
-stack (`emaldo-local`, `monitor`, `monitor-dog`) is disabled; a reboot
+Enabled at boot: `emaldo-access`, `lce-driver`. The vendor
+stack (`lce`, `monitor`, `monitor-dog`) is disabled; a reboot
 keeps the driver in control. Flipping the default is `emaldo-mode
 driver|vendor` on the box (rationale in `DECISIONS.md` D4/D6). The
 driver comes up active from cold and re-asserts `write max_power=0 …
@@ -142,7 +142,7 @@ mirror the setpoint's sign — see `REGISTERS.md`. Discharge setpoints
 physically discharge, and excess over house load exports at the meter.
 Because the inverter **latches** the setpoint register, a stopped
 driver must not leave a live command behind: the unit runs
-`emaldo-local --zero-setpoint` as `ExecStopPost=` (between crash
+`lce --zero-setpoint` as `ExecStopPost=` (between crash
 restarts too) and `ExecStartPre=`.
 
 **Setpoints are system watts, split per phase.** The FC16

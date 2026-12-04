@@ -1,10 +1,10 @@
 #!/bin/sh
-# Install (or update) emaldo-local on the battery.
+# Install (or update) local-control-for-emaldo (lce) on the battery.
 #
 #   install.sh [IDENTITY_JSON]
 #
 # Runs ON the device. Expects the static ARMv7 binary at
-# /root/emaldo-local/emaldo-local.new (put there by deploy/deploy.sh).
+# /root/emaldo-local/lce.new (put there by deploy/deploy.sh).
 # Optional first argument: an identity.json (0600) with the captured vendor
 # ids, already copied to the device; it is moved into the state dir and
 # removed, so no credential copy is left lying around.
@@ -15,9 +15,9 @@
 # exactly one is enabled at a time.
 set -eu
 
-BIN=/root/emaldo-local/emaldo-local
-NEW=/root/emaldo-local/emaldo-local.new
-UNIT=/etc/systemd/system/emaldo-local.service
+BIN=/root/emaldo-local/lce
+NEW=/root/emaldo-local/lce.new
+UNIT=/etc/systemd/system/lce.service
 CONF=/root/emaldo-local/config.json
 IDENT_SRC=${1:-}
 
@@ -39,46 +39,67 @@ if [ -z "$IP" ]; then
 fi
 [ -n "$IP" ] || { echo "cannot detect the LAN address; set EMALDO_LOCAL_IP" >&2; exit 1; }
 [ -x "$NEW" ] || { echo "no binary at $NEW - copy it up first (deploy/deploy.sh)" >&2; exit 1; }
-UNIT_SRC=$(dirname "$NEW")/emaldo-local.service
-[ -f "$UNIT_SRC" ] || UNIT_SRC=$(dirname "$0")/emaldo-local.service
+UNIT_SRC=$(dirname "$NEW")/lce.service
+[ -f "$UNIT_SRC" ] || UNIT_SRC=$(dirname "$0")/lce.service
 [ -f "$UNIT_SRC" ] || { echo "no unit file next to this script ($UNIT_SRC)" >&2; exit 1; }
 # The driver role gets its own unit (Conflicts= with the bridge).
-DRIVER_UNIT_SRC=$(dirname "$NEW")/emaldo-local-driver.service
-[ -f "$DRIVER_UNIT_SRC" ] || DRIVER_UNIT_SRC=$(dirname "$0")/emaldo-local-driver.service
-DRIVER_UNIT=/etc/systemd/system/emaldo-local-driver.service
+DRIVER_UNIT_SRC=$(dirname "$NEW")/lce-driver.service
+[ -f "$DRIVER_UNIT_SRC" ] || DRIVER_UNIT_SRC=$(dirname "$0")/lce-driver.service
+DRIVER_UNIT=/etc/systemd/system/lce-driver.service
 
 mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/backups
 
 # Which role is live right now? An update restarts the same role; a fresh
-# install (neither unit active) defaults to the driver.
+# install (neither unit active) defaults to the driver. The old unit names
+# (pre-0.6.0: emaldo-local[-driver].service) count too, so an upgrade keeps
+# the running role.
 ROLE=driver
-if systemctl is-active --quiet emaldo-local.service; then
+if systemctl is-active --quiet lce.service || systemctl is-active --quiet emaldo-local.service; then
     ROLE=bridge
 fi
 
 # Stop whichever role is running before replacing the binary (app restarts
 # are not needed: the module re-logs in / the poller resumes on its own).
-if [ -x "$BIN" ]; then
-    if systemctl is-active --quiet emaldo-local-driver.service; then
-        systemctl stop emaldo-local-driver.service
+for u in lce-driver.service lce.service emaldo-local-driver.service emaldo-local.service; do
+    if systemctl is-active --quiet "$u"; then
+        systemctl stop "$u"
     fi
-    if systemctl is-active --quiet emaldo-local.service; then
-        systemctl stop emaldo-local.service
+done
+
+# Migration from the pre-0.6.0 name: retire the old units and binary, and
+# point the persisted bridge_unit at the new bridge unit so role restarts
+# from the UI keep working.
+for u in emaldo-local-driver.service emaldo-local.service; do
+    if [ -f "/etc/systemd/system/$u" ]; then
+        systemctl disable "$u" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/$u"
+        echo "migrated: removed old unit $u"
     fi
+done
+OLD_BIN=/root/emaldo-local/emaldo-local
+if [ -f "$OLD_BIN" ] && [ ! -L "$OLD_BIN" ]; then
+    cp -f "$OLD_BIN" "/root/emaldo-local/backups/emaldo-local-$(date +%Y%m%d-%H%M%S)"
+    rm -f "$OLD_BIN"
+fi
+if [ -f "$CONF" ] && grep -q '"bridge_unit": *"emaldo-local.service"' "$CONF"; then
+    sed -i 's|"bridge_unit": *"emaldo-local.service"|"bridge_unit": "lce.service"|' "$CONF"
+    echo "migrated: bridge_unit -> lce.service"
 fi
 
 # Keep the binary we are about to replace: roll back with
-#   cp /root/emaldo-local/backups/emaldo-local-<stamp> /root/emaldo-local/emaldo-local
-# and systemctl restart emaldo-local.service. The three newest are kept.
+#   cp /root/emaldo-local/backups/lce-<stamp> /root/emaldo-local/lce
+# and systemctl restart lce.service. The three newest are kept.
 if [ -x "$BIN" ]; then
-    cp -f "$BIN" "/root/emaldo-local/backups/emaldo-local-$(date +%Y%m%d-%H%M%S)"
-    ls -1t /root/emaldo-local/backups/emaldo-local-* 2>/dev/null | tail -n +4 | xargs -r rm -f
+    cp -f "$BIN" "/root/emaldo-local/backups/lce-$(date +%Y%m%d-%H%M%S)"
+    ls -1t /root/emaldo-local/backups/lce-* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
 
 cp "$NEW" "$BIN.tmp"
 chmod 700 "$BIN.tmp"
 mv -f "$BIN.tmp" "$BIN"
 rm -f "$NEW"
+# Compatibility alias: the pre-0.6.0 command name keeps working.
+ln -sf lce /root/emaldo-local/emaldo-local
 
 # Config: on a FRESH install write the bridge defaults and narrow the
 # operator boundary to the LAN subnet this box actually sits on (the battery
@@ -124,19 +145,19 @@ systemctl daemon-reload
 # Exactly one role is enabled + started: the units Conflict= with each
 # other, and enabling both would race at boot.
 if [ "$ROLE" = bridge ]; then
-    systemctl disable emaldo-local-driver.service >/dev/null 2>&1 || true
-    systemctl enable emaldo-local.service >/dev/null 2>&1
-    systemctl start emaldo-local.service
+    systemctl disable lce-driver.service >/dev/null 2>&1 || true
+    systemctl enable lce.service >/dev/null 2>&1
+    systemctl start lce.service
 else
-    systemctl disable emaldo-local.service >/dev/null 2>&1 || true
-    systemctl enable emaldo-local-driver.service >/dev/null 2>&1
-    systemctl start emaldo-local-driver.service
+    systemctl disable lce.service >/dev/null 2>&1 || true
+    systemctl enable lce-driver.service >/dev/null 2>&1
+    systemctl start lce-driver.service
 fi
 
 sleep 2
 printf 'role:     %s\n' "$ROLE"
-printf 'bridge:   %s\n' "$(systemctl is-active emaldo-local.service)"
-printf 'driver:   %s\n' "$(systemctl is-active emaldo-local-driver.service)"
+printf 'bridge:   %s\n' "$(systemctl is-active lce.service)"
+printf 'driver:   %s\n' "$(systemctl is-active lce-driver.service)"
 printf 'listening:'
 ss -lntu 2>/dev/null | awk '$5 ~ /:(443|1050|1051|4443)$/ {printf " %s", $5} END {print ""}'
 printf 'app:      %s\n' "$(systemctl is-active monitor.service 2>/dev/null)"
@@ -144,9 +165,9 @@ printf 'app:      %s\n' "$(systemctl is-active monitor.service 2>/dev/null)"
 cat <<EOF
 
 next steps
-  emaldo-local mode status     what the box currently points at
+  lce mode status              what the box currently points at
   operator UI                  https://$IP:4443  (first visit sets the password)
-  switch to bridge role        systemctl enable --now emaldo-local
-  switch to driver role        systemctl enable --now emaldo-local-driver
+  switch to bridge role        systemctl enable --now lce
+  switch to driver role        systemctl enable --now lce-driver
   CA for Home Assistant        https://$IP:4443/ca.pem
 EOF

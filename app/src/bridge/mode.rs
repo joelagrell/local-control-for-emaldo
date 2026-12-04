@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::unix_s;
-use emaldo_proto::params::VENDOR_API_HOSTS;
+use lce_proto::codec::unix_s;
+use lce_proto::params::VENDOR_API_HOSTS;
 
 use crate::bridge::config::{write_atomic, CloudMode};
 use crate::bridge::log::Level;

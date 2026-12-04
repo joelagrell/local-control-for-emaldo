@@ -397,7 +397,7 @@ fn default_full_charge_interval() -> u32 {
 
 /// Phase-2 write control. THE MASTER SWITCH for bus writes is
 /// `writes_enabled`. In the **driver** role it defaults to on (that role owns
-/// the hardware it runs on); `emaldo-local driver --read-only` or
+/// the hardware it runs on); `lce driver --read-only` or
 /// `control.writes_enabled=false` turns every write into a journaled
 /// WOULD-WRITE. The **bridge** role keeps it off: there the vendor app is the
 /// controller and only the E2E override table moves the battery. The

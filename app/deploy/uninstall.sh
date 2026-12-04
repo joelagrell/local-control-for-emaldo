@@ -1,9 +1,10 @@
 #!/bin/sh
 # Take the bridge out of the data path and remove it.
 #
-#   uninstall.sh            vendor mode + stop/disable/remove the unit and the
+#   uninstall.sh            vendor mode + stop/disable/remove the units and the
 #                           bridge CA; state (config, users, certs, logs,
-#                           backups) stays on disk.
+#                           backups) stays on disk. Handles both the current
+#                           (lce) and the pre-0.6.0 (emaldo-local) unit names.
 #   uninstall.sh --purge    also delete /root/emaldo-local.
 #
 # The vendor app, its supervisor units and /root/db are never touched here;
@@ -11,21 +12,23 @@
 # path it used before.
 set -eu
 
-BIN=/root/emaldo-local/emaldo-local
+BIN=/root/emaldo-local/lce
+[ -x "$BIN" ] || BIN=/root/emaldo-local/emaldo-local
 CONF=/root/emaldo-local/config.json
-UNIT=/etc/systemd/system/emaldo-local.service
 CA=/usr/local/share/ca-certificates/emaldo-local.crt
 
 if [ -x "$BIN" ]; then
     "$BIN" --config "$CONF" mode vendor || true
 fi
 
-if [ -f "$UNIT" ]; then
-    systemctl stop emaldo-local.service || true
-    systemctl disable emaldo-local.service || true
-    rm -f "$UNIT"
-    systemctl daemon-reload
-fi
+for u in lce-driver.service lce.service emaldo-local-driver.service emaldo-local.service; do
+    if [ -f "/etc/systemd/system/$u" ]; then
+        systemctl stop "$u" || true
+        systemctl disable "$u" || true
+        rm -f "/etc/systemd/system/$u"
+    fi
+done
+systemctl daemon-reload
 
 if [ -f "$CA" ]; then
     rm -f "$CA"

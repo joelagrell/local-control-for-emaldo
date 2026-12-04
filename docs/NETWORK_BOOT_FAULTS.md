@@ -1,7 +1,7 @@
 # Boot-time networking faults on the Power Core 2.0
 
 Reference for the failure modes that leave this unit without a usable network,
-and for the safety rules that keep `emaldo-local` from causing them. Written so
+and for the safety rules that keep `lce` from causing them. Written so
 the platform behaves predictably; it describes the system, not a particular
 unit's history.
 
@@ -26,7 +26,7 @@ manipulates routes or `pppd`, leaves both interfaces with no IP layer while
 their radios stay up:
 
     After=local-fs.target sysinit.target
-    Before=network-pre.target network.target monitor.service emaldo-local.service
+    Before=network-pre.target network.target monitor.service lce.service
 
 `ip route replace prohibit ...` plus a `pppd` stop, run in that window, is
 enough. The vendor stack then never regains ownership.
@@ -36,7 +36,7 @@ enough. The vendor stack then never regains ownership.
 **Never order a unit before the network stack it depends on.** A guard belongs
 on the service that needs it, after networking is up:
 
-    # emaldo-local.service
+    # lce.service
     [Service]
     ExecStartPre=/root/emaldo-local/netguard.sh
 
@@ -63,7 +63,7 @@ re-asserts egress blocks at every start, so no boot-order unit is required.
 The vendor reset clears `/root` state, not `/etc/systemd/system`. A unit
 installed there survives a reset and keeps breaking boot after it. Check
 `systemctl list-unit-files --state=enabled` after any reset; the expected set is
-`emaldo-access`, `emaldo-local`, `monitor`, `monitor-dog`.
+`emaldo-access`, `lce`, `monitor`, `monitor-dog`.
 
 `emaldo-driver.service` is not wanted alongside the bridge: it points at
 `/root/emaldo-driver.toml`, which no longer exists now that config is JSON-only,

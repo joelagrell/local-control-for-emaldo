@@ -1,20 +1,20 @@
 [Unit]
-Description=emaldo-local driver (direct hardware control, no vendor app)
+Description=lce driver (local-control-for-emaldo) (direct hardware control, no vendor app)
 After=network-online.target
 Wants=network-online.target
 # Mutually exclusive with the bridge and with the vendor supervisor: the
 # driver role owns the Modbus/CAN/MCU buses the vendor app uses.
-Conflicts=emaldo-local.service monitor.service
-Before=emaldo-local.service
+Conflicts=lce.service monitor.service
+Before=lce.service
 
 [Service]
 Type=simple
-ExecStart=/root/emaldo-local/emaldo-local driver --config /root/emaldo-local/config.json
+ExecStart=/root/emaldo-local/lce driver --config /root/emaldo-local/config.json
 # Failsafe: never leave a charge/discharge setpoint latched in the
 # inverter without a driver making decisions. Zero on stop (also runs
 # between crash-restarts) and clear any value from before boot.
-ExecStartPre=-/root/emaldo-local/emaldo-local --zero-setpoint
-ExecStopPost=-/root/emaldo-local/emaldo-local --zero-setpoint
+ExecStartPre=-/root/emaldo-local/lce --zero-setpoint
+ExecStopPost=-/root/emaldo-local/lce --zero-setpoint
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

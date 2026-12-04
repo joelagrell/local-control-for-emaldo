@@ -61,7 +61,7 @@ reset deletes nothing there, it only writes `.reset_data`.
    legacy database on every start.
 
 6. Reboot, then verify: `wlan0` has an address, `systemctl is-active netctl
-   wpa_supplicant emaldo-local monitor monitor-dog` all active, and
+   wpa_supplicant lce monitor monitor-dog` all active, and
    `getent hosts api.emaldo.com` points at the unit.
 
 ## Expected result

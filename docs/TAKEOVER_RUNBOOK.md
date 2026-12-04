@@ -18,7 +18,7 @@ they are worth trying. Everything here was verified on the live unit between
 Signs: SSH or BLE answers, but no IP / no bridge.
 
     ssh root@<ip> -p 59282
-    ip -4 addr; systemctl is-active netctl wpa_supplicant emaldo-local monitor
+    ip -4 addr; systemctl is-active netctl wpa_supplicant lce monitor
 
 If `wlan0` is UP without an address, check the vendor network stack is present:
 
@@ -110,7 +110,7 @@ storage, but would need a Linux environment to finish the repair.
 | Vendor DDR writes | 36 MMDC pairs, big-endian, at `boot0-vendor.img` offset 0x504 |
 | Working UMS image | vendor DDR table + `ci_udc` DM UDC + `usb_f_mass_storage`; success = `0525:a4a5` |
 | eMMC layout | p1 500 MB vfat (boot), p2 3.1 GB ext3 (root) |
-| Bridge | `emaldo-local`, `:4443` UI, `/api/v1`, config `/root/emaldo-local/config.json` |
+| Bridge | `lce`, `:4443` UI, `/api/v1`, config `/root/emaldo-local/config.json` |
 | Vendor-path pins | `/etc/hosts` block, `dhclient.conf` prepend 127.0.0.1, app `base_url` |
 | DoH blocks | prohibit routes for 1.1.1.1, 8.8.8.8 and friends; set at runtime, not by a boot unit |
 
@@ -118,7 +118,7 @@ storage, but would need a Linux environment to finish the repair.
 
 1. **Never install a boot-order-critical unit on a device whose only access path
    is the network it configures.** The guard belongs in `ExecStartPre=` on
-   `emaldo-local.service`, after `network-online.target`, never touching `ppp0`.
+   `lce.service`, after `network-online.target`, never touching `ppp0`.
 2. **Power-cycle twice before trusting any change.** A single success is not a
    result.
 3. **Verify the tool before trusting a silent measurement** - the serial adapter
@@ -134,7 +134,7 @@ present and no cellular route to fall back on:
 |---|---|
 | SSH on port 59282 | reachable |
 | `wlan0` | has a LAN address |
-| `emaldo-local`, `monitor`, `monitor-dog`, `netctl`, `wpa_supplicant` | active |
+| `lce`, `monitor`, `monitor-dog`, `netctl`, `wpa_supplicant` | active |
 | LTE interfaces / `pppd` | none / not running |
 | `api.emaldo.com` | resolves to the unit itself |
 | prohibit routes | present |

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// emaldo-local — lean Rust driver for the Emaldo Power Core 2.0 module.
+// local-control-for-emaldo — lean Rust driver for the Emaldo Power Core 2.0 module.
 //
 // Phase 1: read-only hardware telemetry over Modbus RTU and the MCU
 // sysfs, e-ink display, MQTT + Home Assistant discovery, authenticated
@@ -79,7 +79,7 @@ const BRIDGE_COMMANDS: [&str; 8] = [
 ];
 
 fn role_of(argv: &[String]) -> Role {
-    // Global options may precede the command word (`emaldo-local --config X
+    // Global options may precede the command word (`lce --config X
     // mode status`), so the command is the first token that is neither an
     // option nor the value of one.
     const VALUE_OPTS: [&str; 2] = ["--config", "--state-dir"];
@@ -116,10 +116,10 @@ fn detect_role(argv: &[String]) -> Role {
         return Role::Bridge;
     }
     if vendor_app_running() {
-        eprintln!("emaldo-local: vendor app running -> bridge role");
+        eprintln!("lce: vendor app running -> bridge role");
         Role::Bridge
     } else {
-        eprintln!("emaldo-local: vendor app not running -> driver role");
+        eprintln!("lce: vendor app not running -> driver role");
         Role::Driver
     }
 }
@@ -213,7 +213,7 @@ fn main() {
     let mut reset_web_password = false;
     let mut switches_probe = false;
     let args: Vec<String> = std::env::args().collect();
-    // `emaldo-local driver …` is equivalent to the bare driver invocation.
+    // `lce driver …` is equivalent to the bare driver invocation.
     let mut i = if args.get(1).map(String::as_str) == Some("driver") { 2 } else { 1 };
     while i < args.len() {
         match args[i].as_str() {
@@ -320,12 +320,12 @@ fn main() {
                 }
             }
             "--version" => {
-                println!("emaldo-local {VERSION}");
+                println!("local-control-for-emaldo {VERSION}");
                 return;
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: emaldo-local [--config PATH] [--rollback]\n       emaldo-local [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       emaldo-local [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       emaldo-local --can-probe [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       emaldo-local [--config PATH] --prices-probe\n       emaldo-local [--config PATH] --solar-probe\n       emaldo-local [--config PATH] --plan-probe SOC\n       emaldo-local [--config PATH] --switches-probe\n       emaldo-local --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       emaldo-local --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       emaldo-local --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       emaldo-local --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)\n       emaldo-local [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
+                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
             }
@@ -1259,7 +1259,7 @@ fn main() {
         &cfg0.web.tls_cert,
         &cfg0.web.tls_key,
         &state_dir,
-        vec![cfg0.device.name.clone(), "emaldo-local.local".to_string()],
+        vec![cfg0.device.name.clone(), "lce.local".to_string()],
     ) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -1310,9 +1310,9 @@ fn main() {
     if store.get().admin.password_hash.is_empty() {
         eprintln!("FIRST BOOT: open https://<device-ip>:4443/ to run the setup wizard");
     }
-    telem.add_event("info", "main", format!("emaldo-local {VERSION} up"));
+    telem.add_event("info", "main", format!("local-control-for-emaldo {VERSION} up"));
     eprintln!(
-        "emaldo-local {VERSION} up: web {} (TLS), device id {}, bus {}, writes {}",
+        "local-control-for-emaldo {VERSION} up: web {} (TLS), device id {}, bus {}, writes {}",
         cfg0.web.listen_addr,
         dev_id,
         if cfg0.hardware.bus_enabled {

@@ -1,4 +1,4 @@
-# emaldo-local user manual
+# lce user manual
 
 This manual covers day-to-day operation of the battery system through its
 web app: reading the dashboard, understanding what the optimizer is doing,
@@ -306,9 +306,9 @@ Over SSH on the battery (the reset needs shell access; there is
 deliberately no way to do it from the web):
 
 ```
-systemctl stop emaldo-local-driver
-/root/emaldo-local/emaldo-local --config /root/emaldo-local/config.json --reset-web-password
-systemctl start emaldo-local-driver
+systemctl stop lce-driver
+/root/emaldo-local/lce --config /root/emaldo-local/config.json --reset-web-password
+systemctl start lce-driver
 ```
 
 The stored password is cleared and the web app offers the first-run

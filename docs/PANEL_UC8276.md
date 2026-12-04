@@ -147,6 +147,6 @@ Waveform durations measured on the idle→busy→idle edges: diff ≈ 0.7 s
 - `display_full_every` (default 900 s, 0=off) schedules the periodic
   de-ghosting full refresh; the fb backend ignores it (and logs why — the
   ~4.5 s waveform cannot be driven safely through a 2.7 s-capped driver).
-- `emaldo-local panel-probe` is a standalone diagnostic: it opens the panel
+- `lce panel-probe` is a standalone diagnostic: it opens the panel
   (service stopped) and logs every BUSY transition while running a full
   and two diff updates.

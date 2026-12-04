@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use emaldo_proto::codec::{aes_cbc_decrypt, aes_cbc_decrypt_raw, unix_s};
-use emaldo_proto::cmds;
-use emaldo_proto::msct::{self, Frame};
+use lce_proto::codec::{aes_cbc_decrypt, aes_cbc_decrypt_raw, unix_s};
+use lce_proto::cmds;
+use lce_proto::msct::{self, Frame};
 
 use crate::bridge::log::Level;
 use crate::bridge::relay::Relay;
@@ -133,7 +133,7 @@ fn app_creds(bridge: &Bridge) -> msct::Creds {
         group_id: id.group_id.clone(),
         end_secret: id.app_end_secret.clone(),
         chat_secret: id.chat_secret.clone(),
-        app_id: emaldo_proto::params::APP_ID.to_string(),
+        app_id: lce_proto::params::APP_ID.to_string(),
     }
 }
 
@@ -384,7 +384,7 @@ pub fn read_accessories(bridge: &Arc<Bridge>, relay: &Arc<Relay>) -> Result<Valu
         &|p| !p.is_empty(),
         BUS_CMD_TIMEOUT,
     ) {
-        out.insert("cabinet_all".into(), json!(emaldo_proto::codec::hex_encode(&pt)));
+        out.insert("cabinet_all".into(), json!(lce_proto::codec::hex_encode(&pt)));
     }
     for idx in 0..3u8 {
         if let Ok(pt) = command_window(
@@ -456,7 +456,7 @@ pub fn read_settings(bridge: &Arc<Bridge>, relay: &Arc<Relay>) -> Result<Value, 
                         out.insert(name.into(), v);
                     }
                     None => {
-                        out.insert(format!("{name}_raw"), json!(emaldo_proto::codec::hex_encode(&pt)));
+                        out.insert(format!("{name}_raw"), json!(lce_proto::codec::hex_encode(&pt)));
                         errors.push(format!("{name}: unparsed payload"));
                     }
                 }

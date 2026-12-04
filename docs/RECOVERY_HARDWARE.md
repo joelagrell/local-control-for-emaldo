@@ -173,7 +173,7 @@ every other protection lives in `/etc/hosts`, `/etc/dhcp/dhclient.conf` and
 ## Do not
 
 - Do not install anything ordered before `network.target` on this unit again.
-  The guard belongs in `emaldo-local.service` as `ExecStartPre=` after
+  The guard belongs in `lce.service` as `ExecStartPre=` after
   `network-online.target`, and must never stop `pppd`.
 - Do not factory reset again as a diagnostic; it removed the hardware control
   the unit had.

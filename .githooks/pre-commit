@@ -1,5 +1,5 @@
 #!/bin/sh
-# Lint + test gate for the emaldo-local Rust crates.
+# Lint + test gate for the local-control-for-emaldo Rust crates.
 #
 # Enable once per clone with:
 #   git config core.hooksPath .githooks
