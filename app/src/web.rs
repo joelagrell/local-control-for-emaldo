@@ -438,12 +438,17 @@ impl WebServer {
                 // request; the preview is user-initiated, not per tick).
                 let forecast = crate::loadforecast::from_dir(&self.history_dir());
                 let solar_cal = crate::solarcal::learn_dir(&self.history_dir());
+                let ctx = crate::policy::PlannerContext {
+                    history_dir: Some(self.history_dir()),
+                    site: crate::policy::site_of(&cfg.solar),
+                };
                 match crate::policy::preview_plan_with_inputs(
                     &cfg.policy,
                     &st,
                     &planner,
                     Some(&forecast),
                     Some(&solar_cal),
+                    &ctx,
                 ) {
                     Some(plan) => {
                         let _ = respond_json(stream, 200, &serde_json::json!({

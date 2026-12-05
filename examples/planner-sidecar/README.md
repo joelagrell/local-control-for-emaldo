@@ -48,7 +48,8 @@ curl -s http://127.0.0.1:8099/plan -H 'content-type: application/json' -d '{
   "round_trip_eff": 0.9, "min_spread": 0.03, "wear_eur_per_kwh": 0,
   "self_consumption_w": 0, "sell_from_battery": false,
   "forced_idle": [], "ev_slots": [], "now": 1000000, "slot_secs": 900,
-  "sleep_min_slots": 0, "history": []
+  "sleep_min_slots": 0, "history": [],
+  "estimated_from": null, "pv_raw": [], "site": null, "state_dir": null
 }' | python3 -m json.tool
 ```
 
@@ -59,5 +60,8 @@ curl -s http://127.0.0.1:8099/plan -H 'content-type: application/json' -d '{
    `app/src/planners.rs` behind a cargo feature.
 2. Keep the model **pure**: `PlannerInput -> Plan`, no hardware writes.
 3. Respect the reserve floor and power limits (the host also checks these).
-4. Keep any learned state in your own directory; never touch the host's
-   `history.jsonl` or config.
+4. Keep any learned state in `state_dir` (private to your planner id, created
+   by the host); never touch the host's `history.jsonl` or config. `history`
+   carries what `history.jsonl` keeps, `pv_raw` the PV forecast before the
+   host's calibration, `site` the location and PV strings, and
+   `estimated_from` the first slot with an estimated price.

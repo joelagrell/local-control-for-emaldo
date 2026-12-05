@@ -82,6 +82,27 @@ pub struct Sample {
     pub price: f64,
 }
 
+/// One PV string of the installation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PvString {
+    /// Peak power, kWp.
+    pub kwp: f64,
+    /// Tilt from horizontal, degrees.
+    pub tilt_deg: f64,
+    /// Azimuth clockwise from north, degrees (180 = south).
+    pub azimuth_deg: f64,
+}
+
+/// Where the battery is and which PV feeds it, for planners with their own
+/// solar or weather model.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Site {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default)]
+    pub pv_strings: Vec<PvString>,
+}
+
 /// Everything a planner may use to build a `Plan`.
 ///
 /// Prices are given as the *resolved* buy/sell prices so a planner does not
@@ -127,9 +148,27 @@ pub struct PlannerInput {
     /// `Sleep` (inverters off). 0 disables sleep.
     pub sleep_min_slots: u32,
 
-    /// Recent history, for planners that learn (may be empty).
+    /// Recent history, for planners that learn (may be empty). The host
+    /// passes what `history.jsonl` keeps.
     #[serde(default)]
     pub history: Vec<Sample>,
+
+    /// First slot start whose price is an estimate (tomorrow extrapolated)
+    /// rather than a published day-ahead price. None = all published.
+    #[serde(default)]
+    pub estimated_from: Option<i64>,
+    /// PV forecast before the host's learned calibration (`pv` is after it),
+    /// for planners that calibrate PV themselves. Same shape as `pv`.
+    #[serde(default)]
+    pub pv_raw: Vec<(i64, f64)>,
+    /// Location and PV strings, when PV is configured.
+    #[serde(default)]
+    pub site: Option<Site>,
+    /// A directory private to this planner id where it may keep learned
+    /// state between calls. The host creates it; None when it has no
+    /// writable state directory.
+    #[serde(default)]
+    pub state_dir: Option<String>,
 }
 
 /// Errors a planner may return. The host falls back to the greedy planner when
@@ -240,6 +279,10 @@ mod tests {
             slot_secs: 900,
             sleep_min_slots: 0,
             history: vec![],
+            estimated_from: None,
+            pv_raw: vec![],
+            site: None,
+            state_dir: None,
         }
     }
 
@@ -273,6 +316,32 @@ mod tests {
     fn unordered_is_rejected() {
         let p = Plan { slots: vec![slot(900, 0.0), slot(0, 0.0)], ..Default::default() };
         assert_eq!(validate(&p, &input()), Err(PlanError::Unordered));
+    }
+
+    #[test]
+    fn input_without_the_newer_fields_still_parses() {
+        // A sidecar or caller written before estimated_from/pv_raw/site/
+        // state_dir existed must keep working.
+        let mut v = serde_json::to_value(input()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["estimated_from", "pv_raw", "site", "state_dir", "history"] {
+            o.remove(k);
+        }
+        let back: PlannerInput = serde_json::from_value(v).unwrap();
+        assert!(back.estimated_from.is_none() && back.pv_raw.is_empty());
+        assert!(back.site.is_none() && back.state_dir.is_none());
+    }
+
+    #[test]
+    fn site_roundtrips() {
+        let mut i = input();
+        i.site = Some(Site {
+            latitude: 55.34,
+            longitude: 10.27,
+            pv_strings: vec![PvString { kwp: 8.75, tilt_deg: 27.0, azimuth_deg: 173.0 }],
+        });
+        let back: PlannerInput = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
+        assert_eq!(back.site.unwrap().pv_strings[0].azimuth_deg, 173.0);
     }
 
     #[test]

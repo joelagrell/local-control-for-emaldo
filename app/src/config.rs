@@ -1338,6 +1338,9 @@ impl crate::policy::PolicySource for Store {
     fn history_dir(&self) -> Option<std::path::PathBuf> {
         Some(self.dir())
     }
+    fn site(&self) -> Option<lce_planner_api::Site> {
+        crate::policy::site_of(&self.get().solar)
+    }
     fn expire_override(&self, now: u64) -> bool {
         let mut cfg = self.get();
         if cfg.policy.override_slots.is_empty()

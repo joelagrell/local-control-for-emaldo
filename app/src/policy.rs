@@ -53,6 +53,68 @@ pub trait PolicySource: Send + Sync {
     fn history_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Location and PV strings for external planners. Sources without a
+    /// solar section return None.
+    fn site(&self) -> Option<lce_planner_api::Site> {
+        None
+    }
+}
+
+/// What external planners get beyond the policy and telemetry: the history
+/// directory (for `history` and their `state_dir`) and the site.
+#[derive(Clone, Debug, Default)]
+pub struct PlannerContext {
+    pub history_dir: Option<std::path::PathBuf>,
+    pub site: Option<lce_planner_api::Site>,
+}
+
+/// Site for external planners, from the solar section (None while PV is off).
+pub fn site_of(s: &crate::config::SolarConfig) -> Option<lce_planner_api::Site> {
+    if !s.enabled {
+        return None;
+    }
+    Some(lce_planner_api::Site {
+        latitude: s.latitude,
+        longitude: s.longitude,
+        pv_strings: s
+            .strings
+            .iter()
+            .filter(|x| x.kwp() > 0.0)
+            .map(|x| lce_planner_api::PvString {
+                kwp: x.kwp(),
+                tilt_deg: x.tilt_deg,
+                azimuth_deg: x.azimuth_deg,
+            })
+            .collect(),
+    })
+}
+
+/// Recorded history in the contract's shape.
+fn planner_history(dir: &std::path::Path) -> Vec<lce_planner_api::Sample> {
+    crate::history::load(dir)
+        .into_iter()
+        .map(|s| lce_planner_api::Sample {
+            t: s.t,
+            soc: s.soc,
+            bat: s.bat,
+            grid: s.grid,
+            pv: s.pv,
+            load: s.load,
+            price: s.price,
+        })
+        .collect()
+}
+
+/// `<history dir>/planners/<id>/`, created on first use. Characters outside
+/// [A-Za-z0-9_-] in the id (a sidecar URL) become `_`.
+fn planner_state_dir(dir: &std::path::Path, id: &str) -> Option<String> {
+    let safe: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let p = dir.join("planners").join(safe);
+    std::fs::create_dir_all(&p).ok()?;
+    Some(p.to_string_lossy().into_owned())
 }
 
 pub struct Engine {
@@ -234,11 +296,16 @@ impl Engine {
                             .src
                             .history_dir()
                             .map(|d| crate::solarcal::learn_dir(&d));
+                        let ctx = PlannerContext {
+                            history_dir: self.src.history_dir(),
+                            site: self.src.site(),
+                        };
                         let (_, _, p) = compute_optimized_with_load(
                             &cfg,
                             &st,
                             forecast.as_ref(),
                             solar_cal.as_ref(),
+                            &ctx,
                         );
                         plan_cache = Some((key, p.clone()));
                         p
@@ -717,7 +784,7 @@ pub fn compute_optimized(
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> (i32, String, crate::optimizer::Plan) {
-    compute_optimized_with_load(policy, st, None, None)
+    compute_optimized_with_load(policy, st, None, None, &PlannerContext::default())
 }
 
 /// Like `compute_optimized` but with optional learned inputs for the DP
@@ -728,8 +795,9 @@ pub fn compute_optimized_with_load(
     st: &crate::telemetry::State,
     forecast: Option<&crate::loadforecast::LoadForecast>,
     solar_cal: Option<&crate::solarcal::SolarCalibration>,
+    ctx: &PlannerContext,
 ) -> (i32, String, crate::optimizer::Plan) {
-    compute_plan(policy, st, forecast, solar_cal, None)
+    compute_plan(policy, st, forecast, solar_cal, None, ctx)
 }
 
 /// Compute a plan for a specific planner ("greedy" | "dp"), ignoring the one in
@@ -742,8 +810,9 @@ pub fn preview_plan_with_inputs(
     planner: &str,
     forecast: Option<&crate::loadforecast::LoadForecast>,
     solar_cal: Option<&crate::solarcal::SolarCalibration>,
+    ctx: &PlannerContext,
 ) -> Option<crate::optimizer::Plan> {
-    let (_, _reason, plan) = compute_plan(policy, st, forecast, solar_cal, Some(planner));
+    let (_, _reason, plan) = compute_plan(policy, st, forecast, solar_cal, Some(planner), ctx);
     if plan.slots.is_empty() {
         return None;
     }
@@ -756,6 +825,7 @@ fn compute_plan(
     forecast: Option<&crate::loadforecast::LoadForecast>,
     solar_cal: Option<&crate::solarcal::SolarCalibration>,
     planner_override: Option<&str>,
+    ctx: &PlannerContext,
 ) -> (i32, String, crate::optimizer::Plan) {
     let o = &policy.optimizer;
     let planner = planner_override.unwrap_or(o.planner.as_str());
@@ -789,7 +859,7 @@ fn compute_plan(
             )
         })
         .collect();
-    let pv: Vec<(i64, f64)> = st
+    let pv_raw: Vec<(i64, f64)> = st
         .solar
         .next_hours
         .iter()
@@ -800,10 +870,13 @@ fn compute_plan(
                 Some(_) => 0.0,
                 None => s.power_w,
             };
-            // Learned correction of the raw physics forecast, when available.
-            let w = solar_cal.map(|c| c.apply(s.start as i64, w)).unwrap_or(w);
             (s.start as i64, w)
         })
+        .collect();
+    // Learned correction of the raw physics forecast, when available.
+    let pv: Vec<(i64, f64)> = pv_raw
+        .iter()
+        .map(|&(t, w)| (t, solar_cal.map(|c| c.apply(t, w)).unwrap_or(w)))
         .collect();
     let load_w = if st.load.net_w > 0.0 {
         st.load.net_w
@@ -899,7 +972,11 @@ fn compute_plan(
             now,
             slot_secs: 900,
             sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
-            history: Vec::new(),
+            history: ctx.history_dir.as_deref().map(planner_history).unwrap_or_default(),
+            estimated_from,
+            pv_raw: pv_raw.clone(),
+            site: ctx.site.clone(),
+            state_dir: ctx.history_dir.as_deref().and_then(|d| planner_state_dir(d, planner)),
         };
         let (plan, used) = crate::planners::run(planner, &pin);
         if !plan.slots.is_empty() {
@@ -1162,6 +1239,41 @@ mod tests {
         let mut s = State::default();
         s.battery.soc_percent = soc;
         s
+    }
+
+    #[test]
+    fn planner_history_and_state_dir_come_from_the_history_dir() {
+        let dir = std::env::temp_dir().join(format!("lce-planner-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = crate::telemetry::now_unix() as i64;
+        let t = now - now.rem_euclid(300);
+        std::fs::write(
+            dir.join("history.jsonl"),
+            format!(
+                "{{\"t\":{},\"soc\":55.0,\"bat\":-300.0,\"grid\":100.0,\"pv\":0.0,\"load\":400.0,\"price\":0.2}}\n",
+                t
+            ),
+        )
+        .unwrap();
+        let h = planner_history(&dir);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].load, 400.0);
+        let sd = planner_state_dir(&dir, "http://127.0.0.1:8099").unwrap();
+        assert!(sd.ends_with("http___127_0_0_1_8099"), "{sd}");
+        assert!(std::path::Path::new(&sd).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_is_only_offered_with_pv_configured() {
+        let mut s = crate::config::SolarConfig::default();
+        s.enabled = false;
+        assert!(site_of(&s).is_none());
+        s.enabled = true;
+        let site = site_of(&s).unwrap();
+        assert_eq!(site.latitude, s.latitude);
+        assert_eq!(site.pv_strings.len(), s.strings.iter().filter(|x| x.kwp() > 0.0).count());
     }
 
     #[test]
@@ -1539,6 +1651,77 @@ mod opt_tests {
     }
 
     #[test]
+    fn sidecar_receives_history_estimates_raw_pv_site_and_state_dir() {
+        use std::io::{BufRead, Read, Write};
+        let dir = std::env::temp_dir().join(format!("lce-sidecar-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = crate::telemetry::now_unix() as i64;
+        let t = now - now.rem_euclid(300);
+        std::fs::write(
+            dir.join("history.jsonl"),
+            format!("{{\"t\":{t},\"soc\":55.0,\"bat\":-300.0,\"grid\":100.0,\"pv\":0.0,\"load\":400.0,\"price\":0.2}}
+"),
+        )
+        .unwrap();
+        let mut s = st_with(50.0);
+        for p in s.prices.next_slots.iter_mut().skip(48) {
+            p.estimated = true;
+        }
+        let est = s.prices.next_slots[48].start as i64;
+        let pv_t = s.prices.next_slots[0].start;
+        s.solar.next_hours =
+            vec![crate::telemetry::SolarSlot { start: pv_t, local_hhmm: String::new(), power_w: 2000.0 }];
+        let site = lce_planner_api::Site {
+            latitude: 55.3,
+            longitude: 10.3,
+            pv_strings: vec![lce_planner_api::PvString { kwp: 8.75, tilt_deg: 27.0, azimuth_deg: 173.0 }],
+        };
+
+        // A stub sidecar: capture the request body, answer 500 so the host
+        // falls back to greedy.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/plan", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (c, _) = listener.accept().unwrap();
+            let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+            let mut r = std::io::BufReader::new(c);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            let _ = r.get_mut().write_all(b"HTTP/1.1 500 stub
+Content-Length: 0
+Connection: close
+
+");
+            String::from_utf8(body).unwrap()
+        });
+        let ctx = PlannerContext { history_dir: Some(dir.clone()), site: Some(site.clone()) };
+        let plan = preview_plan_with_inputs(&cfg_opt(), &s, &url, None, None, &ctx);
+        assert!(plan.is_some(), "the greedy fallback still plans");
+        let body = server.join().unwrap();
+        let pin: lce_planner_api::PlannerInput = serde_json::from_str(&body).expect("PlannerInput json");
+        assert_eq!(pin.history.len(), 1);
+        assert_eq!(pin.history[0].load, 400.0);
+        assert_eq!(pin.estimated_from, Some(est));
+        assert_eq!(pin.pv_raw, vec![(pv_t as i64, 2000.0)]);
+        assert_eq!(pin.site, Some(site));
+        let sd = pin.state_dir.expect("state_dir");
+        assert!(std::path::Path::new(&sd).is_dir() && sd.contains("planners"), "{sd}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn optimizer_emits_nonzero_setpoint_when_price_spread() {
         // At 50% with cheap/expensive slots we expect a plan; the current
         // slot may be charge/discharge/idle depending on time, but the plan
@@ -1575,8 +1758,8 @@ mod opt_tests {
         // applying anything (config is untouched).
         let c = cfg_opt();
         let s = st_with(50.0);
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None).expect("greedy plan");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None).expect("dp plan");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy plan");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp plan");
         assert!(!g.slots.is_empty() && !d.slots.is_empty());
         assert!(g.reason.contains("optimize"), "greedy reason: {}", g.reason);
         assert!(d.reason.starts_with("dp"), "dp reason: {}", d.reason);
@@ -1606,8 +1789,8 @@ mod opt_tests {
             })
             .collect();
         let c = cfg_opt();
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None).expect("greedy");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None).expect("dp");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp");
         let sig = |p: &crate::optimizer::Plan| -> Vec<(i64, i32)> {
             p.slots.iter().map(|s| (s.start, s.power_w as i32)).collect()
         };

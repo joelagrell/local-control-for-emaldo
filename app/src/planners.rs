@@ -103,7 +103,7 @@ impl api::Planner for GreedyPlanner {
             min_spread: input.min_spread,
             self_consumption_w: input.self_consumption_w,
             forced_idle: &input.forced_idle,
-            estimated_from: None,
+            estimated_from: input.estimated_from,
             sleep_min_slots: input.sleep_min_slots,
             now: input.now,
             slot_secs: input.slot_secs,
@@ -142,7 +142,7 @@ impl api::Planner for DpPlanner {
             forced_idle: &input.forced_idle,
             ev_slots: &input.ev_slots,
             sell_from_battery: input.sell_from_battery,
-            estimated_from: None,
+            estimated_from: input.estimated_from,
             now: input.now,
             slot_secs: input.slot_secs,
             sleep_min_slots: input.sleep_min_slots,
@@ -356,6 +356,10 @@ mod tests {
             slot_secs: 900,
             sleep_min_slots: 0,
             history: vec![],
+            estimated_from: None,
+            pv_raw: vec![],
+            site: None,
+            state_dir: None,
         }
     }
 
