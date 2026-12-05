@@ -754,6 +754,7 @@ fn current_action(
 ///     `pv_routing` on, a SelfUse slot planned at 0 W is a planned PV export
 ///     and keeps 0 W.
 /// Other intents keep the planned setpoint.
+#[allow(clippy::doc_lazy_continuation)]
 fn follow_house(
     intent: crate::optimizer::Intent,
     w: i32,
@@ -967,6 +968,9 @@ fn compute_plan(
             wear_eur_per_kwh: o.wear_eur_per_kwh,
             self_consumption_w,
             sell_from_battery: o.sell_from_battery,
+            // Filled from policy.optimizer.pv_routing once the host has the
+            // switch (follow-house change); until then PV surplus is stored.
+            pv_routing: false,
             forced_idle: forced_idle.clone(),
             ev_slots,
             now,
@@ -1267,8 +1271,7 @@ mod tests {
 
     #[test]
     fn site_is_only_offered_with_pv_configured() {
-        let mut s = crate::config::SolarConfig::default();
-        s.enabled = false;
+        let mut s = crate::config::SolarConfig { enabled: false, ..Default::default() };
         assert!(site_of(&s).is_none());
         s.enabled = true;
         let site = site_of(&s).unwrap();

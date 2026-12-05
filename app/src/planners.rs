@@ -91,6 +91,7 @@ impl api::Planner for GreedyPlanner {
         let inp = crate::optimizer::Inputs {
             prices: &single,
             pv: &input.pv,
+            load: &input.load,
             load_w: input.load_now_w,
             soc: input.soc,
             capacity_wh: input.capacity_wh,
@@ -105,6 +106,7 @@ impl api::Planner for GreedyPlanner {
             forced_idle: &input.forced_idle,
             estimated_from: input.estimated_from,
             sleep_min_slots: input.sleep_min_slots,
+            sell_from_battery: input.sell_from_battery,
             now: input.now,
             slot_secs: input.slot_secs,
         };
@@ -350,6 +352,7 @@ mod tests {
             wear_eur_per_kwh: 0.0,
             self_consumption_w: 0.0,
             sell_from_battery: true,
+            pv_routing: false,
             forced_idle: vec![],
             ev_slots: vec![],
             now: 1_000_000,

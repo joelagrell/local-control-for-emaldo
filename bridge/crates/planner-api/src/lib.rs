@@ -26,7 +26,9 @@ pub enum Intent {
     Idle,
     Charge,
     Discharge,
-    /// Charge from surplus PV rather than from the grid.
+    /// Charge from surplus PV rather than from the grid. With
+    /// `PlannerInput::pv_routing` on, a SelfUse slot at 0 W is a planned PV
+    /// export: the host keeps 0 W and the surplus goes to the grid.
     SelfUse,
     /// Buy the housekeeping bleed from the grid (net battery ~0) instead of
     /// letting the pack drain and replacing it later at round-trip loss.
@@ -137,6 +139,11 @@ pub struct PlannerInput {
 
     /// Allow exporting battery energy to the grid for profit.
     pub sell_from_battery: bool,
+    /// The host executes a SelfUse slot at 0 W as a PV export instead of
+    /// storing the surplus, so a planner may choose which PV hours fill the
+    /// pack. False: the host stores any PV surplus in a SelfUse slot.
+    #[serde(default)]
+    pub pv_routing: bool,
     /// Slot starts the schedule pins to idle (hard constraint).
     pub forced_idle: Vec<i64>,
     /// Slot starts where the car is charging (no battery discharge).
@@ -273,6 +280,7 @@ mod tests {
             wear_eur_per_kwh: 0.0,
             self_consumption_w: 0.0,
             sell_from_battery: false,
+            pv_routing: false,
             forced_idle: vec![],
             ev_slots: vec![],
             now: 0,
