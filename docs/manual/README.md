@@ -58,18 +58,28 @@ The landing page after login.
 ## 3. Operating modes
 
 The system always runs one of five modes, set on the **Plan** tab under
-*Policy & control* (or from Home Assistant, see §8). The two you will
+*Policy & control* (or from Home Assistant, see §9). The ones you will
 actually choose between:
 
-- **Cost optimizer** (recommended) — the system watches the electricity
-  price for every quarter hour of the day (and the solar forecast), then
-  **charges the battery when energy is cheap and powers your home from it
-  when energy is expensive**. You can see its plan and its reasoning on
-  the Plan tab.
 - **Auto** — the battery just follows its own built-in behaviour, as if
   this software were not there. Nothing is bought or sold based on
   prices. Your charge/discharge limits, the reserve, and any
   [schedule overrides](#6-schedule-tab) still apply.
+- **Cost optimizer** — the system watches the electricity price for every
+  quarter hour of the day (and the solar forecast), then **charges the
+  battery when energy is cheap and powers your home from it when energy is
+  expensive**. You can see its plan and its reasoning on the Plan tab.
+  The cost optimizer comes in two flavours, chosen in the same selector on
+  the Plan tab:
+
+  | Choice | What it does |
+  |---|---|
+  | **Quick** | Charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings. This is the default. |
+  | **Optimal** | Plans the whole ~48-hour horizon at once for the lowest total bill, taking buy/sell prices, solar and your usage into account. Uses a little more CPU, usually saves a bit more. |
+
+  Switching the selector only *previews* a model on the Plan tab — you see
+  what that model would do over the next 48 hours before committing.
+  Nothing changes on the battery until you press **Apply policy**.
 
 In short: *cost optimizer* actively trades on electricity prices to lower
 your bill; *auto* leaves the battery alone and only enforces the limits
@@ -124,6 +134,15 @@ Sleep mode is on by default; the checkbox *Sleep when idle* under
 
 ![Plan tab](images/plan.png)
 
+**Choosing and previewing a plan.** The **Mode** selector offers **Auto**,
+**Quick** and **Optimal** (plus the manual modes under Advanced). Selecting a
+model does **not** apply it — it draws that model's 48-hour plan in the chart
+so you can compare Quick and Optimal side by side on your own prices before
+committing. A short note under the chart says which model you are previewing
+and that it is not applied yet. **Auto** has no price-driven plan, so its
+space says *"This model doesn't allow for predicted outcomes"* instead of a
+chart. When you have found the model you want, press **Apply policy**.
+
 The chart shows the whole story at a glance: the day-ahead electricity
 price per quarter hour, the plan (green bars = charge, orange bars =
 discharge, blue-shaded bands marked *sleep* = inverters off), and a
@@ -175,6 +194,22 @@ Things worth knowing:
   when writes to the hardware are disabled (`--read-only` or
   `control.writes_enabled=false`). Writing is the normal state; no banner
   means the setpoints you see are really being applied.
+- **Selling to the grid** — by default the battery only powers your home; any
+  surplus stays in the battery. Tick *Allow selling battery energy to the
+  grid* on the Plan tab (or in *Settings → Planner*) and the optimizer may
+  also discharge the battery into the grid when the sell price makes it worth
+  it. Toggling it redraws the current model's plan so you can see the
+  difference. Only enable this if your electricity contract pays you for
+  export.
+- **Why is the plan flat / why doesn't it discharge?** The optimizer never
+  plans a discharge below the reserve + margin. If the battery sits at or
+  below that floor, or the coming prices are flat, there is little or nothing
+  worth doing and the plan will be mostly empty — that is correct, not a bug.
+  Lower the reserve in *Settings → Battery / hardware* to give it headroom,
+  or try the **Optimal** model on flat-price days.
+- **Backtest** — the *Run backtest* button replays your recorded history
+  through *no battery*, *Quick* and *Optimal* and reports the cost of each,
+  so you can see what each model would have saved on your own data.
 
 ## 5. History tab
 
@@ -219,6 +254,15 @@ Tick **Enabled** and *Save schedule* to activate; untick and save to hand
 control fully back to the mode. The high/low markers define what
 "charge-low" etc. mean and default to 72 % / 20 %.
 
+**Handing back to "cover the house".** In **auto** mode an empty schedule
+does nothing — the battery just idles. If you would rather it *cover the
+house* when no schedule slot applies (power the home from the battery, store
+any solar surplus), set the **default for empty / `0x80` slots** to *cover the
+house* instead of *idle*. External controllers can do the same with the
+`override_default` setting (see §9) rather than writing a whole table of
+*cover the house* into every quarter. *Cover the house* always respects the
+reserve and the limits, and never discharges into a charging car.
+
 ## 7. Settings tab
 
 ![Settings tab](images/settings.png)
@@ -228,6 +272,27 @@ The settings you are likely to touch:
 - **Prices** — market area (e.g. `SE4` for southern Sweden) and currency.
 - **PV array** — location and panel strings, feeding the solar forecast
   the optimizer plans with.
+  - *Find address → set lat/long* looks the coordinates up from an address
+    (no account needed).
+  - *Calibrate from past days* compares the forecast against what your panels
+    actually produced over recent days and corrects the model for your site
+    (orientation, shading, real efficiency) — the optimizer then plans with
+    the corrected forecast. Re-run it now and then.
+  - *Weather cross-check* fetches a second weather source (air temperature and
+    cloud) for a sanity check on the forecast.
+- **Tariffs (buy / sell prices)** — how the price you pay and receive is built
+  from the spot price.
+  - Turn the **tariff model** on to add your grid tariff, energy tax and VAT to
+    the spot price on import, and to subtract an export fee on sales. Enter
+    your own numbers (netselskab/retailer markup, VAT rate, export fee/floor)
+    or start from a country preset.
+  - **Denmark**: enter your *netselskab* name and press *Fetch DK grid tariff*
+    to load your real hourly grid tariff from Energi Data Service. This only
+    works for a Danish price area (`DK1`/`DK2`); it is cleared automatically if
+    you switch to another area.
+  - **Sweden / Finland**: there is no open national grid-tariff feed, so enter
+    your flat values by hand — the presets only pre-fill rough starting
+    numbers.
 - **Battery / hardware**
   - *Reserve (%)* — the discharge floor (§3).
   - *Absolute min SOC (%)* — the always-defended floor (§3). Default 20.
@@ -239,7 +304,15 @@ The settings you are likely to touch:
     conversion losses; leave at the default unless you have measured your
     own.
   - *(advanced)* *Optimizer: max charge to SOC (%)* — upper charge target.
-- **MQTT / Home Assistant** — broker address and credentials (§8).
+- **Planner**
+  - *Planner* — Quick or Optimal (the same choice as on the Plan tab, §3).
+  - *Wear cost (EUR/kWh)* — a per-kWh cost for cycling the battery, so the
+    optimizer does not cycle it for amounts too small to beat wear.
+  - *Don't discharge into the car* (default on) — when a car is detected
+    charging, the battery will not discharge into it (the car's pack is much
+    larger than the house battery, so it never pays).
+  - *Allow battery→grid sale* — same as the Plan-tab switch (§4).
+- **MQTT / Home Assistant** — broker address and credentials (§9).
 - **Password** — change the admin password.
 
 ## 8. System tab (advanced)
@@ -265,14 +338,31 @@ When the box runs the bridge role instead, one extra tab appears:
 With MQTT configured, the system announces itself to Home Assistant
 automatically (HA discovery): sensors for SOC, battery/grid/load power,
 temperatures, prices and plan state, plus controls for mode and the
-charge/discharge/reserve limits. Everything is also available as raw MQTT
-topics under `emaldo/powercore/#` — for example
-`emaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
-`…/battery/charge_blocked`; commands are accepted on
-`emaldo/powercore/cmd/<name>` (`set_mode`, `set_charge_limit`,
-`set_discharge_limit`, `set_reserve`, `set_grid_limit`, `set_override`
-for the schedule table — one-shot for 24 h by default, add
-`"repeat": true` to make it repeat daily).
+charge/discharge/reserve limits. The **Work mode** select offers
+`auto`, `quick`, `optimal`, `idle`, `charge` and `discharge` — i.e. the same
+choices as the Plan tab, with Quick and Optimal being the two cost-optimizer
+planners.
+
+Everything is also available as raw MQTT topics under `emaldo/powercore/#` —
+for example `emaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
+`…/battery/charge_blocked`. Useful for controllers:
+
+- `emaldo/powercore/policy/mode` — **retained**, and one of `auto`, `quick`,
+  `optimal`, `idle`, `charge`, `discharge`. Read it to tell when the box is
+  planning for itself (quick/optimal) so an external controller can keep its
+  hands off.
+- `emaldo/powercore/policy/override_default` — what an empty schedule or a
+  `0x80` quarter means in auto (`128` = idle, `101` = cover the house).
+- Commands are accepted on `emaldo/powercore/cmd/<name>` (`set_mode`,
+  `set_charge_limit`, `set_discharge_limit`, `set_reserve`, `set_grid_limit`,
+  `set_override`, `set_override_default` for the schedule table — one-shot
+  for 24 h by default, add `"repeat": true` to make it repeat daily). Each
+  command is answered on `emaldo/powercore/resp/<name>`; include an `"id"`
+  in the command and it is echoed in the reply so you can match request and
+  answer.
+- A repeated `set_override` that only extends the deadline of the same table
+  is applied in memory and does not rewrite the config file, so renewing a
+  short one-shot table every few minutes is cheap.
 
 ## 10. Everyday questions
 
@@ -320,6 +410,24 @@ settings survive — only the password is cleared.
 **"no price data" in the reason line.**
 Transient after a restart, or the price feed is unreachable; the last good
 prices are cached and the feed retries automatically.
+
+**Which cost-optimizer model should I pick — Quick or Optimal?**
+Quick is the safe default and captures most of the savings. Optimal plans the
+whole horizon for the lowest total bill and tends to do a little better on
+volatile days, at the cost of a little more CPU. On the Plan tab, switch the
+selector between the two to preview both plans on your own prices, run the
+*backtest* to see which would have saved more on your recorded history, then
+press **Apply policy** on the one you prefer.
+
+**The DK grid tariff fetch says it is not allowed / does nothing.**
+The Danish hourly grid tariff is only available for a Danish price area. Set
+the area to `DK1` or `DK2` in *Settings → Prices* first. If you switch to a
+non-Danish area the tariff is cleared automatically.
+
+**Can the battery sell to the grid?**
+Only if you turn it on: tick *Allow selling battery energy to the grid* on the
+Plan tab (default off), and only if your contract pays for export. The
+optimizer still respects the reserve and limits.
 
 ---
 
