@@ -1244,6 +1244,29 @@ async function saveSettings() {
   if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); }
 }
 
+// Country presets, mirroring TariffConfig::preset_values() in tariff.rs.
+// Selecting one fills the fields a new install should not have to work out
+// (VAT, typical grid tariff, export fee); the user still edits them freely.
+const TARIFF_PRESETS = {
+  dk: { preset: "dk", import_markup_eur_kwh: 0.05, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  se: { preset: "se", import_markup_eur_kwh: 0.45, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.40, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+};
+
+function applyTariffPreset() {
+  const p = TARIFF_PRESETS[$("cfg_tariff_preset").value];
+  if (!p) return;
+  $("cfg_tariff_enabled").value = "true";
+  $("cfg_tariff_markup").value = p.import_markup_eur_kwh;
+  $("cfg_tariff_hourly_extra").value = p.hourly_extra_eur_kwh;
+  $("cfg_tariff_vat").value = p.vat_rate;
+  $("cfg_tariff_vat_import").checked = p.vat_on_import;
+  $("cfg_tariff_export_fee").value = p.export_fee_eur_kwh;
+  $("cfg_tariff_export_floor").value = p.export_floor_eur_kwh;
+  updateDkRow();
+  msg("cfg_msg", "filled in typical " + $("cfg_tariff_preset").selectedOptions[0].text + " values — check them against your bill and save", "");
+}
+
 function updateDkRow() {
   const area = ($("cfg_prices_area").value || "").toUpperCase();
   const dk = area.startsWith("DK");
@@ -1265,6 +1288,7 @@ function wireDriverSettings() {
   $("save-settings").addEventListener("click", saveSettings);
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
+  if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }
