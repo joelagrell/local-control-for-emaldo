@@ -994,6 +994,7 @@ async function loadConfig() {
   $("s_cfg").textContent = JSON.stringify(CFG, null, 2);
   const m = CFG.mqtt || {}, pr = CFG.prices || {}, so = CFG.solar || {},
         hw = CFG.hardware || {}, po = CFG.policy || {}, dv = CFG.device || {};
+  if (ROLE === "bridge") po = (CFG.driver && CFG.driver.policy) || po;
   $("cfg_mqtt_on").checked = !!m.broker_url;
   $("cfg_mqtt_box").hidden = !$("cfg_mqtt_on").checked;
   $("cfg_mqtt_url").value = m.broker_url || "";
