@@ -92,11 +92,51 @@ systemctl is-active monitor monitor-dog     # both should say "inactive"
 pgrep -x app                                # no output
 ```
 
-Also turn the vendor's remote-access tunnel off so it cannot dial back out:
+## Step 2a — Optional: two more vendor paths to close
+
+The driver replaces the vendor *app*, but two paths the app could still use to
+reach the unit sit on the OS side. Neither is required for the driver to work;
+close them if you want the box fully independent of the vendor, and skip them if
+you would rather keep the fallbacks.
+
+### Turn off the vendor remote-access tunnel
+
+`emaldo-access.service` is a reverse SSH tunnel (`ssh -N -R … root@<host>`,
+`Restart=always`). **Read its `ExecStart` first** — on some units it points at
+the vendor, on others at a jump host *you* set up. If it is the vendor's, disable
+it; if it is your own out-of-LAN access, keep it.
 
 ```sh
-systemctl disable --now emaldo-access.service
+systemctl cat emaldo-access.service       # look at ExecStart: where does it dial?
+systemctl disable --now emaldo-access.service   # only if it dials the vendor
 ```
+
+### Optional: close (or remove) the SIM card
+
+The LTE modem (USB `1-1.3`, SIMCom A76XX, `ppp0`) is a backup uplink: with a
+SIM in it, the module can still reach the vendor cloud even if the LAN is
+blocked. Two levels, pick one:
+
+```sh
+# Soft: leave the SIM in, just close the data path (undo: bind again, see Step 7)
+echo 1-1.3 > /sys/bus/usb/drivers/usb/unbind
+systemctl stop pppd 2>/dev/null || true
+ip link set ppp0 down 2>/dev/null || true
+```
+
+```sh
+# Hard: physically remove the SIM card
+#   Power the unit down, open the cabinet, pull the SIM from the modem slot,
+#   close it up and power back on. No SIM = no cellular registration, and it
+#   survives reboots and OTA attempts. Then confirm it is gone:
+mmcli -L 2>/dev/null || true            # or:
+ls /dev/ttyUSB* 2>/dev/null             # modem may still enumerate; that is fine
+ip link show ppp0 2>/dev/null           # should not come up
+```
+
+With no SIM the modem still enumerates but cannot authenticate to any network,
+so the cellular path is dead without any configuration — the cheapest form of
+vendor-proofing.
 
 > If the bridge (`lce`) was ever installed and is running, stop it too — the
 > driver and the bridge both want port 4443: `systemctl stop lce`.
@@ -185,10 +225,15 @@ app:
 # on the unit
 systemctl stop     lce-driver
 systemctl disable  lce-driver
-systemctl enable   --now emaldo-access.service     # vendor remote tunnel back (optional)
+systemctl enable   --now emaldo-access.service     # vendor tunnel back (only if you had disabled it)
+echo 1-1.3 > /sys/bus/usb/drivers/usb/bind         # cellular back (only if you unbound it)
 systemctl start    monitor                         # then the supervisor
 systemctl start    monitor-dog
 ```
+
+> If you **removed the SIM card** (Step 2a), re-seat it before expecting the
+> cellular path to return; unbinding alone does nothing to bring data back
+> without a SIM.
 
 Or, if present, simply `emaldo-mode vendor`. Confirm the vendor app is back:
 
