@@ -705,6 +705,7 @@ fn main() {
         let inputs = optimizer::Inputs {
             prices: &price_slots,
             pv: &pv_slots,
+            load: &[],
             load_w: 800.0,
             soc,
             capacity_wh: if o.capacity_wh > 0.0 { o.capacity_wh } else { 15000.0 },
@@ -719,6 +720,7 @@ fn main() {
             forced_idle: &[],
             estimated_from: None,
             sleep_min_slots: if c.policy.sleep.enabled { c.policy.sleep.min_slots } else { 0 },
+            sell_from_battery: o.sell_from_battery,
             now: timectl::now_unix(),
             slot_secs: 900,
         };

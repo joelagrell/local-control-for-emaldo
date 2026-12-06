@@ -809,15 +809,16 @@ fn compute_plan(
         .find(|s| s.estimated)
         .map(|s| s.start as i64);
 
+    // Only trust a forecast that actually learned something from the
+    // history; otherwise both planners fall back to the current load.
+    let load_series: Vec<(i64, f64)> = match forecast {
+        Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s))).collect(),
+        _ => Vec::new(),
+    };
+
     // DP planner when selected; any failure falls back to greedy, which is
     // always safe to run.
     if planner.eq_ignore_ascii_case("dp") {
-        let load_series: Vec<(i64, f64)> = match forecast {
-            // Only trust a forecast that actually learned something from the
-            // history; otherwise the DP falls back to the current load.
-            Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s))).collect(),
-            _ => Vec::new(),
-        };
         // The car's charge draw is only known live, so only the current slot
         // is marked when it is drawing a meaningful EV load.
         let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
@@ -861,6 +862,7 @@ fn compute_plan(
     let inputs = crate::optimizer::Inputs {
         prices: &prices,
         pv: &pv,
+        load: &load_series,
         load_w,
         soc: st.battery.soc_percent,
         capacity_wh,        // The planner's floor (reserve + margin) must never sit below the
@@ -899,6 +901,7 @@ fn compute_plan(
             .iter()
             .find(|s| s.estimated)
             .map(|s| s.start as i64),
+        sell_from_battery: o.sell_from_battery,
         sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
         now,
         slot_secs: 900,

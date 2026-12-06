@@ -87,6 +87,9 @@ pub struct Inputs<'a> {
     pub prices: &'a [(i64, f64)],
     /// (start unix, PV W) — may be empty.
     pub pv: &'a [(i64, f64)],
+    /// (start unix, house load W) forecast — may be empty (falls back to
+    /// `load_w` for every slot).
+    pub load: &'a [(i64, f64)],
     /// Current load (W, + = consumption at the house/grid). 0 if unknown.
     pub load_w: f64,
     pub soc: f64,
@@ -116,8 +119,24 @@ pub struct Inputs<'a> {
     /// at least this many consecutive slots qualify; 0 disables sleep
     /// planning entirely.
     pub sleep_min_slots: u32,
+    /// Allow battery-to-grid export. Off: a discharge only covers the
+    /// house's forecast net load, and the plan sizes its sale blocks by it.
+    pub sell_from_battery: bool,
     pub now: i64,
     pub slot_secs: i64,
+}
+
+/// Value of a forecast series at `t`: the latest sample starting at or
+/// before `t` within the hour, so 15-min and hourly series both line up;
+/// failing that the closest within an hour; else `default`.
+fn series_at(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
+    series
+        .iter()
+        .filter(|(s, _)| *s <= t && t - *s < 3600)
+        .max_by_key(|(s, _)| *s)
+        .or_else(|| series.iter().filter(|(s, _)| (*s - t).abs() < 3600).min_by_key(|(s, _)| (*s - t).abs()))
+        .map(|(_, v)| *v)
+        .unwrap_or(default)
 }
 
 fn pv_at(pv: &[(i64, f64)], t: i64) -> f64 {
@@ -194,7 +213,19 @@ pub fn plan(inp: &Inputs) -> Plan {
 
     let bleed_w = inp.self_consumption_w.max(0.0);
     let forced = |t: i64| inp.forced_idle.contains(&t);
-    let surplus = |s: &PlanSlot| !inp.pv.is_empty() && s.pv_w > inp.load_w;
+    let load_at = |t: i64| series_at(inp.load, t, inp.load_w).max(0.0);
+    // PV beyond the slot's forecast house load (W).
+    let surplus_w = |s: &PlanSlot| if inp.pv.is_empty() { 0.0 } else { (s.pv_w - load_at(s.start)).max(0.0) };
+    let surplus = |s: &PlanSlot| surplus_w(s) > 0.0;
+    // Most a sale slot can discharge: the limit when selling is on, else the
+    // house's forecast net load (a discharge beyond it would be an export).
+    let sale_cap = |s: &PlanSlot| {
+        if inp.sell_from_battery {
+            inp.discharge_limit_w
+        } else {
+            inp.discharge_limit_w.min((load_at(s.start) - s.pv_w).max(0.0))
+        }
+    };
     // A slot may sell only when it clearly beats buying: at/above the
     // discharge bar AND strictly above the charge bar, so energy bought in
     // one slot is never re-sold at the same price in the next (that would
@@ -270,7 +301,7 @@ pub fn plan(inp: &Inputs) -> Plan {
     // then starve the pricier block.
     let mut budget_wh = (soc_wh - floor_wh).max(0.0);
     for &(i, j) in &blocks {
-        let demand: f64 = (j - i) as f64 * inp.discharge_limit_w * slot_h;
+        let demand: f64 = (i..j).map(|k| sale_cap(&slots[k])).sum::<f64>() * slot_h;
         // Charge only where buying clearly beats this block's worst sale.
         let max_buy = (block_min(&(i, j)) - inp.min_spread) * eta;
         // What this block may draw on: energy physically present at its
@@ -314,7 +345,11 @@ pub fn plan(inp: &Inputs) -> Plan {
             // earliest assigned slot — gluing a phantom "charge" onto the
             // current slot on every replan and starving the sleep plan.
             let room = (cap_wh_full - replay(k + 1, &assign, &sale_p)).max(0.0);
-            let p = inp.charge_limit_w.min(need / slot_h).min(room / slot_h);
+            // A PV slot that is not also cheap stores its surplus only: more
+            // would be a grid charge at that slot's price.
+            let cheap = slots[k].price <= cheap_bar && slots[k].price <= max_buy;
+            let lim = if surplus(&slots[k]) && !cheap { surplus_w(&slots[k]).min(inp.charge_limit_w) } else { inp.charge_limit_w };
+            let p = lim.min(need / slot_h).min(room / slot_h);
             if p > 0.0 {
                 assign[k] = p;
                 added += p * slot_h;
@@ -338,7 +373,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         });
         let mut alloc = 0.0f64;
         for k in order {
-            let p = inp.discharge_limit_w.min(avail / slot_h);
+            let p = sale_cap(&slots[k]).min(avail / slot_h);
             if p > 1.0 {
                 sale_p[k] = p;
                 avail -= p * slot_h;
@@ -382,7 +417,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         }
         let mut p = assign[k];
         if p == 0.0 && surplus(&slots[k]) {
-            p = inp.charge_limit_w.min((cap_wh_full - proj_wh).max(0.0) / slot_h);
+            p = surplus_w(&slots[k]).min(inp.charge_limit_w).min((cap_wh_full - proj_wh).max(0.0) / slot_h);
         }
         if p == 0.0 && !later_sale[k] && slots[k].price <= cheap_bar && topup_left > 1.0 {
             p = inp
@@ -402,7 +437,9 @@ pub fn plan(inp: &Inputs) -> Plan {
             // phantom: the pack is effectively full, and labelling the slot
             // "charge" for a token trickle keeps it out of the sleep pass.
             if p >= MIN_CHARGE_W {
-                slots[k].intent = Intent::Charge;
+                // Storing no more than the forecast surplus is self-use: the
+                // host follows the measured surplus there.
+                slots[k].intent = if p <= surplus_w(&slots[k]) + 1.0 { Intent::SelfUse } else { Intent::Charge };
                 slots[k].power_w = p;
                 proj_wh += p * slot_h;
             }
@@ -423,7 +460,7 @@ pub fn plan(inp: &Inputs) -> Plan {
         if s.intent != Intent::Idle || forced(s.start) {
             continue;
         }
-        let surplus = !inp.pv.is_empty() && s.pv_w > inp.load_w;
+        let surplus = surplus(s);
         if bleed > 0.0 && (surplus || s.price <= hold_bar) {
             s.intent = Intent::Hold;
             s.power_w = bleed;
@@ -477,7 +514,11 @@ pub fn plan(inp: &Inputs) -> Plan {
         .filter(|s| s.intent == Intent::Discharge)
         .map(|s| (s.price - median) * (-s.power_w) * slot_h / 1000.0)
         .sum();
-    let charged: f64 = slots.iter().filter(|s| s.intent == Intent::Charge).map(|s| s.power_w * slot_h).sum();
+    let charged: f64 = slots
+        .iter()
+        .filter(|s| matches!(s.intent, Intent::Charge | Intent::SelfUse))
+        .map(|s| s.power_w * slot_h)
+        .sum();
     let reason = format!(
         "optimize: soc={:.0}% floor={:.0}% cap={:.0}%, {} slots, charge {:.2} kWh, discharge {:.2} kWh, bar {:.3} EUR/kWh, hold {}x{:.0}W, sleep {}",
         inp.soc, floor, cap, slots.len(), charged / 1000.0,
@@ -512,6 +553,7 @@ mod tests {
         Inputs {
             prices,
             pv,
+            load: &[],
             load_w: 500.0,
             soc: 50.0,
             capacity_wh: 15000.0,
@@ -526,6 +568,7 @@ mod tests {
             forced_idle: &[],
             estimated_from: None,
             sleep_min_slots: 0,
+            sell_from_battery: true,
             now,
             slot_secs: 900,
         }
@@ -891,7 +934,41 @@ mod tests {
         inp.pv = pv;
         inp.load_w = 200.0;
         let p = plan(&inp);
-        assert!(p.slots.iter().any(|s| s.intent == Intent::Charge));
+        // Stored as self-use: the surplus, capped at the charge limit.
+        assert!(p.slots.iter().any(|s| s.intent == Intent::SelfUse && s.power_w > 0.0));
+        assert!(p.slots.iter().all(|s| s.power_w <= 3000.0));
+    }
+
+    #[test]
+    fn selling_off_discharges_only_the_house_load() {
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.sell_from_battery = false;
+        inp.load_w = 500.0;
+        let p = plan(&inp);
+        let dis: Vec<&PlanSlot> = p.slots.iter().filter(|s| s.intent == Intent::Discharge).collect();
+        assert!(!dis.is_empty(), "{}", p.reason);
+        assert!(dis.iter().all(|s| s.power_w >= -500.0 - 1e-6), "{}", p.reason);
+        // The same energy spread over more of the dear block than with
+        // selling on, which sizes each slot at the 3 kW limit.
+        inp.sell_from_battery = true;
+        let sold = plan(&inp).slots.iter().filter(|s| s.intent == Intent::Discharge).count();
+        assert!(dis.len() > sold, "{} vs {sold}", dis.len());
+    }
+
+    #[test]
+    fn surplus_uses_the_slot_load_forecast() {
+        let now = 1_000_000;
+        let mut inp = base(now);
+        inp.sell_from_battery = false;
+        let pv: &'static [(i64, f64)] = Box::leak(vec![(now, 1500.0)].into_boxed_slice());
+        // The house draws 2 kW in the first slot: 1.5 kW of PV is no surplus
+        // there, although the current load (500 W) alone would say so.
+        let load: &'static [(i64, f64)] = Box::leak(vec![(now, 2000.0)].into_boxed_slice());
+        inp.pv = pv;
+        inp.load = load;
+        let p = plan(&inp);
+        assert!(p.slots[0].intent != Intent::SelfUse || p.slots[0].power_w == 0.0, "{:?}", p.slots[0]);
     }
 
     #[test]
@@ -899,6 +976,7 @@ mod tests {
         let inp = Inputs {
             prices: &[],
             pv: &[],
+            load: &[],
             load_w: 0.0,
             soc: 50.0,
             capacity_wh: 1000.0,
@@ -913,6 +991,7 @@ mod tests {
             forced_idle: &[],
             estimated_from: None,
             sleep_min_slots: 0,
+            sell_from_battery: false,
             now: 0,
             slot_secs: 900,
         };

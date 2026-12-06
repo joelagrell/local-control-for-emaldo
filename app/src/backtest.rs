@@ -175,6 +175,7 @@ fn simulate(
             let inp = optimizer::Inputs {
                 prices: &prices,
                 pv: &pv,
+                load: &load,
                 load_w: s.load,
                 soc: wh * 100.0 / capacity_wh,
                 capacity_wh,
@@ -189,6 +190,7 @@ fn simulate(
                 forced_idle: &[],
                 estimated_from: None,
                 sleep_min_slots: 0,
+                sell_from_battery: o.sell_from_battery,
                 now: s.t,
                 slot_secs: 900,
             };
