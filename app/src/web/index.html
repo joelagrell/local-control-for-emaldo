@@ -323,8 +323,8 @@ body:not(.adv) [data-adv] { display:none !important; }
           <option value="optimize:dp">Optimal</option>
         </select>
       </div>
-      <div><label>Charge limit (W)</label><input id="p_charge" type="number" value="0"></div>
-      <div><label>Discharge limit (W)</label><input id="p_discharge" type="number" value="0"></div>
+      <div><label>Max charge (W)</label><input id="p_charge" type="number" min="0" step="100" value="0" placeholder="no limit"></div>
+      <div><label>Max discharge (W)</label><input id="p_discharge" type="number" min="0" step="100" value="0" placeholder="no limit"></div>
       <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
       <div><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
     </div>
@@ -332,6 +332,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
       <p><b>Quick</b> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
       <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
+      <p><b>Max charge</b> and <b>Max discharge</b> cap the battery's power (for a weak grid connection or a quieter battery). <b>0 means no limit</b> — leave them at 0 unless you need a cap.</p>
       <p><b>Reserve</b> is the SOC the battery never discharges below; <b>absolute min</b> is a hard floor: at or below it the battery is held and the house is bought from the grid, so the reserve above it can be planned with. The planner's own floor is the reserve, or the absolute min minus the margin set in Settings (advanced).</p>
     </div>
     <label class="cb"><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>

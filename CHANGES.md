@@ -4,6 +4,19 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **Apply policy saves the whole policy in one write.** Reserve, absolute min,
+  the charge/discharge caps and selling-to-grid used to be left for separate
+  writes (or not saved at all from the Plan page), so a reload showed the old
+  values; they are now part of the single config save Apply makes. The caps
+  and the selling box are refilled from the config on page open too.
+- **No flash of the previous mode after Apply.** The overview and the page
+  render from what was just applied until the engine's status confirms it,
+  instead of an early render using the previous config copy.
+- **“Max charge (W)” / “Max discharge (W)”** replace “Charge/Discharge limit”,
+  with a note that 0 means no limit.
+- The settings form is refilled from the saved document after an Apply, so a
+  later Settings save starts from what was applied.
+
 - **The Plan selector opens on the applied plan.** Entering the page (or
   reloading it) now preselects Auto/Quick/Optimal from the plan the engine is
   actually running (the status' `policy.planner`, authoritative), instead of

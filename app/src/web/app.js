@@ -476,7 +476,7 @@ function renderDriverState(st) {
   ]);
   const pol = st.policy || {};
   $("today").innerHTML = kv([
-    ["mode", MODE_NAME[pol.mode] || pol.mode || "–"],
+    ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
       ? st.prices.next_slots[0].eur_kwh.toFixed(3) + " " + (st.prices.currency || "") + "/kWh" : "–"],
     ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
@@ -571,6 +571,9 @@ function renderPolicy(o, bridgeSnap) {
   // the plan changed from elsewhere (MQTT/HA, another tab) the selector moves
   // too instead of showing a stale model. It never overrides a selection the
   // user is in the middle of making.
+  // The status now agrees with what was applied: stop overriding it.
+  if (snap && snap.policy && lastAppliedMode && snap.policy.mode === lastAppliedMode) lastAppliedMode = null;
+  if (snap && snap.policy && lastAppliedPlanner && snap.policy.planner === lastAppliedPlanner) lastAppliedPlanner = null;
   const psel = $("p_mode");
   if (psel && psel.dataset.applied !== appliedPlanOption() && !planAppying) {
     preselectPlan();
@@ -580,6 +583,11 @@ function renderPolicy(o, bridgeSnap) {
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
 let planInited = false;
+// The mode this page last saved (Apply). Until the status confirms it, the
+// applied-mode helpers and the selector use it, so the page never flashes the
+// previous mode for a tick.
+let lastAppliedMode = null;
+let lastAppliedPlanner = null;
 // Sending-to-grid checkbox state last filled from the saved config; used to
 // stop a stale loadConfig() from undoing a click the user just made.
 let sellFromCfg = null;
@@ -593,13 +601,24 @@ let planAppying = false;
 function appliedPlanner() {
   const fromStatus = snap && snap.policy && snap.policy.planner;
   if (fromStatus) return fromStatus;
+  if (lastAppliedPlanner) return lastAppliedPlanner;
   return (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner) || "greedy";
+}
+
+// The mode the engine is on, preferring what the page just applied (an Apply
+// the engine has not picked up yet, or a first render right after it before
+// the status confirms it — it must never show the previous mode in between).
+function appliedMode() {
+  const fromStatus = snap && snap.policy && snap.policy.mode;
+  if (fromStatus) return fromStatus;
+  if (lastAppliedMode) return lastAppliedMode;
+  return (CFG && CFG.policy && CFG.policy.mode) || "auto";
 }
 
 // The selector value for the plan the engine is on ("auto", "optimize:greedy",
 // "optimize:dp", or a manual mode).
 function appliedPlanOption() {
-  const mode = (snap && snap.policy && snap.policy.mode) || (CFG && CFG.policy && CFG.policy.mode) || "auto";
+  const mode = appliedMode();
   return mode === "optimize" ? "optimize:" + appliedPlanner() : mode;
 }
 
@@ -1029,6 +1048,13 @@ async function loadConfig() {
   CFG = r.j;
   brightnessControls();
   $("s_cfg").textContent = JSON.stringify(CFG, null, 2);
+  fillSettingsFields(CFG);
+}
+
+/// Fill the Settings form from a config document (the page's CFG). Called on
+/// load and after an Apply, so a later Settings save starts from what was
+/// actually applied instead of the copy from page open.
+function fillSettingsFields(CFG) {
   const m = CFG.mqtt || {}, pr = CFG.prices || {}, so = CFG.solar || {},
         hw = CFG.hardware || {}, po = CFG.policy || {}, dv = CFG.device || {};
   if (ROLE === "bridge") po = (CFG.driver && CFG.driver.policy) || po;
@@ -1050,9 +1076,9 @@ async function loadConfig() {
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
   $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
-  const op = po.optimizer || {};
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
   $("cfg_opt_max").value = op.max_soc_percent ?? 100;
@@ -1089,6 +1115,10 @@ async function loadConfig() {
   $("cfg_bl_timeout").value = hw.display_backlight_timeout_secs ?? 60;
   if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 15;
   if ($("p_absmin")) $("p_absmin").value = po.absolute_min_percent ?? 10;
+  // The Plan page's limits come from the policy too, so a reload shows the
+  // applied cap (0 = no cap, shown as an empty "no limit" field).
+  if ($("p_charge")) $("p_charge").value = po.charge_limit_w ?? 0;
+  if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
 }
 
 function renderSolarStrings(list) {
@@ -1293,7 +1323,7 @@ function wireDriverSettings() {
   });
 }
 
-function applyPolicy() {
+async function applyPolicy() {
   const opt = $("p_mode").value;
   const mode = planOptMode(opt);
   const planner = planOptPlanner(opt);
@@ -1339,25 +1369,56 @@ function applyPolicy() {
     });
     return;
   }
-  // A selection is in flight: a status tick must not snap the selector back to
-  // the still-old applied model before the save has landed.
+  // One save for the whole policy, then let the engine pick it up: this used
+  // to be a chain of set_mode/set_charge_limit/set_discharge_limit/dotted
+  // config writes, each one a separate read-modify-write of the same file (and
+  // the selectors' previous values were re-applied until the engine's next
+  // tick). The whole document also carries reserve, absolute min and
+  // selling-to-grid, so nothing is left behind after a reload.
   planAppying = true;
   msg("p-msg", "applying…");
-  // optimize must name the planner: the scalar "optimize" leaves the saved
-  // model untouched, which made the next status tick revert Optimal to Quick.
-  const modeArgs = mode === "optimize" ? { mode: "optimize", planner } : { mode };
-  call("/api/v1/cmd", { cmd: "set_mode", args: modeArgs })
-    .then(() => call("/api/v1/cmd", { cmd: "set_charge_limit", args: { watts: p.charge } }))
-    .then(() => call("/api/v1/cmd", { cmd: "set_discharge_limit", args: { watts: p.discharge } }))
-    .then(() => p.absmin !== null ? call("/api/v1/config", { "policy.absolute_min_percent": p.absmin }) : null)
-    .then((r) => {
-      msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + r.status, r.ok ? "" : "warn");
-      planAppying = false;
-      onPolicyApplied();
-      // Re-sync the selector with what is actually saved (also undoes a
-      // selection whose save failed).
-      if (r.ok) setTimeout(() => { planInited = false; loadStatus(); }, 1200);
-    });
+  // Load the current document fresh; CFG may be the copy loaded at page open.
+  const cr = await call("/api/v1/config");
+  const base = (cr.ok && cr.j) ? cr.j : (CFG || {});
+  const c = JSON.parse(JSON.stringify(base));
+  c.policy = Object.assign(c.policy || {}, {
+    mode,
+    reserve_percent: p.reserve,
+    charge_limit_w: p.charge,
+    discharge_limit_w: p.discharge,
+  });
+  if (mode === "optimize") c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { planner });
+  if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
+  if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
+  const r = await call("/api/v1/config", { config: c });
+  const j = r.j || {};
+  msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
+  planAppying = false;
+  if (r.ok) {
+    CFG = j;
+    fillSettingsFields(j);
+    // What the page shows from now on is the applied policy, so a reload
+    // shows these values rather than the copy from page open.
+    savePagePolicyView({ mode, planner, reserve: p.reserve, absmin: p.absmin, sell: $("p_sell_from_battery") ? $("p_sell_from_battery").checked : null });
+    onPolicyApplied();
+    // Confirm against the engine once its next tick has run.
+    setTimeout(loadStatus, 1500);
+  }
+}
+
+// Keep the in-memory config the page renders from in step with an applied
+// policy (the Settings pane and the Sell box read CFG.policy).
+function savePagePolicyView(v) {
+  lastAppliedMode = v.mode;
+  lastAppliedPlanner = v.mode === "optimize" ? v.planner : null;
+  if (!CFG) return;
+  CFG.policy = Object.assign(CFG.policy || {}, { mode: v.mode });
+  CFG.policy.reserve_percent = v.reserve;
+  if (v.absmin !== null) CFG.policy.absolute_min_percent = v.absmin;
+  const op = Object.assign(CFG.policy.optimizer || {}, { planner: v.planner });
+  if (v.sell !== null) op.sell_from_battery = v.sell;
+  CFG.policy.optimizer = op;
+  if (v.sell !== null) sellFromCfg = v.sell;
 }
 
 // ---------------------------------------------------------------- events / logs
