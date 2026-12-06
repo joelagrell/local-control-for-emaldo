@@ -1248,9 +1248,9 @@ async function saveSettings() {
 // Selecting one fills the fields a new install should not have to work out
 // (VAT, typical grid tariff, export fee); the user still edits them freely.
 const TARIFF_PRESETS = {
-  dk: { preset: "dk", import_markup_eur_kwh: 0.05, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  se: { preset: "se", import_markup_eur_kwh: 0.45, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  fi: { preset: "fi", import_markup_eur_kwh: 0.40, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.40, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
 };
 
 function applyTariffPreset() {
@@ -1258,6 +1258,10 @@ function applyTariffPreset() {
   if (!p) return;
   $("cfg_tariff_enabled").value = "true";
   $("cfg_tariff_markup").value = p.import_markup_eur_kwh;
+  if (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.tariff) {
+    CFG.policy.optimizer.tariff.import_markup_spot_share = p.import_markup_spot_share;
+    CFG.policy.optimizer.tariff.hourly_grid_share = p.hourly_grid_share;
+  }
   $("cfg_tariff_hourly_extra").value = p.hourly_extra_eur_kwh;
   $("cfg_tariff_vat").value = p.vat_rate;
   $("cfg_tariff_vat_import").checked = p.vat_on_import;

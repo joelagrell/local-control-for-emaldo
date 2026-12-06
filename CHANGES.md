@@ -4,6 +4,18 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **Wear cost defaults to 0.04 EUR/kWh** (a ~13 kEUR 15 kWh bank over ~6,000
+  full cycles ≈ 0.046/kWh, discounted to end-of-life capacity; 0 disables).
+- **Tariff: spot and VAT are no longer double-counted, and the SE preset is
+  concrete.** The price feed's spot is quoted *with* 25 % VAT; the markup and
+  hourly grid tariff are quoted *excl.* VAT, and the model now grosses up once
+  together with the spot. New `import_markup_spot_share` / `hourly_grid_share`
+  model the spot-proportional part of a grid tariff (Kraftringen: 20 öre +
+  5 % of the spot). The Sweden preset is now Kraftringen Nät + Bixia:
+  VAT 25 %, markup **0.056 EUR/kWh** (0.20 transfer + 0.36 energy tax + ~0.05
+  Bixia ≈ 0.61 SEK, before VAT) plus 5 % of the spot, export fee 0.01 — check
+  against the bill.
+
 - **Apply policy saves the whole policy in one write.** Reserve, absolute min,
   the charge/discharge caps and selling-to-grid used to be left for separate
   writes (or not saved at all from the Plan page), so a reload showed the old

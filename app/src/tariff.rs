@@ -30,10 +30,22 @@ pub struct TariffConfig {
     /// Country preset used only to seed defaults in the UI / docs:
     /// "dk" | "se" | "fi" | "custom".
     pub preset: String,
-    /// Fixed per-kWh cost added to the spot price on import: netselskab +
-    /// systemtarif + elafgift + retailer margin. The dominant, user-editable
-    /// number; there is no sensible universal default, so it starts at 0.
+    /// Flat per-kWh cost added to the spot price on import (before VAT):
+    /// grid tariff + energy tax + retailer margin.
+    ///
+    /// Sweden (Kraftringen Nät + Bixia spotpåslag): grid transfer fee
+    /// 0.20 SEK/kWh, energy tax 0.36 SEK/kWh, Bixia margin ~0.05 SEK/kWh →
+    /// ~0.61 SEK/kWh ≈ 0.056 EUR/kWh. VAT (25 %) is added separately by the
+    /// price model; the markup itself is quoted before VAT.
     pub import_markup_eur_kwh: f64,
+    /// Fraction of the spot (ex VAT) charged as part of the *flat* import
+    /// markup, e.g. Kraftringen's transfer fee has a 5 % spot component.
+    #[serde(default)]
+    pub import_markup_spot_share: f64,
+    /// Fraction of the spot (ex VAT) charged as part of the *hourly* grid
+    /// tariff (see `hourly_grid_eur`).
+    #[serde(default)]
+    pub hourly_grid_share: f64,
     /// VAT/tax rate applied on top of (spot + import markup), e.g. 0.25 for
     /// Denmark. 0 disables.
     pub vat_rate: f64,
@@ -68,6 +80,8 @@ impl Default for TariffConfig {
             enabled: false,
             preset: "custom".into(),
             import_markup_eur_kwh: 0.0,
+            import_markup_spot_share: 0.0,
+            hourly_grid_share: 0.0,
             vat_rate: 0.0,
             vat_on_import: true,
             export_fee_eur_kwh: 0.0,
@@ -93,20 +107,30 @@ impl TariffConfig {
         if !self.enabled {
             return spot;
         }
-        let markup = match hour {
+        // The price feed quotes the Nordic spot *with* 25 % VAT, and on top
+        // of the spot a Swedish household pays, per kWh:
+        //   - the grid owner's transfer fee (Kraftringen: 0.20 SEK + 5 % of the
+        //     spot, both incl. VAT), and
+        //   - the retailer's spot markup (Bixia).
+        // `import_markup` and `hourly_grid_eur` are quoted *excl.* VAT, so
+        // they are grossed up once together with the spot's own share. Spot-
+        // proportional parts are split out: `hourly_grid_share` is the
+        // fraction of the spot (incl. VAT) that the hourly table covers, and
+        // the flat model takes it from `import_markup_spot_share`.
+        let vat = if self.vat_on_import { self.vat_rate.max(0.0) } else { 0.0 };
+        let spot_ex = spot / (1.0 + vat);
+        let (flat, share) = match hour {
             Some(h) if self.hourly_grid_eur.len() == 24 => {
                 // The hourly grid tariff replaces the flat markup; the other
                 // per-kWh charges come from `hourly_extra_eur_kwh`.
-                self.hourly_grid_eur[h.min(23)] + self.hourly_extra_eur_kwh
+                (
+                    self.hourly_grid_eur[h.min(23)] + self.hourly_extra_eur_kwh,
+                    self.hourly_grid_share,
+                )
             }
-            _ => self.import_markup_eur_kwh,
+            _ => (self.import_markup_eur_kwh, self.import_markup_spot_share),
         };
-        let base = spot + markup;
-        if self.vat_on_import {
-            base * (1.0 + self.vat_rate.max(0.0))
-        } else {
-            base
-        }
+        (spot_ex + flat + share * spot_ex) * (1.0 + vat)
     }
 
     /// Export price (EUR/kWh received) for a spot price.
@@ -135,6 +159,8 @@ impl TariffConfig {
                 enabled: true,
                 preset: "dk".into(),
                 import_markup_eur_kwh: 0.05,
+                import_markup_spot_share: 0.0,
+                hourly_grid_share: 0.0,
                 vat_rate: 0.25,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
@@ -147,7 +173,12 @@ impl TariffConfig {
             "se" => Self {
                 enabled: true,
                 preset: "se".into(),
-                import_markup_eur_kwh: 0.45,
+                // Kraftringen Nät: 0.20 SEK transfer + 0.36 SEK energy tax
+                // + ~0.05 SEK Bixia margin ≈ 0.61 SEK ≈ 0.056 EUR (before
+                // VAT), of which the transfer fee adds 5 % of the spot.
+                import_markup_eur_kwh: 0.056,
+                import_markup_spot_share: 0.05,
+                hourly_grid_share: 0.0,
                 vat_rate: 0.25,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
@@ -161,6 +192,8 @@ impl TariffConfig {
                 enabled: true,
                 preset: "fi".into(),
                 import_markup_eur_kwh: 0.40,
+                import_markup_spot_share: 0.0,
+                hourly_grid_share: 0.0,
                 vat_rate: 0.255,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
@@ -202,11 +235,16 @@ mod tests {
             vat_rate: 0.25,
             ..Default::default()
         };
-        // (0.30 + 0.80) * 1.25 = 1.375
-        assert!((t.import_price(0.30) - 1.375).abs() < 1e-9);
-        // Without VAT on import the base alone.
+        // The feed's spot carries 25 % VAT: (0.30 / 1.25 + 0.80) * 1.25
+        assert!((t.import_price(0.30) - 1.30).abs() < 1e-9);
+        // Without VAT on import the feed spot is taken as-is.
         t.vat_on_import = false;
         assert!((t.import_price(0.30) - 1.10).abs() < 1e-9);
+        // A spot-proportional grid charge is added on the ex-VAT spot.
+        t.vat_on_import = true;
+        t.import_markup_spot_share = 0.05;
+        // (0.24 + 0.80 + 0.05 * 0.24) * 1.25
+        assert!((t.import_price(0.30) - 1.315).abs() < 1e-9);
     }
 
     #[test]
@@ -287,8 +325,13 @@ mod tests {
             hourly_extra_eur_kwh: 0.0165,
             ..Default::default()
         };
-        // (0.10 + 0.0928 + 0.0165) * 1.25
-        assert!((t.import_price_at(0.10, Some(18)) - 0.261625).abs() < 1e-9);
+        // (0.10 / 1.25 + 0.0928 + 0.0165) * 1.25
+        assert!((t.import_price_at(0.10, Some(18)) - 0.236625).abs() < 1e-9);
+        // The hourly share adds a fraction of the spot as well.
+        let mut th = t.clone();
+        th.hourly_grid_share = 0.05;
+        // (0.08 + 0.1093 + 0.05 * 0.08) * 1.25
+        assert!((th.import_price_at(0.10, Some(18)) - 0.241625).abs() < 1e-9);
         // An old config without the field keeps its old prices.
         let old: TariffConfig = serde_json::from_str(
             r#"{"enabled":true,"hourly_grid_eur":[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]}"#,
