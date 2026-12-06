@@ -182,5 +182,8 @@ documentation address ranges only.
 
 This project builds on the community's Home Assistant work — notably
 [pylenius/ha-emaldo](https://github.com/pylenius/ha-emaldo) and
-[wertigpar/ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer).
+[wertigpar/ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer) —
+and the planners owe much of their accuracy to a year-long backtest by
+[@martinlykkeolesen](https://github.com/martinlykkeolesen), who contributed the
+DP/greedy fixes and the pluggable-planner contract.
 See [CREDITS.md](CREDITS.md).

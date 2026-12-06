@@ -24,6 +24,16 @@ their designs, findings, or protocols, they are credited here.
   same author maintains this repository, and its takeover findings (E2E relay,
   hosts pinning, OTA contract) inform `bridge/` and `docs/`.
 
+## Planner improvements
+
+- **[Martin Lykke Olesen](https://github.com/martinlykkeolesen)** — the DP, greedy
+  and follow-the-house planner work, the hourly-tariff handling and the
+  pluggable-planner contract. He collected a year of battery data from his own
+  install and turned it into a long backtest of the planners: that run is where
+  a great number of improvements to the DP and greedy planners came from,
+  together with the `lce-planner-api` contract that lets third-party planning
+  models plug in. Thank you.
+
 ## Reverse-engineering & libraries
 
 - The Emaldo E2E / REST reverse-engineering (Python API/CLI and E2E client,
