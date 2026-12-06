@@ -232,6 +232,10 @@ async function startApp() {
 async function loadStatus() {
   const r = await call("/api/v1/status");
   if (r.status === 401) { show("login"); return; }
+  // The page renders the plan controls/values from the config; make sure it is
+  // loaded even if Settings was never opened (a reload otherwise applied from
+  // an empty document, wiping fields to their defaults).
+  if (!CFG) loadConfig();
   if (!r.ok || !r.j) return;
   if (ROLE === "bridge") renderBridge(r.j);
   else { renderDriverState(r.j); }
@@ -1379,7 +1383,12 @@ async function applyPolicy() {
   msg("p-msg", "applying…");
   // Load the current document fresh; CFG may be the copy loaded at page open.
   const cr = await call("/api/v1/config");
-  const base = (cr.ok && cr.j) ? cr.j : (CFG || {});
+  const base = (cr.ok && cr.j) ? cr.j : CFG;
+  if (!base || typeof base !== "object" || !base.policy) {
+    msg("p-msg", "could not read the current settings — not applied", "warn");
+    planAppying = false;
+    return;
+  }
   const c = JSON.parse(JSON.stringify(base));
   c.policy = Object.assign(c.policy || {}, {
     mode,

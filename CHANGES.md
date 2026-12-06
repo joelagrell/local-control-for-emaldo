@@ -16,6 +16,9 @@ Dated entries, newest first.
   with a note that 0 means no limit.
 - The settings form is refilled from the saved document after an Apply, so a
   later Settings save starts from what was applied.
+- The page loads the config on open (it used to load only when Settings was
+  visited, so a reload while the page was opened from a different tab could
+  apply from an empty document and wipe fields to their defaults).
 
 - **The Plan selector opens on the applied plan.** Entering the page (or
   reloading it) now preselects Auto/Quick/Optimal from the plan the engine is
