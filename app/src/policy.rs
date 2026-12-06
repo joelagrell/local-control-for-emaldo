@@ -1760,6 +1760,46 @@ Connection: close
         }
     }
 
+    /// Invariant under both planners: whenever the pack is below the
+    /// optimizer cap and there are cheap non-solar slots inside the sale
+    /// blocks' window, the plan must CHARGE — not just sleep. Sleep is for
+    /// slots that need no energy flow; waking up to buy a cheap night block
+    /// is the whole point of the cost optimizer.
+    #[test]
+    fn both_planners_charge_on_cheap_non_solar_slots() {
+        let mut c = cfg_opt();
+        c.sleep.enabled = true;    // default on: sleep is allowed in the test
+        let mut s = st_with(40.0); // room below the 95% cap
+        s.pv.power_w = 0.0;        // no solar in the forecast
+        for planner in ["greedy", "dp"] {
+            let plan = preview_plan_with_inputs(&c, &s, planner, None, None, &PlannerContext::default())
+                .unwrap_or_else(|| panic!("{planner}: no plan"));
+            let charge: f64 = plan
+                .slots
+                .iter()
+                .filter(|x| matches!(x.intent, crate::optimizer::Intent::Charge | crate::optimizer::Intent::SelfUse))
+                .map(|x| x.power_w.max(0.0) * 0.25)
+                .sum();
+            assert!(charge > 100.0, "{planner}: only {charge:.0} Wh planned to charge; slots={:?}", plan.slots.iter().map(|x| (x.price, x.intent)).take(40).collect::<Vec<_>>());
+            // And charging is not swallowed by the sleep pass: the plan must
+            // contain a charge slot, not only idle/hold/sleep (what a user
+            // reads as "it never charges, it only sleeps").
+            let kinds: Vec<&str> = plan.slots.iter().map(|x| match x.intent {
+                crate::optimizer::Intent::Charge => "charge",
+                crate::optimizer::Intent::SelfUse => "selfuse",
+                crate::optimizer::Intent::Discharge => "discharge",
+                crate::optimizer::Intent::Hold => "hold",
+                crate::optimizer::Intent::Sleep => "sleep",
+                crate::optimizer::Intent::Idle => "idle",
+            }).collect();
+            assert!(
+                kinds.iter().any(|k| *k == "charge" || *k == "selfuse"),
+                "{planner}: plan has no charge slot at all ({:?})",
+                kinds.iter().take(96).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn preview_returns_a_plan_for_greedy_and_dp() {
         // The Plan-page preview must produce a plan for both models without

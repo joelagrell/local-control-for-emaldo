@@ -4,6 +4,20 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **The page reload on "Apply policy" was the bridge UI, not the driver.**
+  The box ran the *bridge* role (it serves :4443 too) whose config API has an
+  allowlist; the driver policy keys were rejected and the page-level
+  role/model sync stayed stale, and some bridge replies end with a page
+  reload. The bridge now accepts the driver policy keys (`driver.policy.*`)
+  and the UI's bridge-role Apply saves into that driver table in one request,
+  with any rejected keys shown in the message instead of failing silently.
+  If a reload still happens, :443 (the bridge API) is the process serving the
+  page — that is the bridge role, not a driver fault.
+- **Config saves are serialized.** `Store::save` was a read-modify-write
+  without a lock: Apply (set_mode -> dp) and the charge-limit save in the same
+  click could interleave, and the later write landed with the old planner.
+  A save lock now holds for the whole read-merge-write.
+
 - **The Plan page now shows both SOC limits.** "Reserve" and "Absolute min
   SOC" sit side by side, so the hard defended floor is editable there too
   (it used to be Settings-only, which is why only the 20% showed up).

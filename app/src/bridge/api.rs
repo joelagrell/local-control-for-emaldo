@@ -66,7 +66,7 @@ enum Answer {
     Raw(Vec<u8>),
 }
 
-impl Handler for Api {
+    impl Handler for Api {
     fn handle(&self, req: &Req) -> Resp {
         let path = req.path.clone();
         self.bridge.hit(&path);

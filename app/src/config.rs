@@ -1013,6 +1013,13 @@ impl Default for HardwareConfig {
 pub struct Store {
     inner: RwLock<Config>,
     path: PathBuf,
+    /// Serializes save() end to end (read-modify-write). Web handlers,
+    /// MQTT/HA commands and the policy engine all save; without this lock two
+    /// concurrent "read current, change one field, write" sequences can
+    /// interleave and the later write silently undoes the earlier change
+    /// (e.g. Apply policy sets dp, then an earlier in-flight charge-limit save
+    /// lands with the old "greedy").
+    save_lock: std::sync::Mutex<()>,
 }
 
 /// The shared document: one JSON object, `driver` holding this struct. The
@@ -1492,6 +1499,7 @@ impl Store {
         Ok(Arc::new(Store {
             inner: RwLock::new(cfg),
             path: path.to_path_buf(),
+            save_lock: std::sync::Mutex::new(()),
         }))
     }
 
@@ -1514,6 +1522,7 @@ impl Store {
     /// the same document are preserved verbatim; our struct goes under
     /// `driver`.
     pub fn save(&self, cfg: &Config) -> Result<(), String> {
+        let _serial = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = self.path.parent() {
             let _ = fs::create_dir_all(dir);
         }

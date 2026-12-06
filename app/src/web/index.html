@@ -119,6 +119,8 @@
 .slots { display:grid; grid-template-columns:repeat(8,1fr); gap:6px 4px; margin:8px 0; }
 .slots select { width:100%; font-size:11px; padding:2px; }
 label { display:block; margin:8px 0 2px; color:var(--mut); font-size:12px; }
+  label.cb { display:flex; align-items:center; gap:6px; margin:8px 0 2px; }
+  label.cb input[type=checkbox] { width:auto; margin:0; padding:0; }
 /* Tables inside a grid card must fit the card, not the viewport: a fixed
    100%-wide table overflowed the 1/3 column and pushed into its neighbour. */
 .card table { width:100%; border-collapse:collapse; table-layout:fixed; }
@@ -324,7 +326,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div><label>Charge limit (W)</label><input id="p_charge" type="number" value="0"></div>
       <div><label>Discharge limit (W)</label><input id="p_discharge" type="number" value="0"></div>
       <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
-      <div><label>Absolute min SOC (%, always defended)</label><input id="p_absmin" type="number" value="10"></div>
+      <div><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
     </div>
     <div class="muted small" id="p_mode_explain">
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
@@ -332,10 +334,8 @@ body:not(.adv) [data-adv] { display:none !important; }
       <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
       <p><b>Reserve</b> is the SOC the battery never discharges below; <b>absolute min</b> is a hard floor: at or below it the battery is held and the house is bought from the grid, so the reserve above it can be planned with. The planner's own floor is the reserve, or the absolute min minus the margin set in Settings (advanced).</p>
     </div>
-    <div class="row">
-      <div><label><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
-        <span class="muted small">— off by default; the battery only powers the home unless this is ticked.</span></div>
-    </div>
+    <label class="cb"><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
+    <div class="muted small" style="margin:0 0 4px">Off by default; the battery only powers the home unless this is ticked.</div>
     <p>
       <button id="apply-policy" class="primary">Apply policy</button>
       <button id="undo-change">Undo my last change</button>

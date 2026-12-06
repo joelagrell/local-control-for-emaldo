@@ -1260,16 +1260,39 @@ function applyPolicy() {
   // The current choice, so the apply message is right even when the planner
   // was already saved (set_mode below carries it for the driver role).
   const appLabel = planner === "dp" ? "full optimal plan" : "quick plan";
-  if (mode === "optimize") {
+  // Driver role: save only the planner through the config (the set_mode
+  // command below carries the mode+planner together). Bridge role: the
+  // policy command saves both into the driver table.
+  if (mode === "optimize" && ROLE !== "bridge") {
     postSetting("/api/v1/config", { "policy.optimizer.planner": planner }, "p-msg",
       "applied — " + appLabel + " selected");
   }
   if (ROLE === "bridge") {
-    // The bridge engine reads its plan mode from config; the limits are the
-    // module's own settings, so they travel as the vendor settings command.
-    postSetting("/api/v1/config", { "policy.mode": mode, "policy.reserve_percent": p.reserve,
-      ...(p.absmin !== null ? { "policy.absolute_min_percent": p.absmin } : {}) }, "p-msg");
-    onPolicyApplied();
+    // The bridge role is the page server here, and on this box the *driver*
+    // owns the hardware policy (the vendor app is parked). Save the policy
+    // into the shared document so the reload and the running engine agree;
+    // the bridge's own policy.* keys are set as well so a vendor-mode box
+    // behaves the same.
+    planAppying = true;
+    const body = { "policy.mode": mode, "policy.reserve_percent": p.reserve };
+    if (mode === "optimize") {
+      body["policy.optimizer.planner"] = planner;
+      body["driver.policy.mode"] = mode;
+      body["driver.policy.optimizer.planner"] = planner;
+    } else {
+      body["driver.policy.mode"] = mode;
+    }
+    body["driver.policy.reserve_percent"] = p.reserve;
+    if (p.absmin !== null) body["driver.policy.absolute_min_percent"] = p.absmin;
+    call("/api/v1/config", body).then((r) => {
+      const j = r.j || {};
+      planAppying = false;
+      const rej = (j.rejected || []).length ? " (not applied: " + j.rejected.join(", ") + ")" : "";
+      msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) + rej
+                       : "failed: " + (j.error || r.status), r.ok && !rej ? "" : "warn");
+      onPolicyApplied();
+      if (r.ok) setTimeout(() => { planInited = false; loadStatus(); }, 800);
+    });
     return;
   }
   // A selection is in flight: a status tick must not snap the selector back to

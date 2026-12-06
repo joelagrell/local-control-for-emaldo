@@ -657,6 +657,14 @@ impl Ui {
             "policy.charge_limit_w",
             "policy.discharge_limit_w",
             "control.writes_enabled",
+            // The driver's policy (the one the Plan page edits). Saved in the
+            // same document under `driver`, whoever serves the UI.
+            "driver.policy.mode",
+            "driver.policy.reserve_percent",
+            "driver.policy.absolute_min_percent",
+            "driver.policy.charge_limit_w",
+            "driver.policy.discharge_limit_w",
+            "driver.policy.optimizer.planner",
         ];
         let mut changed: Vec<String> = Vec::new();
         let mut rejected: Vec<String> = Vec::new();
