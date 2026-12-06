@@ -4,6 +4,17 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **The Plan selector opens on the applied plan.** Entering the page (or
+  reloading it) now preselects Auto/Quick/Optimal from the plan the engine is
+  actually running (the status' `policy.planner`, authoritative), instead of
+  trusting a cached settings copy. It also re-syncs if the plan changes from
+  elsewhere, and an Apply keeps showing the chosen model instead of drawing the
+  old one's preview until the next tick.
+- **The "Allow selling battery energy to the grid" box keeps a click.** A
+  background settings refresh could land after a click and redraw the box from
+  the older saved value; it now only follows genuine changes from the server.
+  (Checked against the live box: the click's save does reach the config.)
+
 - **Driver is the default role; the bridge is opt-in.** An `<role>` was being
   recalled from whatever unit happened to be *running* at deploy time. After a
   bridge session (EV capture) was stopped but left enabled, `stop lce; start

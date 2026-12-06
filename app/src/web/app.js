@@ -566,23 +566,53 @@ function renderPolicy(o, bridgeSnap) {
   // drawn by refreshPlanView(), which honours the selection (applied plan or
   // preview for a model that has not been applied yet).
   fillModeSelect();
-  // First render: reflect the applied mode/model in the selector.
-  if (!planInited && pol.mode && !planAppying) {
-    planInited = true;
-    fillModeSelect(pol.mode === "optimize" ? "optimize:" + appliedPlanner() : pol.mode);
+  // The selector follows whatever plan the engine is actually on. Normally it
+  // is already there; after a page (re)load or an Apply it is re-synced, and if
+  // the plan changed from elsewhere (MQTT/HA, another tab) the selector moves
+  // too instead of showing a stale model. It never overrides a selection the
+  // user is in the middle of making.
+  const psel = $("p_mode");
+  if (psel && psel.dataset.applied !== appliedPlanOption() && !planAppying) {
+    preselectPlan();
   }
   refreshPlanView();
   const links = $("c_links");
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
 let planInited = false;
+// Sending-to-grid checkbox state last filled from the saved config; used to
+// stop a stale loadConfig() from undoing a click the user just made.
+let sellFromCfg = null;
 // True from Apply until the save lands: the selector keeps the user's choice
 // (declared up here so renderPolicy can read it).
 let planAppying = false;
 
-// The planner saved in config (used to label the currently-applied plan).
+// The planner the engine is running. The status carries it straight from the
+// config each policy tick, so it is authoritative even before (or without) the
+// settings document being loaded. Falls back to the config copy.
 function appliedPlanner() {
+  const fromStatus = snap && snap.policy && snap.policy.planner;
+  if (fromStatus) return fromStatus;
   return (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner) || "greedy";
+}
+
+// The selector value for the plan the engine is on ("auto", "optimize:greedy",
+// "optimize:dp", or a manual mode).
+function appliedPlanOption() {
+  const mode = (snap && snap.policy && snap.policy.mode) || (CFG && CFG.policy && CFG.policy.mode) || "auto";
+  return mode === "optimize" ? "optimize:" + appliedPlanner() : mode;
+}
+
+// Point the Plan selector at the applied plan and remember what it shows, so
+// later status ticks only re-sync when the applied plan changes (or the user
+// asked for a re-sync after applying something).
+function preselectPlan() {
+  const sel = $("p_mode");
+  if (!sel) return;
+  const want = appliedPlanOption();
+  fillModeSelect(want);
+  sel.dataset.applied = want;
+  planInited = true;
 }
 
 // Draw the plan for the option currently chosen in the Plan selector: the
@@ -635,12 +665,19 @@ async function refreshPlanView() {
   }
 }
 
-// After the user applies a policy, the applied plan is what the selector now
-// matches; drop the preview cache so the live plan is drawn again.
+// After the user applies a policy the engine picks it up on its next tick. The
+// selector should keep showing the plan the user chose, and the graph should
+// not keep showing the preview of the other model in the meantime: point both
+// at the chosen plan, and let the next status tick confirm it.
 function onPolicyApplied() {
   previewPlan = null;
   previewPlanner = "";
   planInited = false;
+  const sel = $("p_mode");
+  if (sel) {
+    const v = sel.value;
+    sel.dataset.applied = planOptMode(v) === "optimize" ? "optimize:" + planOptPlanner(v) : v;
+  }
 }
 
 function planLabel(planner) {
@@ -1031,8 +1068,14 @@ async function loadConfig() {
   $("cfg_planner").value = op.planner || "greedy";
   $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
   $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
-  $("cfg_sell_from_battery").checked = !!op.sell_from_battery;
-  if ($("p_sell_from_battery")) $("p_sell_from_battery").checked = !!op.sell_from_battery;
+  const sellSaved = !!op.sell_from_battery;
+  $("cfg_sell_from_battery").checked = sellSaved;
+  // A background config refresh must not undo a click on the Plan page that
+  // has not been reflected here yet; only follow genuine changes.
+  if ($("p_sell_from_battery") && (sellFromCfg === null || sellFromCfg !== sellSaved)) {
+    $("p_sell_from_battery").checked = sellSaved;
+  }
+  sellFromCfg = sellSaved;
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
   $("cfg_can").value = String(!!hw.can_listen);
@@ -1363,6 +1406,7 @@ if ($("p_mode")) $("p_mode").addEventListener("change", () => { refreshPlanView(
 if ($("p_sell_from_battery")) $("p_sell_from_battery").addEventListener("change", async () => {
   const on = $("p_sell_from_battery").checked;
   if ($("cfg_sell_from_battery")) $("cfg_sell_from_battery").checked = on;
+  sellFromCfg = on;
   await call("/api/v1/config", { "policy.optimizer.sell_from_battery": on });
   if (CFG && CFG.policy && CFG.policy.optimizer) CFG.policy.optimizer.sell_from_battery = on;
   previewPlan = null;
