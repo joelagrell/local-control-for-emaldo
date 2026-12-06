@@ -178,6 +178,7 @@ example:
         "wear_eur_per_kwh": 0,           // throughput cost so DP does not cycle for pennies
         "ev_no_discharge": true,         // don't discharge the battery into the car
         "sell_from_battery": false,      // simplest battery→grid sale on/off
+        "pv_routing": false,             // a 0 W self-use slot exports PV (untested on PV hardware)
         "tariff": {
           "enabled": false,              // off: import == export == spot
           "preset": "custom",            // dk | se | fi | custom (seeds defaults only)

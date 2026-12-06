@@ -399,6 +399,14 @@ pub struct OptimizerConfig {
     /// Off by default: discharge serves the house only.
     #[serde(default)]
     pub sell_from_battery: bool,
+    /// Let the plan decide where PV surplus goes. On: a self-use slot the
+    /// planner leaves at 0 W exports the surplus, so the pack can fill from
+    /// the cheapest PV hours of the day instead of the first ones. Off: a
+    /// self-use slot always stores the measured surplus. Off by default until
+    /// confirmed on a unit with PV: what the inverters do with PV at a 0 W
+    /// setpoint has not been measured.
+    #[serde(default)]
+    pub pv_routing: bool,
     /// Wear cost per kWh of battery throughput (EUR/kWh), so the DP planner
     /// does not cycle the pack for amounts too small to beat degradation.
     /// 0 = ignore wear.
@@ -426,6 +434,7 @@ impl Default for OptimizerConfig {
             tariff: crate::tariff::TariffConfig::default(),
             ev_no_discharge: true,
             sell_from_battery: false,
+            pv_routing: false,
             wear_eur_per_kwh: 0.0,
         }
     }

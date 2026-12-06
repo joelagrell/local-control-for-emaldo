@@ -661,14 +661,55 @@ fn current_action(
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let mut w = match cur {
-        Some(s) => s.power_w as i32,
-        None => plan.now_power_w,
+    let (w, intent) = match cur {
+        Some(s) => (s.power_w as i32, s.intent),
+        None => (plan.now_power_w, plan.now_intent),
     };
+    let mut w = follow_house(intent, w, policy, st);
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
     (w, plan.reason.clone())
+}
+
+/// Execute the current slot against what the house does now, not only the
+/// forecast the plan was built on (house = grid.net_w - battery.power_w, as
+/// in the `selfuse` override):
+///   * Discharge with selling off: cover the house, up to the discharge
+///     limit. A fixed setpoint exports when the house draws less than
+///     forecast, which `sell_from_battery = false` forbids, and imports when
+///     it draws more. Not capped at the planned power: capping delivers
+///     min(actual, forecast), less than the plan on a spiky load, and the
+///     next replan sees the real SOC anyway.
+///   * SelfUse: store the measured PV surplus, at least the planned power (a
+///     plan may also charge from the grid in a sunny slot), up to the charge
+///     limit and below `max_soc_percent`. Never discharges. With
+///     `pv_routing` on, a SelfUse slot planned at 0 W is a planned PV export
+///     and keeps 0 W.
+/// Other intents keep the planned setpoint.
+fn follow_house(
+    intent: crate::optimizer::Intent,
+    w: i32,
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> i32 {
+    use crate::optimizer::Intent;
+    let house = st.grid.net_w - st.battery.power_w;
+    match intent {
+        Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
+            -((house.max(0.0).round() as i32).min(policy.discharge_limit_w.max(0)))
+        }
+        Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
+        Intent::SelfUse => {
+            let planned = w.max(0);
+            if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
+                return planned;
+            }
+            let surplus = (-house).max(0.0).round() as i32;
+            planned.max(surplus).min(policy.charge_limit_w.max(planned))
+        }
+        _ => w,
+    }
 }
 
 /// Run the cost-aware optimizer and return (setpoint W, reason, plan).
@@ -1276,6 +1317,80 @@ mod tests {
         let mut s2 = state_with_soc(50.0);
         s2.grid.net_w = 800.0;
         assert_eq!(compute_setpoint(&c, &s2).0, 0);
+    }
+
+    #[test]
+    fn follow_house_discharge_covers_the_house_only() {
+        use crate::optimizer::Intent;
+        let c = cfg_with("optimize"); // selling off by default
+        let mut s = state_with_soc(60.0);
+        // Planned -1200 W, the house draws 400 W (battery idle): cover 400.
+        s.grid.net_w = 400.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        // Already discharging 400 W, grid at 0: stays at -400 (no feedback).
+        s.grid.net_w = 0.0;
+        s.battery.power_w = -400.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        // The house draws more than planned: covered, up to the limit (1500).
+        s.grid.net_w = 1400.0;
+        s.battery.power_w = 0.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1400);
+        s.grid.net_w = 2500.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1500);
+        // PV covers the house: nothing to discharge.
+        s.grid.net_w = -300.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), 0);
+        // Selling on: the planned setpoint stands.
+        let mut sell = cfg_with("optimize");
+        sell.optimizer.sell_from_battery = true;
+        s.grid.net_w = 400.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &sell, &s), -1200);
+    }
+
+    #[test]
+    fn follow_house_selfuse_stores_the_measured_surplus() {
+        use crate::optimizer::Intent;
+        let c = cfg_with("optimize"); // charge limit 2000
+        let mut s = state_with_soc(60.0);
+        // Exporting 900 W with the battery idle: store it, even at 0 W planned.
+        s.grid.net_w = -900.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        // Already storing 900 W, grid at 0: stays (no feedback).
+        s.grid.net_w = 0.0;
+        s.battery.power_w = 900.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        // Less sun than a planned grid+PV charge: keep the planned power.
+        assert_eq!(follow_house(Intent::SelfUse, 1500, &c, &s), 1500);
+        // More sun than the charge limit: capped.
+        s.grid.net_w = -3000.0;
+        s.battery.power_w = 0.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 2000);
+        // Importing: SelfUse never discharges.
+        s.grid.net_w = 700.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        // At the SOC cap: only what was planned.
+        let mut full = state_with_soc(c.optimizer.max_soc_percent);
+        full.grid.net_w = -900.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &full), 0);
+        // Other intents are untouched.
+        assert_eq!(follow_house(Intent::Charge, 2000, &c, &s), 2000);
+        assert_eq!(follow_house(Intent::Idle, 0, &c, &s), 0);
+    }
+
+    #[test]
+    fn follow_house_pv_routing_exports_where_the_plan_stores_nothing() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.optimizer.pv_routing = true;
+        let mut s = state_with_soc(60.0);
+        s.grid.net_w = -900.0;
+        // Planned 0 W: the plan keeps the room for later PV; export now.
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        // Planned to store: follow the measured surplus as before.
+        assert_eq!(follow_house(Intent::SelfUse, 500, &c, &s), 900);
+        // Discharge still covers the house.
+        s.grid.net_w = 400.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
     }
 
     #[test]
