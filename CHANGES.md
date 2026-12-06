@@ -4,6 +4,22 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **Driver is the default role; the bridge is opt-in.** An `<role>` was being
+  recalled from whatever unit happened to be *running* at deploy time. After a
+  bridge session (EV capture) was stopped but left enabled, `stop lce; start
+  lce-driver` flipped config to bridge and a later deploy brought the bridge
+  back as the running role — which is also why "Apply policy" hit the bridge's
+  (allowlisted) config API. `install.sh` now enables exactly the role it just
+  started, and only treats a *running* bridge as the wanted one; a fresh
+  deploy with neither running goes driver. On this box: `lce` is disabled,
+  `lce-driver` enabled.
+- **One floor formula for both planners.** Quick (greedy) and Optimal (DP) now
+  share `optimizer::planner_floor_percent`: floor = max(reserve, absolute_min
+  − margin), the absolute minimum passed as the reserve; a positive margin
+  plans further up and a negative one is ignored (the defense line wins).
+  Previously DP used `reserve + margin` and could sit 5% below the defense
+  line with a negative margin.
+
 - **The page reload on "Apply policy" was the bridge UI, not the driver.**
   The box ran the *bridge* role (it serves :4443 too) whose config API has an
   allowlist; the driver policy keys were rejected and the page-level

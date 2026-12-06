@@ -90,11 +90,21 @@ fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
 
 /// Build the DP-optimal plan. Returns `None` when the input is unusable, so
 /// the caller can fall back to the greedy planner.
+/// Test hook: the floor formula `plan()` uses, so a test can assert both
+/// planners agree.
+#[cfg(test)]
+pub fn plan_floor_for_test(reserve: f64, margin: f64) -> f64 {
+    crate::optimizer::planner_floor_percent(reserve, margin)
+}
+
 pub fn plan(inp: &Inputs) -> Option<Plan> {
     // `round_trip_eff` is the whole cycle; each leg (grid -> pack, pack ->
     // house) loses its square root, as in the greedy planner's `cheapest/eta`.
     let eta = inp.round_trip_eff.clamp(0.5, 1.0).sqrt();
-    let floor = (inp.reserve_percent + inp.reserve_margin_percent).clamp(0.0, 100.0);
+    // Same floor as the greedy planner (the host passes the absolute minimum
+    // in reserve_percent before a guest planner sees it).
+    let floor =
+        crate::optimizer::planner_floor_percent(inp.reserve_percent, inp.reserve_margin_percent);
     let cap = inp.max_soc_percent.clamp(floor, 100.0);
     let cap_wh = if inp.capacity_wh > 0.0 { inp.capacity_wh } else { return None };
     let slot_h = inp.slot_secs as f64 / 3600.0;

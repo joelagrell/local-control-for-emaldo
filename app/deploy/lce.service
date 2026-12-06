@@ -8,6 +8,8 @@ Before=monitor.service
 
 [Service]
 Type=simple
+# The driver role owns the hardware on this box; the bridge is opt-in (EV
+# capture) and must not be started by a routine driver redeploy.
 ExecStart=/root/emaldo-local/lce run --config /root/emaldo-local/config.json
 Restart=on-failure
 RestartSec=5

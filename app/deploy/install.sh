@@ -11,8 +11,11 @@
 #
 # Role handling: an update restarts whichever role was running (bridge or
 # driver); a fresh install defaults to the DRIVER role (direct hardware
-# control, no vendor app). The two units Conflict= with each other, so
-# exactly one is enabled at a time.
+# control, no vendor app). The two units do not Conflict= (a role switch goes
+# through /api/v1/role, which stops one and starts the other), so this script
+# explicitly enables exactly one after an update: the one that is running, or
+# the driver when neither is (a stopped bridge was left over from a test, not
+# a request for the bridge role — on this box the bridge is opt-in, EV only).
 set -eu
 
 BIN=/root/emaldo-local/lce
@@ -54,6 +57,10 @@ mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/bac
 # (pre-0.6.0: emaldo-local[-driver].service) count too, so an upgrade keeps
 # the running role.
 ROLE=driver
+# Default is the driver (it owns the hardware). The bridge is opt-in on this
+# unit — enabled explicitly for the EV capture — and only a *running* bridge is
+# treated as "the role the operator wants"; an enabled-but-inactive one (e.g.
+# after "systemctl stop lce") must not come back as a bridge write.
 if systemctl is-active --quiet lce.service || systemctl is-active --quiet emaldo-local.service; then
     ROLE=bridge
 fi

@@ -155,9 +155,22 @@ fn pv_at(pv: &[(i64, f64)], t: i64) -> f64 {
 /// will even deliver — keeping it would only block the hold/sleep passes.
 const MIN_CHARGE_W: f64 = 100.0;
 
+/// The planning floor both planners use: the reserve, or the absolute minimum
+/// minus the configured gap, whichever is higher. The host hands each planner
+/// that absolute minimum as `reserve` (the driver's `floor_percent` is
+/// `max(reserve, absolute_min − margin)`, and an external planner's contract
+/// only carries one floor), so this is `reserve − max(0, margin)` — one
+/// formula for all of them, but only with a *positive* margin. A margin of 0
+/// leaves the floor at the reserve (no plan may cross the defense line). A
+/// negative margin was historically used to plan 5% *into* the defense band;
+/// it is no longer honoured — the defense wins.
+pub fn planner_floor_percent(reserve: f64, margin: f64) -> f64 {
+    (reserve - margin.max(0.0)).clamp(0.0, 100.0)
+}
+
 pub fn plan(inp: &Inputs) -> Plan {
     let eta = inp.round_trip_eff.clamp(0.5, 1.0);
-    let floor = (inp.reserve_percent + inp.reserve_margin_percent).clamp(0.0, 100.0);
+    let floor = planner_floor_percent(inp.reserve_percent, inp.reserve_margin_percent);
     let cap = inp.max_soc_percent.clamp(floor, 100.0);
     let cap_wh = if inp.capacity_wh > 0.0 { inp.capacity_wh } else { 1.0 };
     let slot_h = inp.slot_secs as f64 / 3600.0;
@@ -557,8 +570,10 @@ mod tests {
             load_w: 500.0,
             soc: 50.0,
             capacity_wh: 15000.0,
-            reserve_percent: 10.0,
-            reserve_margin_percent: 2.0,
+            // The host passes the absolute minimum as `reserve` and the gap as
+            // the margin: 10 + 2 was the old "reserve + margin" floor (12%).
+            reserve_percent: 12.0,
+            reserve_margin_percent: 0.0,
             max_soc_percent: 100.0,
             charge_limit_w: 3000.0,
             discharge_limit_w: 3000.0,
@@ -849,6 +864,22 @@ mod tests {
                 wh * 100.0 / capacity_wh
             })
             .collect()
+    }
+
+    #[test]
+    fn greedy_and_dp_share_the_planning_floor() {
+        // The two planners must agree on the floor for every margin sign;
+        // floor = max(reserve, absolute_min − margin) with the absolute
+        // minimum passed in `reserve` (a positive margin plans further up,
+        // a negative one cannot plan below the defense line).
+        for r in [0.0, 10.0, 15.0, 25.0] {
+            for m in [0.0, 3.0, 5.0, -5.0] {
+                let f = planner_floor_percent(r, m);
+                let want = (r - m.max(0.0)).clamp(0.0, 100.0);
+                assert!((f - want).abs() < 1e-9, "r={r} m={m} -> {f}");
+                assert_eq!(f, crate::dp::plan_floor_for_test(r, m));
+            }
+        }
     }
 
     #[test]
