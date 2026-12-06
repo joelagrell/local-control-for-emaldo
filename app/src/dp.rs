@@ -248,21 +248,28 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             // not worth it. Charging from surplus PV is still allowed above.
             if !ev[k] {
                 let avail_out = (e_base - floor_wh).max(0.0) * eta;
-                let mut step_out = (inp.discharge_limit_w * slot_h).min(avail_out);
-                // With selling off, a discharge may only serve the house, so
-                // cap it at the house demand.
-                if !inp.sell_from_battery {
-                    step_out = step_out.min(house_w * slot_h);
+                let full_out = (inp.discharge_limit_w * slot_h).min(avail_out);
+                // A discharge sized to the house is always an option. With
+                // selling on, full power (the rest exported) is a second one;
+                // without the first, selling forced every discharge to full
+                // power, so the plan sold the pack instead of covering an
+                // evening at a higher import price.
+                let house_out = full_out.min(house_w * slot_h);
+                let mut outs = [house_out, house_out];
+                if inp.sell_from_battery {
+                    outs[1] = full_out;
                 }
-                // Round the target state up, not to the nearest band: the
-                // energy delivered then never exceeds `step_out`, so a
-                // house-only discharge is never mistaken for an export. The
-                // setpoint is what the state change delivers.
-                let tgt = (e_base - step_out / eta).max(floor_wh);
-                let jt = (((tgt - floor_wh) / band).ceil().clamp(0.0, steps as f64)) as usize;
-                if energy_of(jt) < e_base - 0.5 {
-                    let out_wh = (e_base - energy_of(jt)) * eta;
-                    consider(jt, -out_wh / slot_h);
+                for step_out in outs {
+                    // Round the target state up, not to the nearest band: the
+                    // energy delivered then never exceeds `step_out`, so a
+                    // house-only discharge is never mistaken for an export.
+                    // The setpoint is what the state change delivers.
+                    let tgt = (e_base - step_out / eta).max(floor_wh);
+                    let jt = (((tgt - floor_wh) / band).ceil().clamp(0.0, steps as f64)) as usize;
+                    if energy_of(jt) < e_base - 0.5 {
+                        let out_wh = (e_base - energy_of(jt)) * eta;
+                        consider(jt, -out_wh / slot_h);
+                    }
                 }
             }
             value_cur[j] = best;
@@ -428,6 +435,31 @@ mod tests {
         let max_charge = p.slots.iter().filter(|s| s.intent == Intent::Charge).map(|s| s.price).fold(0.0, f64::max);
         let min_disch = p.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| s.price).fold(f64::MAX, f64::min);
         assert!(max_charge < min_disch, "charge {max_charge} disc {min_disch}");
+    }
+
+    #[test]
+    fn dpp_selling_still_covers_the_house() {
+        // Selling on, a full pack, a 2.5 kW house. Export pays 0.20 for one
+        // hour, then the evening imports at 0.40 with export at 0.10. Covering
+        // the evening beats selling, so every discharge stays at the house
+        // load. Before, selling left full power as the only discharge, and the
+        // plan sold the pack in the first hour.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let (imp, exp) = if i < 4 { (0.30, 0.20) } else if i < 24 { (0.40, 0.10) } else { (0.10, 0.05) };
+                (now + i * 900, imp, exp)
+            })
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.sell_from_battery = true;
+        i.soc = 90.0;
+        i.load_w = 2500.0;
+        i.discharge_limit_w = 10000.0;
+        let p = plan(&i).expect("plan");
+        let dis: Vec<f64> = p.slots.iter().filter(|s| s.power_w < -1.0).map(|s| -s.power_w).collect();
+        assert!(dis.iter().all(|&w| w <= 2501.0), "a discharge exports: {dis:?}");
+        assert!(dis.len() >= 15, "the evening is not covered: {dis:?}");
     }
 
     #[test]
