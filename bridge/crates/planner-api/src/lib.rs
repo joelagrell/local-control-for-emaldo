@@ -26,9 +26,12 @@ pub enum Intent {
     Idle,
     Charge,
     Discharge,
-    /// Charge from surplus PV rather than from the grid. With
-    /// `PlannerInput::pv_routing` on, a SelfUse slot at 0 W is a planned PV
-    /// export: the host keeps 0 W and the surplus goes to the grid.
+    /// Charge from surplus PV only. `power_w` is the store planned from the
+    /// forecast; the host stores the measured surplus, up to the charge
+    /// limit, and never imports to reach `power_w`. A planned grid top-up is
+    /// a `Charge`. With `PlannerInput::pv_routing` on, a SelfUse slot at 0 W
+    /// is a planned PV export: the host keeps 0 W and the surplus goes to
+    /// the grid.
     SelfUse,
     /// Buy the housekeeping bleed from the grid (net battery ~0) instead of
     /// letting the pack drain and replacing it later at round-trip loss.

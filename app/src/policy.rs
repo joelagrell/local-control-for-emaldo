@@ -748,9 +748,10 @@ fn current_action(
 ///     it draws more. Not capped at the planned power: capping delivers
 ///     min(actual, forecast), less than the plan on a spiky load, and the
 ///     next replan sees the real SOC anyway.
-///   * SelfUse: store the measured PV surplus, at least the planned power (a
-///     plan may also charge from the grid in a sunny slot), up to the charge
-///     limit and below `max_soc_percent`. Never discharges. With
+///   * SelfUse: store the measured PV surplus, up to the charge limit and
+///     below `max_soc_percent`. Never discharges and never imports: when the
+///     sun falls short of the forecast, the slot stores less than planned
+///     rather than buying the rest (a planned grid top-up is a Charge). With
 ///     `pv_routing` on, a SelfUse slot planned at 0 W is a planned PV export
 ///     and keeps 0 W.
 /// Other intents keep the planned setpoint.
@@ -769,12 +770,11 @@ fn follow_house(
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
         Intent::SelfUse => {
-            let planned = w.max(0);
             if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
-                return planned;
+                return 0;
             }
             let surplus = (-house).max(0.0).round() as i32;
-            planned.max(surplus).min(policy.charge_limit_w.max(planned))
+            surplus.min(policy.charge_limit_w.max(0))
         }
         _ => w,
     }
@@ -1530,8 +1530,8 @@ mod tests {
         s.grid.net_w = 0.0;
         s.battery.power_w = 900.0;
         assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
-        // Less sun than a planned grid+PV charge: keep the planned power.
-        assert_eq!(follow_house(Intent::SelfUse, 1500, &c, &s), 1500);
+        // Less sun than planned: store what there is, never import the rest.
+        assert_eq!(follow_house(Intent::SelfUse, 1500, &c, &s), 900);
         // More sun than the charge limit: capped.
         s.grid.net_w = -3000.0;
         s.battery.power_w = 0.0;
@@ -1539,10 +1539,11 @@ mod tests {
         // Importing: SelfUse never discharges.
         s.grid.net_w = 700.0;
         assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
-        // At the SOC cap: only what was planned.
+        // At the SOC cap: nothing.
         let mut full = state_with_soc(c.optimizer.max_soc_percent);
         full.grid.net_w = -900.0;
         assert_eq!(follow_house(Intent::SelfUse, 0, &c, &full), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 800, &c, &full), 0);
         // Other intents are untouched.
         assert_eq!(follow_house(Intent::Charge, 2000, &c, &s), 2000);
         assert_eq!(follow_house(Intent::Idle, 0, &c, &s), 0);

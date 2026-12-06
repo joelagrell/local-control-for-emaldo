@@ -279,10 +279,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         let to = to as usize;
         let pv_k = pv[k];
         let load_k = load[k];
-        let surplus = pv_k > load_k;
         let intent = if forced[k] {
             Intent::Idle
-        } else if w > 1 && surplus {
+        } else if w > 1 && f64::from(w) <= pv_k - load_k + 1.0 {
+            // SelfUse is PV only. A charge that also takes grid power is a
+            // Charge: the host fills SelfUse from the measured surplus.
             Intent::SelfUse
         } else if w > 1 {
             Intent::Charge
@@ -685,6 +686,32 @@ mod tests {
         // Never more than the surplus, and no grid charging anywhere.
         assert!(p.slots.iter().all(|s| s.power_w <= 3000.0 + 1.0), "{}", p.reason);
         assert!(p.slots.iter().all(|s| s.intent != Intent::Charge), "grid charge: {}", p.reason);
+    }
+
+    #[test]
+    fn dpp_grid_top_up_in_a_sunny_slot_is_a_charge() {
+        // 500 W of surplus PV in slots priced 0.05, an evening at 0.60. The
+        // plan charges at the limit there, mostly from the grid: that is a
+        // Charge, not SelfUse.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| (now + i as i64 * 900, if (40..48).contains(&i) { 0.05 } else { 0.60 }, 0.01))
+            .collect();
+        let pv: Vec<(i64, f64)> = (0..96)
+            .map(|i| (now + i as i64 * 900, if (40..48).contains(&i) { 1000.0 } else { 0.0 }))
+            .collect();
+        let mut i = inp(now, &prices, &pv);
+        i.soc = 12.0;
+        let p = plan(&i).expect("plan");
+        let sunny: Vec<&PlanSlot> = p.slots.iter().filter(|s| s.pv_w > 0.0).collect();
+        assert!(sunny.iter().any(|s| s.power_w > 2000.0), "{}", p.reason);
+        for s in sunny {
+            if s.power_w > 500.0 + 1.0 {
+                assert_eq!(s.intent, Intent::Charge, "{s:?}");
+            } else if s.power_w > 1.0 {
+                assert_eq!(s.intent, Intent::SelfUse, "{s:?}");
+            }
+        }
     }
 
     #[test]
