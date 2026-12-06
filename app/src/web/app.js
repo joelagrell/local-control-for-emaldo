@@ -235,7 +235,7 @@ async function loadStatus() {
   // The page renders the plan controls/values from the config; make sure it is
   // loaded even if Settings was never opened (a reload otherwise applied from
   // an empty document, wiping fields to their defaults).
-  if (!CFG) loadConfig();
+  if (!CFG) loadConfig().then(() => { if (CFG) preselectPlan(); });
   if (!r.ok || !r.j) return;
   if (ROLE === "bridge") renderBridge(r.j);
   else { renderDriverState(r.j); }
@@ -547,7 +547,7 @@ function renderDriverState(st) {
 
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
-  $("c_mode").textContent = MODE_NAME[pol.mode] || pol.mode || "Auto";
+  $("c_mode").textContent = MODE_NAME[appliedMode()] || appliedMode() || "Auto";
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.
@@ -604,7 +604,7 @@ let planAppying = false;
 // settings document being loaded. Falls back to the config copy.
 function appliedPlanner() {
   const fromStatus = snap && snap.policy && snap.policy.planner;
-  if (fromStatus) return fromStatus;
+  if (fromStatus && PLAN_OPTIONS_BASIC.some(([v]) => v === "optimize:" + fromStatus)) return fromStatus;
   if (lastAppliedPlanner) return lastAppliedPlanner;
   return (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner) || "greedy";
 }
@@ -613,8 +613,10 @@ function appliedPlanner() {
 // the engine has not picked up yet, or a first render right after it before
 // the status confirms it — it must never show the previous mode in between).
 function appliedMode() {
+  // State::default() has an empty mode until the first policy tick; fall
+  // through to the config in that window instead of showing "Auto".
   const fromStatus = snap && snap.policy && snap.policy.mode;
-  if (fromStatus) return fromStatus;
+  if (fromStatus && (fromStatus === "auto" || MODES_ALL.includes(fromStatus))) return fromStatus;
   if (lastAppliedMode) return lastAppliedMode;
   return (CFG && CFG.policy && CFG.policy.mode) || "auto";
 }

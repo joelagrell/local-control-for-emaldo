@@ -19,6 +19,11 @@ Dated entries, newest first.
 - The page loads the config on open (it used to load only when Settings was
   visited, so a reload while the page was opened from a different tab could
   apply from an empty document and wipe fields to their defaults).
+- First-run/new installs: the Plan page preselects the plan only once the
+  config (user choices, e.g. the reserve) has been read, and a status taken
+  before the policy loop's first tick (empty mode/planner) falls back to the
+  config instead of rendering "Auto". A missing config file starts from the
+  built-in defaults as before.
 
 - **The Plan selector opens on the applied plan.** Entering the page (or
   reloading it) now preselects Auto/Quick/Optimal from the plan the engine is
