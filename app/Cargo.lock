@@ -540,14 +540,14 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "lce-planner-api"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lce-proto"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aes 0.8.4",
  "base64",
@@ -565,7 +565,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "local-control-for-emaldo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "lce-planner-api",
  "lce-proto",

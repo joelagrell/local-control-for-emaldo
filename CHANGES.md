@@ -2,7 +2,14 @@
 
 Dated entries, newest first.
 
-## Unreleased
+## v0.11.0 — 2026-12-06
+
+Plan-page and Apply reliability, the driver role as fault-proof default, one
+planning floor for both planners, the DP/PV-only planner improvements (#12/#14),
+a concrete Swedish tariff with no more VAT double-counting, and a wear-cost
+default.
+
+### Pricing
 
 - **Wear cost defaults to 0.04 EUR/kWh** (a ~13 kEUR 15 kWh bank over ~6,000
   full cycles ≈ 0.046/kWh, discounted to end-of-life capacity; 0 disables).
@@ -37,6 +44,8 @@ Dated entries, newest first.
   config instead of rendering "Auto". A missing config file starts from the
   built-in defaults as before.
 
+### Plan page
+
 - **The Plan selector opens on the applied plan.** Entering the page (or
   reloading it) now preselects Auto/Quick/Optimal from the plan the engine is
   actually running (the status' `policy.planner`, authoritative), instead of
@@ -47,6 +56,8 @@ Dated entries, newest first.
   background settings refresh could land after a click and redraw the box from
   the older saved value; it now only follows genuine changes from the server.
   (Checked against the live box: the click's save does reach the config.)
+
+### Roles and deploys
 
 - **Driver is the default role; the bridge is opt-in.** An `<role>` was being
   recalled from whatever unit happened to be *running* at deploy time. After a
@@ -64,6 +75,8 @@ Dated entries, newest first.
   Previously DP used `reserve + margin` and could sit 5% below the defense
   line with a negative margin.
 
+### Apply / config saves
+
 - **The page reload on "Apply policy" was the bridge UI, not the driver.**
   The box ran the *bridge* role (it serves :4443 too) whose config API has an
   allowlist; the driver policy keys were rejected and the page-level
@@ -77,6 +90,8 @@ Dated entries, newest first.
   without a lock: Apply (set_mode -> dp) and the charge-limit save in the same
   click could interleave, and the later write landed with the old planner.
   A save lock now holds for the whole read-merge-write.
+
+### Policy limits
 
 - **The Plan page now shows both SOC limits.** "Reserve" and "Absolute min
   SOC" sit side by side, so the hard defended floor is editable there too
