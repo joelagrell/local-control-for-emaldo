@@ -2,6 +2,18 @@
 
 Dated entries, newest first.
 
+## Unreleased
+
+- **Apply with Optimal no longer snaps back to Quick.** The web UI sent
+  `set_mode {mode:"optimize"}`, which leaves the saved planner untouched, so the
+  next status tick re-showed the still-saved Quick plan. `set_mode` now takes an
+  explicit `planner` (`greedy|dp`, `quick|optimal`), the UI sends it, and the
+  selector no longer re-syncs to the applied value while an apply is in flight.
+- **Config saves no longer stall behind MQTT.** The config-change hook restarts
+  the MQTT client inline, and its connect can block for seconds; the restart now
+  runs on its own thread, so a save (and the status tick behind it) returns at
+  once instead of waiting on a slow/unreachable broker.
+
 ## v0.10.0 — 2026-12-06
 
 Planner improvements from a year-long backtest, pluggable planning models, and

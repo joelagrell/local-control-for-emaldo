@@ -1058,7 +1058,11 @@ fn main() {
 
     // ---- MQTT bridge (re-created on config change) ----
     let mqtt_client: Arc<Mutex<Option<Arc<mqtt::Client>>>> = Arc::new(Mutex::new(None));
-    let start_mqtt = {
+    // The closure that (re)starts MQTT. A config change restarts it, and the
+    // web handlers call `start_mqtt` inline, so the wrapped version below runs
+    // it on its own thread: a slow broker (connect can block for seconds) must
+    // not stall the HTTP request or reorder a concurrent config save.
+    let start_mqtt_sync = {
         let store = store.clone();
         let telem = telem.clone();
         let mqtt_client = mqtt_client.clone();
@@ -1170,6 +1174,15 @@ fn main() {
             }
             *guard = Some(mc);
         }
+    };
+    let start_mqtt = {
+        let sync = Arc::new(start_mqtt_sync);
+        Arc::new(move || {
+            let sync = sync.clone();
+            let _ = std::thread::Builder::new()
+                .name("mqtt-restart".into())
+                .spawn(move || sync());
+        }) as Arc<dyn Fn() + Send + Sync + 'static>
     };
     start_mqtt();
 

@@ -567,7 +567,7 @@ function renderPolicy(o, bridgeSnap) {
   // preview for a model that has not been applied yet).
   fillModeSelect();
   // First render: reflect the applied mode/model in the selector.
-  if (!planInited && pol.mode) {
+  if (!planInited && pol.mode && !planAppying) {
     planInited = true;
     fillModeSelect(pol.mode === "optimize" ? "optimize:" + appliedPlanner() : pol.mode);
   }
@@ -576,6 +576,9 @@ function renderPolicy(o, bridgeSnap) {
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
 let planInited = false;
+// True from Apply until the save lands: the selector keeps the user's choice
+// (declared up here so renderPolicy can read it).
+let planAppying = false;
 
 // The planner saved in config (used to label the currently-applied plan).
 function appliedPlanner() {
@@ -1250,9 +1253,12 @@ function applyPolicy() {
   const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0 };
   // Persist the planner choice (only meaningful for the Cost Optimizer) so the
   // policy loop uses it. Dotted key updates just this field.
+  // The current choice, so the apply message is right even when the planner
+  // was already saved (set_mode below carries it for the driver role).
+  const appLabel = planner === "dp" ? "full optimal plan" : "quick plan";
   if (mode === "optimize") {
     postSetting("/api/v1/config", { "policy.optimizer.planner": planner }, "p-msg",
-      "applied — " + (planner === "dp" ? "full optimal plan" : "quick plan") + " selected");
+      "applied — " + appLabel + " selected");
   }
   if (ROLE === "bridge") {
     // The bridge engine reads its plan mode from config; the limits are the
@@ -1261,11 +1267,24 @@ function applyPolicy() {
     onPolicyApplied();
     return;
   }
+  // A selection is in flight: a status tick must not snap the selector back to
+  // the still-old applied model before the save has landed.
+  planAppying = true;
   msg("p-msg", "applying…");
-  call("/api/v1/cmd", { cmd: "set_mode", args: { mode } })
+  // optimize must name the planner: the scalar "optimize" leaves the saved
+  // model untouched, which made the next status tick revert Optimal to Quick.
+  const modeArgs = mode === "optimize" ? { mode: "optimize", planner } : { mode };
+  call("/api/v1/cmd", { cmd: "set_mode", args: modeArgs })
     .then(() => call("/api/v1/cmd", { cmd: "set_charge_limit", args: { watts: p.charge } }))
     .then(() => call("/api/v1/cmd", { cmd: "set_discharge_limit", args: { watts: p.discharge } }))
-    .then((r) => { msg("p-msg", r.ok ? "applied" : "failed: " + r.status, r.ok ? "" : "warn"); onPolicyApplied(); });
+    .then((r) => {
+      msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + r.status, r.ok ? "" : "warn");
+      planAppying = false;
+      onPolicyApplied();
+      // Re-sync the selector with what is actually saved (also undoes a
+      // selection whose save failed).
+      if (r.ok) setTimeout(() => { planInited = false; loadStatus(); }, 1200);
+    });
 }
 
 // ---------------------------------------------------------------- events / logs

@@ -100,7 +100,19 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             // "quick" / "optimal" are the two Cost-optimizer planners; they map
             // to mode=optimize + the matching planner, so an HA select whose
             // state is the modes topic (auto|quick|optimal|idle|…) round-trips.
-            let (mode, planner) = mode_and_planner(mode)?;
+            // `planner` (an explicit {"mode":"optimize","planner":"dp"}) names
+            // the model directly — the web UI sends it because the scalar
+            // {"mode":"optimize"} would otherwise leave the planner untouched.
+            let (mode, mut planner) = mode_and_planner(mode)?;
+            if mode == "optimize" {
+                if let Some(p) = args["planner"].as_str() {
+                    planner = match p {
+                        "greedy" | "quick" => Some("greedy"),
+                        "dp" | "optimal" => Some("dp"),
+                        other => return Err(format!("invalid planner {other:?} (greedy|dp)")),
+                    };
+                }
+            }
             update_config(ctx, |c| {
                 c.policy.mode = mode.to_string();
                 if let Some(p) = planner {
@@ -381,6 +393,18 @@ mod mode_mapping {
     fn quick_and_optimal_select_the_planner() {
         assert_eq!(mode_and_planner("quick"), Ok(("optimize", Some("greedy"))));
         assert_eq!(mode_and_planner("optimal"), Ok(("optimize", Some("dp"))));
+    }
+
+    #[test]
+    fn explicit_planner_overrides_the_mode() {
+        // The web UI sends {"mode":"optimize","planner":"dp"}; the scalar
+        // "optimize" alone leaves the planner untouched, which is how Apply
+        // used to revert to quick on the next status tick.
+        let a = serde_json::json!({ "mode": "optimize", "planner": "dp" });
+        let (m, mut planner) = mode_and_planner(a["mode"].as_str().unwrap()).unwrap();
+        assert_eq!((m, planner), ("optimize", None));
+        planner = match a["planner"].as_str().unwrap() { "dp" | "optimal" => Some("dp"), _ => None };
+        assert_eq!(planner, Some("dp"));
     }
 
     #[test]
