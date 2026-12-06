@@ -374,7 +374,12 @@ pub struct OptimizerConfig {
     pub min_spread_eur_kwh: f64,
     /// Energy efficiency of round-trip, 0..1 (warehouse of losses).
     pub round_trip_eff: f64,
-    /// Reserve safety margin added to `policy.reserve_percent`.
+    /// Gap (%) the optimizer keeps between its planning floor and the absolute
+    /// minimum: floor = max(reserve, absolute_min − margin). Keep it positive
+    /// so the planner stops *above* the defence line and the +bleed hold is
+    /// never entered in normal operation (e.g. absolute min 10 with a 5%
+    /// margin → plan down to 15%, hold only below 10%). A negative value plans
+    /// *into* the defence band (floor below the absolute min).
     pub reserve_margin_percent: f64,
     /// Upper SOC to charge toward (%). The raw per-pack BMS SOC stalls at
     /// ~99% (charge taper/balancing; the vendor masks this with a separate
@@ -445,7 +450,7 @@ impl Default for OptimizerConfig {
             capacity_wh: 0.0,
             min_spread_eur_kwh: 0.03,
             round_trip_eff: 0.90,
-            reserve_margin_percent: 3.0,
+            reserve_margin_percent: 0.0,
             max_soc_percent: 95.0,
             prefer_solar: true,
             self_consumption_w: 0.0,
@@ -525,10 +530,15 @@ fn default_mode() -> String {
     "auto".into()
 }
 fn default_reserve() -> f64 {
-    20.0
+    15.0
 }
+// Below this the battery is defended at +bleed in every mode. 10% leaves the
+// packs ~1.5 kWh above the BMS's own 5% cut-out (~4 h of the ~180 W
+// housekeeping bleed at this bank's ~15 kWh), so the defence has room to act
+// and the reserve above it can still be planned with — the old 20% default
+// equalled the reserve, which left the Cost optimizer no room at all.
 fn default_absolute_min() -> f64 {
-    20.0
+    10.0
 }
 fn default_marker_high() -> u8 {
     72

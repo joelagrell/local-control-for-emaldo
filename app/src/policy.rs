@@ -1364,27 +1364,30 @@ mod tests {
 
     #[test]
     fn absolute_min_defends_with_hold() {
-        let c = cfg_with("idle"); // absolute_min defaults to 20
+        let c = cfg_with("idle"); // absolute_min defaults to 10
         // Below the floor an idle setpoint becomes a hold at the measured bleed.
-        let (w, r) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, 0, "idle".into());
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 0, "idle".into());
         assert_eq!(w, 170);
         assert!(r.contains("absolute-min defence"), "{r}");
         // A discharge setpoint is raised too (clamp zeroes it, defence holds).
-        let (w, _) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, -1500, "discharge".into());
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, -1500, "discharge".into());
         assert_eq!(w, 170);
+        // Between absolute min (10) and the reserve (15) only the reserve
+        // applies: no defence hold.
+        assert_eq!(defend_absolute_min(&c, &state_with_battery(12.0), 170.0, 0, "idle".into()).0, 0);
         // Bleed not yet measured: conservative fallback.
-        assert_eq!(defend_absolute_min(&c, &state_with_battery(15.0), 0.0, 0, "idle".into()).0, 200);
+        assert_eq!(defend_absolute_min(&c, &state_with_battery(8.0), 0.0, 0, "idle".into()).0, 200);
         // Config override beats the EMA.
         let mut c2 = cfg_with("idle");
         c2.optimizer.self_consumption_w = 250.0;
-        assert_eq!(defend_absolute_min(&c2, &state_with_battery(15.0), 170.0, 0, "idle".into()).0, 250);
+        assert_eq!(defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0, 250);
     }
 
     #[test]
     fn absolute_min_leaves_charge_and_above_floor_alone() {
         let c = cfg_with("idle");
         // Charging setpoints pass through untouched.
-        let (w, r) = defend_absolute_min(&c, &state_with_battery(15.0), 170.0, 3000, "charge".into());
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 3000, "charge".into());
         assert_eq!((w, r.as_str()), (3000, "charge"));
         // Above the floor nothing changes.
         let (w, r) = defend_absolute_min(&c, &state_with_battery(50.0), 170.0, 0, "idle".into());
@@ -1401,11 +1404,11 @@ mod tests {
     #[test]
     fn discharge_floor_is_the_higher_of_reserve_and_absolute_min() {
         let mut c = cfg_with("discharge");
-        c.reserve_percent = 10.0; // absolute_min stays 20
+        c.reserve_percent = 5.0; // absolute_min stays 10 -> floor 10
+        assert_eq!(compute_setpoint(&c, &state_with_soc(8.0)).0, 0);
+        assert_eq!(compute_setpoint(&c, &state_with_soc(15.0)).0, -1500);
+        c.reserve_percent = 20.0; // reserve above absolute_min still wins
         assert_eq!(compute_setpoint(&c, &state_with_soc(15.0)).0, 0);
-        assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, -1500);
-        c.reserve_percent = 30.0; // reserve above absolute_min still wins
-        assert_eq!(compute_setpoint(&c, &state_with_soc(25.0)).0, 0);
     }
 
     #[test]
@@ -1744,14 +1747,16 @@ Connection: close
     #[test]
     fn optimizer_never_plans_through_the_reserve() {
         let c = cfg_opt();
-        let s = st_with(21.0); // just above floor 23%
+        // Floor = max(reserve 20, absolute_min 10 − margin 0) = 20%. Start
+        // midway between the floor and 100% so there is room to sell down to
+        // it; discharges are power-clamped per slot and stop at the floor.
+        let floor = 0.20;
+        let s = st_with(floor * 100.0 + 45.0);
         let (_w, _r, plan) = compute_optimized(&c, &s);
-        // The trajectory planner may charge cheap and sell later, but the
-        // projected pack level must never cross the floor (23% of 15 kWh).
-        let mut wh = 15000.0 * 21.0 / 100.0;
+        let mut wh = 15000.0 * s.battery.soc_percent / 100.0;
         for slot in &plan.slots {
             wh += slot.power_w * 0.25;
-            assert!(wh >= 15000.0 * 0.23 - 1.0, "floor crossed at {:?}", slot);
+            assert!(wh >= 15000.0 * floor - 1.0, "floor crossed at {:?}", slot);
         }
     }
 

@@ -323,12 +323,14 @@ body:not(.adv) [data-adv] { display:none !important; }
       </div>
       <div><label>Charge limit (W)</label><input id="p_charge" type="number" value="0"></div>
       <div><label>Discharge limit (W)</label><input id="p_discharge" type="number" value="0"></div>
-      <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="20"></div>
+      <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
+      <div><label>Absolute min SOC (%, always defended)</label><input id="p_absmin" type="number" value="10"></div>
     </div>
     <div class="muted small" id="p_mode_explain">
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
       <p><b>Quick</b> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
       <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
+      <p><b>Reserve</b> is the SOC the battery never discharges below; <b>absolute min</b> is a hard floor: at or below it the battery is held and the house is bought from the grid, so the reserve above it can be planned with. The planner's own floor is the reserve, or the absolute min minus the margin set in Settings (advanced).</p>
     </div>
     <div class="row">
       <div><label><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
@@ -507,8 +509,9 @@ body:not(.adv) [data-adv] { display:none !important; }
     <h3>Battery / hardware</h3>
     <div class="row">
       <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
-      <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="20"></div>
-      <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="20"></div>
+      <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="15"></div>
+      <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="10"></div>
+      <div data-adv><label>Optimizer: margin from absolute min to plan down to (%)</label><input id="cfg_opt_margin" type="number" step="1" value="0"></div>
       <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle (switches the inverters off in quiet hours — saves the ~170 W standby draw)</label></div>
       <div data-adv><label>Optimizer: min price spread (EUR/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
       <div data-adv><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>

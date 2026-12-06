@@ -1010,8 +1010,9 @@ async function loadConfig() {
   $("cfg_solar_lon").value = so.longitude ?? "";
   $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
   renderSolarStrings(so.strings || []);
-  $("cfg_reserve").value = po.reserve_percent ?? 20;
-  $("cfg_absmin").value = po.absolute_min_percent ?? 20;
+  $("cfg_reserve").value = po.reserve_percent ?? 15;
+  $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
   const op = po.optimizer || {};
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
@@ -1042,7 +1043,8 @@ async function loadConfig() {
   $("cfg_ups").checked = !!hw.display_ups_installed;
   $("cfg_brightness").value = hw.display_brightness ?? 50;
   $("cfg_bl_timeout").value = hw.display_backlight_timeout_secs ?? 60;
-  if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 20;
+  if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 15;
+  if ($("p_absmin")) $("p_absmin").value = po.absolute_min_percent ?? 10;
 }
 
 function renderSolarStrings(list) {
@@ -1124,14 +1126,15 @@ async function saveSettings() {
   so.strings = readSolarStrings();
   c.solar = so;
   const pol = c.policy || {};
-  pol.reserve_percent = n("cfg_reserve", 20);
-  pol.absolute_min_percent = n("cfg_absmin", 20);
+  pol.reserve_percent = n("cfg_reserve", 15);
+  pol.absolute_min_percent = n("cfg_absmin", 10);
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
     planner: $("cfg_planner").value,
     wear_eur_per_kwh: n("cfg_wear", 0),
+    reserve_margin_percent: n("cfg_opt_margin", 0),
     ev_no_discharge: $("cfg_ev_no_discharge").checked,
     sell_from_battery: $("cfg_sell_from_battery").checked,
     tariff: Object.assign((pol.optimizer && pol.optimizer.tariff) || {}, {
@@ -1250,7 +1253,8 @@ function applyPolicy() {
   const opt = $("p_mode").value;
   const mode = planOptMode(opt);
   const planner = planOptPlanner(opt);
-  const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0 };
+  const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0,
+    absmin: $("p_absmin") ? (+$("p_absmin").value || 0) : null };
   // Persist the planner choice (only meaningful for the Cost Optimizer) so the
   // policy loop uses it. Dotted key updates just this field.
   // The current choice, so the apply message is right even when the planner
@@ -1263,7 +1267,8 @@ function applyPolicy() {
   if (ROLE === "bridge") {
     // The bridge engine reads its plan mode from config; the limits are the
     // module's own settings, so they travel as the vendor settings command.
-    postSetting("/api/v1/config", { "policy.mode": mode, "policy.reserve_percent": p.reserve }, "p-msg");
+    postSetting("/api/v1/config", { "policy.mode": mode, "policy.reserve_percent": p.reserve,
+      ...(p.absmin !== null ? { "policy.absolute_min_percent": p.absmin } : {}) }, "p-msg");
     onPolicyApplied();
     return;
   }
@@ -1277,6 +1282,7 @@ function applyPolicy() {
   call("/api/v1/cmd", { cmd: "set_mode", args: modeArgs })
     .then(() => call("/api/v1/cmd", { cmd: "set_charge_limit", args: { watts: p.charge } }))
     .then(() => call("/api/v1/cmd", { cmd: "set_discharge_limit", args: { watts: p.discharge } }))
+    .then(() => p.absmin !== null ? call("/api/v1/config", { "policy.absolute_min_percent": p.absmin }) : null)
     .then((r) => {
       msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + r.status, r.ok ? "" : "warn");
       planAppying = false;

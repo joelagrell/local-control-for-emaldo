@@ -4,6 +4,20 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **The Plan page now shows both SOC limits.** "Reserve" and "Absolute min
+  SOC" sit side by side, so the hard defended floor is editable there too
+  (it used to be Settings-only, which is why only the 20% showed up).
+- **Useful reserve defaults.** The old defaults left the Cost optimizer no
+  room: reserve 20% and absolute min 20% were the same number, and the
+  optimizer's floor is max(reserve, absolute min − margin), so it could never
+  plan below 20% and the +bleed defence fired as soon as it did. New defaults:
+  reserve **15%**, absolute min **10%**, margin **0** — the optimizer plans down
+  to 15% and only defends below 10% (~1.5 kWh above the BMS cut-out, enough for
+  the ~180 W housekeeping bleed). The margin (gap between the planning floor
+  and the defence line) is now editable in Settings (advanced); keep it
+  positive so the planner stops above the defence line.
+- Existing configs keep their saved values; only the defaults moved, so an
+  already-saved reserve/absolute min still needs setting by hand once.
 - **Apply with Optimal no longer snaps back to Quick.** The web UI sent
   `set_mode {mode:"optimize"}`, which leaves the saved planner untouched, so the
   next status tick re-showed the still-saved Quick plan. `set_mode` now takes an

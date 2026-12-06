@@ -166,10 +166,13 @@ example:
     "policy": {
       "enabled": true,
       "mode": "optimize",               // auto | idle | charge | discharge | optimize
-      "reserve_percent": 20,            // never discharge below this SOC
-      "absolute_min_percent": 20,       // defended under ALL circumstances: at/below it
+      "reserve_percent": 15,            // never discharge below this SOC
+      "absolute_min_percent": 10,       // defended under ALL circumstances: at/below it
                                         // discharge is clamped AND the bleed is bought
-                                        // from the grid (hold) so the battery stops draining
+                                        // from the grid (hold) so the battery stops draining.
+                                        // The optimizer plans down to
+                                        // max(reserve, absolute_min − reserve_margin_percent),
+                                        // so keep absolute min well below the reserve.
       // charge_limit_w / discharge_limit_w are WHOLE-BANK watts; the
       // controller splits them per phase inverter (3 phases -> /3).
       "optimizer": {
