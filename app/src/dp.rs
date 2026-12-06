@@ -25,7 +25,7 @@ use crate::optimizer::{Intent, Plan, PlanSlot};
 /// Discretisation of the pack-energy state, Wh. 100 Wh keeps the terminal
 /// rounding error a small fraction of a 15 kWh pack and the state grid
 /// tractable for a 48 h horizon (~192 slots).
-pub const GRID_WH: f64 = 100.0;
+pub const GRID_WH: f64 = 20.0;
 
 pub struct Inputs<'a> {
     /// (start unix, import price EUR/kWh, export price EUR/kWh). Import is
@@ -70,11 +70,20 @@ pub struct Inputs<'a> {
     pub sleep_min_slots: u32,
 }
 
+/// Value of the sample covering `t`: the latest one starting at or before `t`
+/// within the hour, so hourly and 15-min series both line up; failing that,
+/// the closest sample within an hour.
 fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
     series
         .iter()
-        .filter(|(s, _)| (*s - t).abs() < 3600)
-        .max_by_key(|(s, _)| -*s)
+        .filter(|(s, _)| *s <= t && t - *s < 3600)
+        .max_by_key(|(s, _)| *s)
+        .or_else(|| {
+            series
+                .iter()
+                .filter(|(s, _)| (*s - t).abs() < 3600)
+                .min_by_key(|(s, _)| (*s - t).abs())
+        })
         .map(|(_, v)| *v)
         .unwrap_or(default)
 }
@@ -82,7 +91,9 @@ fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
 /// Build the DP-optimal plan. Returns `None` when the input is unusable, so
 /// the caller can fall back to the greedy planner.
 pub fn plan(inp: &Inputs) -> Option<Plan> {
-    let eta = inp.round_trip_eff.clamp(0.5, 1.0);
+    // `round_trip_eff` is the whole cycle; each leg (grid -> pack, pack ->
+    // house) loses its square root, as in the greedy planner's `cheapest/eta`.
+    let eta = inp.round_trip_eff.clamp(0.5, 1.0).sqrt();
     let floor = (inp.reserve_percent + inp.reserve_margin_percent).clamp(0.0, 100.0);
     let cap = inp.max_soc_percent.clamp(floor, 100.0);
     let cap_wh = if inp.capacity_wh > 0.0 { inp.capacity_wh } else { return None };
@@ -137,7 +148,13 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // end at state j. arg[k][j] = (next_state, battery power W) for the chosen
     // action, so the forward pass can reconstruct the plan.
     let inf = f64::INFINITY;
-    let mut value_next = vec![0.0f64; steps + 1];
+    // Energy left above the floor at the end of the horizon is not worthless:
+    // it saves an import after the horizon. Credit it at the horizon's mean
+    // import price after the discharge loss, so the plan neither dumps the
+    // pack in the last slots nor ignores a refill that the next day needs.
+    let mean_import = import.iter().sum::<f64>() / n as f64;
+    let terminal = |j: usize| -> f64 { -(energy_of(j) - floor_wh) / 1000.0 * eta * mean_import };
+    let mut value_next: Vec<f64> = (0..=steps).map(terminal).collect();
     let mut arg: Vec<Vec<(u16, i32)>> = vec![vec![(0, 0); steps + 1]; n];
 
     for k in (0..n).rev() {
@@ -147,6 +164,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         // battery first; whatever is left is grid import, and any battery
         // surplus beyond it is grid export.
         let house_w = (load[k] - pv[k]).max(0.0);
+        // PV the house does not use (W). Storing it only costs the export it
+        // forgoes; whatever is not stored is exported.
+        let surplus_w = (pv[k] - load[k]).max(0.0);
         let mut value_cur = vec![inf; steps + 1];
         for j in 0..=steps {
             let e_now = energy_of(j);
@@ -156,13 +176,19 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 arg[k][j] = (j2 as u16, 0);
                 continue;
             }
-            let mut best = inf;
-            let mut best_to = j as u16;
+            // The bleed drains the pack in every slot, whatever the setpoint;
+            // each action starts from what is left after it. Rest is setpoint
+            // 0 W: the bleed is no grid flow, so it neither serves the house
+            // nor counts as an export, and the slot is not a discharge.
+            let e_base = (e_now - bleed_wh).max(floor_wh);
+            let j_rest = index_of(e_base);
+            let mut best = value_next[j_rest];
+            let mut best_to = j_rest as u16;
             let mut best_w = 0i32;
             let mut consider = |target_j: usize, net_w: f64| {
                 // Battery-side grid energy (Wh): buys to charge, gives up to
                 // discharge, after round-trip losses.
-                let delta = energy_of(target_j) - e_now;
+                let delta = energy_of(target_j) - e_base;
                 let grid_e = if delta >= 0.0 { delta / eta } else { delta * eta };
                 // Split the discharge: first offset house import (save the
                 // import price), then — only when selling is enabled — export
@@ -176,8 +202,10 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 if to_grid_wh > 1.0 && !inp.sell_from_battery {
                     return;
                 }
-                let buy_wh = grid_e.max(0.0);
-                let cost = buy_wh / 1000.0 * imp
+                let in_wh = grid_e.max(0.0);
+                let from_pv_wh = in_wh.min(surplus_w * slot_h);
+                let cost = from_pv_wh / 1000.0 * exp
+                    + (in_wh - from_pv_wh) / 1000.0 * imp
                     - to_house_wh / 1000.0 * imp
                     - to_grid_wh / 1000.0 * exp;
                 let throughput = grid_e.abs() / 1000.0;
@@ -188,26 +216,44 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     best_w = net_w as i32;
                 }
             };
-            // Rest, bleeding down (bleed is a loss, not a grid flow).
-            let e_rest = (e_now - bleed_wh).max(floor_wh);
-            consider(index_of(e_rest), -(bleed_wh / slot_h));
             // Charge at full power (capped by room and the power limit).
-            let room_in = (cap_wh_full - e_now).max(0.0) / eta;
+            let room_in = (cap_wh_full - e_base).max(0.0) / eta;
             let step_in = (inp.charge_limit_w * slot_h).min(room_in + band);
-            consider(index_of((e_now + step_in * eta).min(cap_wh_full)), step_in / slot_h);
+            consider(index_of((e_base + step_in * eta).min(cap_wh_full)), step_in / slot_h);
+            // Store only the PV surplus (self-use), with no grid import. The
+            // target state is rounded down so the plan never counts on more
+            // than the surplus delivers.
+            if surplus_w > 0.0 {
+                let step_pv = (surplus_w.min(inp.charge_limit_w) * slot_h).min(room_in);
+                let tgt = (e_base + step_pv * eta).min(cap_wh_full);
+                let jt = (((tgt - floor_wh) / band).floor().clamp(0.0, steps as f64)) as usize;
+                if energy_of(jt) > e_base + 0.5 {
+                    let in_wh = (energy_of(jt) - e_base) / eta;
+                    consider(jt, in_wh / slot_h);
+                }
+            }
             // Discharge at full power (capped by available energy and limit).
             // In an EV-charging slot the battery must not discharge: the car's
             // pack dwarfs the house pack and dumping house energy into it is
             // not worth it. Charging from surplus PV is still allowed above.
             if !ev[k] {
-                let avail_out = (e_now - floor_wh).max(0.0) * eta;
-                let mut step_out = (inp.discharge_limit_w * slot_h).min(avail_out + band);
+                let avail_out = (e_base - floor_wh).max(0.0) * eta;
+                let mut step_out = (inp.discharge_limit_w * slot_h).min(avail_out);
                 // With selling off, a discharge may only serve the house, so
-                // cap it at the house demand (plus a slot's worth of the bleed).
+                // cap it at the house demand.
                 if !inp.sell_from_battery {
-                    step_out = step_out.min(house_w * slot_h + band);
+                    step_out = step_out.min(house_w * slot_h);
                 }
-                consider(index_of((e_now - step_out / eta).max(floor_wh)), -step_out / slot_h);
+                // Round the target state up, not to the nearest band: the
+                // energy delivered then never exceeds `step_out`, so a
+                // house-only discharge is never mistaken for an export. The
+                // setpoint is what the state change delivers.
+                let tgt = (e_base - step_out / eta).max(floor_wh);
+                let jt = (((tgt - floor_wh) / band).ceil().clamp(0.0, steps as f64)) as usize;
+                if energy_of(jt) < e_base - 0.5 {
+                    let out_wh = (e_base - energy_of(jt)) * eta;
+                    consider(jt, -out_wh / slot_h);
+                }
             }
             value_cur[j] = best;
             arg[k][j] = (best_to, best_w);
@@ -247,6 +293,8 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         });
         j = to;
     }
+    // Reported cost: the slots only, without the end-of-horizon credit.
+    let plan_cost = value_next[start_idx] - terminal(j);
 
     // Sleep pass: long runs of battery-idle, PV-free slots are marked Sleep
     // (inverters off), the same condition the greedy planner uses. DP does not
@@ -295,14 +343,14 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         slots.len(),
         charged / 1000.0,
         discharged / 1000.0,
-        value_next[start_idx]
+        plan_cost
     );
     Some(Plan {
         slots,
         now_power_w: now_power,
         now_intent,
         reason,
-        est_saving_eur: -value_next[start_idx].max(0.0),
+        est_saving_eur: -plan_cost.max(0.0),
     })
 }
 
@@ -372,6 +420,29 @@ mod tests {
     }
 
     #[test]
+    fn dpp_rest_slot_is_zero_watts_with_a_bleed() {
+        // No house load, no PV, flat prices: nothing to do, so every slot
+        // rests. With a 170 W bleed a rest slot used to carry -170 W and the
+        // Discharge label, and in a PV-surplus slot with selling off it was
+        // not allowed at all (the bleed counted as an export).
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i * 900, 0.20, 0.05)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 0.0;
+        i.self_consumption_w = 170.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().all(|s| s.power_w == 0.0), "{}", p.reason);
+        assert!(!p.slots.iter().any(|s| s.intent == Intent::Discharge), "{}", p.reason);
+        // PV surplus all day, pack full: resting (exporting the PV) is valid.
+        let pv: Vec<(i64, f64)> = (0..96).map(|k| (now + k * 900, 2000.0)).collect();
+        let mut i = inp(now, &prices, &pv);
+        i.self_consumption_w = 170.0;
+        i.soc = 100.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().all(|s| s.power_w >= 0.0), "{}", p.reason);
+    }
+
+    #[test]
     fn dpp_respects_reserve() {
         let now = 1_000_000;
         let prices = base(now);
@@ -418,6 +489,9 @@ mod tests {
             .collect();
         let mut i = inp(now, &prices, &[]);
         i.soc = 60.0;
+        // Keep the budget scarce: at 0.70 a refill at 0.55 costs 0.786 per
+        // kWh delivered, more than the 0.75 peak pays.
+        i.round_trip_eff = 0.70;
         i.sell_from_battery = true;
         let p = plan(&i).expect("plan");
         let discharged: Vec<f64> = p.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| s.price).collect();
@@ -514,11 +588,109 @@ mod tests {
         let house_wh = 400.0 * 0.25 * 96.0;
         assert!(dis_wh <= house_wh + 200.0, "exported with selling off: {dis_wh} Wh ({})", p.reason);
 
-        // Selling on: the plan may now dump far more at the export price.
+        // Selling on, with an export price worth selling at (above what the
+        // energy is worth kept for after the horizon): the plan may now
+        // discharge far more than the house uses.
+        let prices2: Vec<(i64, f64, f64)> = prices.iter().map(|&(t, p, _)| (t, p, p)).collect();
+        i.prices = &prices2;
         i.sell_from_battery = true;
         let p2 = plan(&i).expect("plan");
         let dis_wh2: f64 = p2.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w * 0.25).sum();
         assert!(dis_wh2 > house_wh + 500.0, "selling on did not export: {dis_wh2} Wh ({})", p2.reason);
+    }
+
+    #[test]
+    fn dpp_discharges_into_the_house_with_selling_off() {
+        // The default configuration: selling off, export worth less than
+        // import. An expensive evening must be covered from the pack, and the
+        // discharge must stay within the house load.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = if i < 32 { 0.10 } else { 0.60 };
+                (now + i as i64 * 900, p, 0.05)
+            })
+            .collect();
+        let load: Vec<(i64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 1000.0)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load = &load;
+        i.soc = 80.0;
+        let p = plan(&i).expect("plan");
+        let dis: Vec<f64> = p.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w).collect();
+        assert!(!dis.is_empty(), "no discharge with selling off: {}", p.reason);
+        assert!(dis.iter().all(|&w| w <= 1000.0 + 1.0), "discharge above house load: {dis:?}");
+    }
+
+    #[test]
+    fn dpp_round_trip_eff_is_counted_once() {
+        // Buy at 0.100, sell at 0.115: pays at a 0.90 round trip
+        // (0.100 / 0.90 = 0.111), not at 0.90 per leg (0.100 / 0.81 = 0.123).
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = if i < 48 { 0.100 } else { 0.115 };
+                (now + i as i64 * 900, p, p)
+            })
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.sell_from_battery = true;
+        i.soc = 12.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Charge), "{}", p.reason);
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "{}", p.reason);
+    }
+
+    #[test]
+    fn dpp_keeps_stored_energy_at_the_horizon_end() {
+        // Flat import 0.30, export 0.25, selling on. Selling the pack at 0.25
+        // only looks profitable if the energy left at the end is worth zero.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.30, 0.25)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 0.0;
+        i.sell_from_battery = true;
+        i.soc = 80.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().all(|s| s.power_w >= -1.0), "dumped the pack: {}", p.reason);
+    }
+
+    #[test]
+    fn dpp_stores_pv_surplus_instead_of_exporting_it() {
+        // Flat import 0.30, export 0.05, 3 kW of surplus PV around midday and
+        // 1 kW of house load in the evening. Buying from the grid never pays
+        // here, but storing the surplus (worth 0.05) to cover the evening
+        // (worth 0.30) does.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.30, 0.05)).collect();
+        let pv: Vec<(i64, f64)> = (0..96)
+            .map(|i| (now + i as i64 * 900, if (40..56).contains(&i) { 3500.0 } else { 0.0 }))
+            .collect();
+        let load: Vec<(i64, f64)> = (0..96).map(|i| (now + i as i64 * 900, if i >= 64 { 1000.0 } else { 500.0 })).collect();
+        let mut i = inp(now, &prices, &pv);
+        i.load = &load;
+        i.soc = 20.0;
+        let p = plan(&i).expect("plan");
+        let stored: f64 = p.slots.iter().filter(|s| s.intent == Intent::SelfUse).map(|s| s.power_w.max(0.0) * 0.25).sum();
+        assert!(stored > 5000.0, "surplus not stored ({stored} Wh): {}", p.reason);
+        // Never more than the surplus, and no grid charging anywhere.
+        assert!(p.slots.iter().all(|s| s.power_w <= 3000.0 + 1.0), "{}", p.reason);
+        assert!(p.slots.iter().all(|s| s.intent != Intent::Charge), "grid charge: {}", p.reason);
+    }
+
+    #[test]
+    fn nearest_picks_the_sample_covering_the_slot() {
+        // A 15-min series must not lag: each slot gets its own value.
+        let q: Vec<(i64, f64)> = (0..8).map(|i| (i * 900, i as f64)).collect();
+        for i in 0..8 {
+            assert_eq!(nearest(&q, i * 900, -1.0), i as f64);
+        }
+        // An hourly series covers its four quarters.
+        let h: Vec<(i64, f64)> = vec![(0, 1.0), (3600, 2.0)];
+        assert_eq!(nearest(&h, 2700, -1.0), 1.0);
+        assert_eq!(nearest(&h, 3600, -1.0), 2.0);
+        // Before the series starts, the closest sample within the hour.
+        assert_eq!(nearest(&h[1..], 2700, -1.0), 2.0);
+        assert_eq!(nearest(&h, 9000, -1.0), -1.0);
     }
 
     #[test]

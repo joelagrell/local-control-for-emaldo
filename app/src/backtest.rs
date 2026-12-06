@@ -116,7 +116,8 @@ fn simulate(
     let slot_h = 0.25;
     let soc_lo = (policy.reserve_percent + o.reserve_margin_percent).clamp(0.0, 100.0);
     let soc_hi = o.max_soc_percent.clamp(soc_lo, 100.0);
-    let eta = o.round_trip_eff.clamp(0.5, 1.0);
+    // Per-leg efficiency: `round_trip_eff` is the whole cycle.
+    let eta = o.round_trip_eff.clamp(0.5, 1.0).sqrt();
     let floor_wh = capacity_wh * soc_lo / 100.0;
     let cap_wh = capacity_wh * soc_hi / 100.0;
     let charge_w = if policy.charge_limit_w > 0 { policy.charge_limit_w as f64 } else { 3000.0 };
@@ -197,18 +198,10 @@ fn simulate(
         };
 
         // Apply the battery flow to the pack, clamped to limits and bands.
-        let mut w = action_w;
-        if w > 0.0 {
-            w = w.min(charge_w).min((cap_wh - wh).max(0.0) / slot_h / eta);
-            wh += w * slot_h * eta;
-            throughput += w * slot_h / 1000.0;
-        } else if w < 0.0 {
-            w = (-w).min(discharge_w).min((wh - floor_wh).max(0.0) / slot_h);
-            wh -= w * slot_h / eta;
-            throughput += w * slot_h / 1000.0;
-            w = -w;
-        }
-        wh = wh.clamp(floor_wh, cap_wh);
+        let pack = Pack { eta, floor_wh, cap_wh, charge_w, discharge_w, slot_h };
+        let (wh2, w) = pack.step(wh, action_w);
+        wh = wh2;
+        throughput += w.abs() * slot_h / 1000.0;
 
         // Grid balance this slot: house load minus PV minus battery discharge
         // (or plus charge). Positive = import, negative = export.
@@ -233,6 +226,35 @@ fn simulate(
         throughput_kwh: throughput,
         slots: slots.len(),
         cost_per_day: if days > 0.0 { cost / days } else { 0.0 },
+    }
+}
+
+/// Pack limits for one simulated slot.
+struct Pack {
+    /// Per-leg efficiency (sqrt of the round trip).
+    eta: f64,
+    floor_wh: f64,
+    cap_wh: f64,
+    charge_w: f64,
+    discharge_w: f64,
+    slot_h: f64,
+}
+
+impl Pack {
+    /// Apply a battery setpoint (W at the AC side, + = charge) for one slot,
+    /// clamped to the power limits and to the energy above the floor / below
+    /// the cap. Returns the new pack energy and the power actually applied.
+    fn step(&self, wh: f64, w: f64) -> (f64, f64) {
+        if w > 0.0 {
+            let w = w.min(self.charge_w).min((self.cap_wh - wh).max(0.0) / self.slot_h / self.eta);
+            (wh + w * self.slot_h * self.eta, w)
+        } else if w < 0.0 {
+            // What the pack can deliver after the discharge loss.
+            let w = (-w).min(self.discharge_w).min((wh - self.floor_wh).max(0.0) * self.eta / self.slot_h);
+            (wh - w * self.slot_h / self.eta, -w)
+        } else {
+            (wh, 0.0)
+        }
     }
 }
 
@@ -363,6 +385,39 @@ mod tests {
         assert!(r.dp.throughput_kwh > 0.0, "dp did nothing");
         // Savings are finite numbers.
         assert!(r.greedy_saving_eur.is_finite() && r.dp_saving_eur.is_finite());
+    }
+
+    #[test]
+    fn pack_cycle_loses_the_round_trip_once() {
+        let pack = Pack {
+            eta: 0.9f64.sqrt(),
+            floor_wh: 1000.0,
+            cap_wh: 15000.0,
+            charge_w: 4000.0,
+            discharge_w: 4000.0,
+            slot_h: 0.25,
+        };
+        // 1 kWh in, then take out everything above the start level.
+        let (wh, w_in) = pack.step(5000.0, 4000.0);
+        assert!((w_in - 4000.0).abs() < 1e-9);
+        let mut e = wh;
+        let mut out_wh = 0.0;
+        while e > 5000.0 + 1e-6 {
+            let want = ((e - 5000.0) * pack.eta / pack.slot_h).min(4000.0);
+            let (e2, w) = pack.step(e, -want);
+            out_wh += -w * pack.slot_h;
+            e = e2;
+        }
+        assert!((out_wh - 900.0).abs() < 1e-6, "got {out_wh} Wh back from 1000");
+    }
+
+    #[test]
+    fn pack_never_delivers_more_than_it_holds_above_the_floor() {
+        let pack = Pack { eta: 0.9f64.sqrt(), floor_wh: 1000.0, cap_wh: 15000.0, charge_w: 4000.0, discharge_w: 4000.0, slot_h: 0.25 };
+        // 100 Wh above the floor, asked for a full slot at 4 kW.
+        let (wh, w) = pack.step(1100.0, -4000.0);
+        assert!((wh - 1000.0).abs() < 1e-9);
+        assert!((-w * pack.slot_h - 100.0 * pack.eta).abs() < 1e-9, "delivered {} Wh", -w * pack.slot_h);
     }
 
     #[test]
