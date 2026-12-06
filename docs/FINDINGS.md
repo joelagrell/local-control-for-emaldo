@@ -30,7 +30,8 @@ and `docs/API.md` for the REST API.
    `{"versions":[{"latest_version","min_version","url","md5","type"}]}`.
    The URL is a **public unauthenticated** file:
    `https://files.oms.emaldo.com/new_firmware/iot/6102ea751f963eea.bin`
-   (md5 verified). We downloaded it: a 31 MB **Go binary (32-bit ARM ELF)**,
+   (md5 verified; that host/path form was decommissioned — see the
+   2026-12-03 note below for where iot/cabinet/sidecar downloads live now). We downloaded it: a 31 MB **Go binary (32-bit ARM ELF)**,
    internal module path `gitlab.sca.im/server/bmt-go`, app name `hermes`.
    ~10k function names survived in pclntab (`bmtgo_symbols.txt`, 10k lines)
    including the whole e2e stack: `msct/e2e` (CloudConn/UserConn/BgConn,
@@ -51,7 +52,23 @@ and `docs/API.md` for the REST API.
      family, different power-stage firmware line. `PS2-*`/`PS1-BAK15-*`
      return zero versions. The iot OTA meanwhile moved to **v2.35.7** and
      iot/cabinet/sidecar downloads moved to signed Cloudflare R2 URLs
-     (10-minute expiry); inverter images stay on the open dinsafer CDN.
+     (10-minute expiry); inverter images stay on the open dinsafer CDN —
+     so the artifact URLs really are a new route, while the manifest
+     endpoint is still the same `POST /bmt/get-latest-ver-url/{APP_ID}`.
+   * **2026-12-06 re-check** (live, app user token; identical to the 12-03
+     answer): manifest endpoint unchanged and still `Status: 1` for
+     PC1-BAK15-HS10 and PS1-BAK10-HS10, `iot` still **v2.35.7** (same md5
+     21439447…), cabinet 1.1.11, sidecar 1.0.4, inverters V115 / 5012 —
+     nothing newer offered, including for the extra types rootfs/os/system/
+     app/panel/ble/meter/gateway (all empty). No `.emaldo` host is left in
+     the manifest: the **only** routes are
+     `https://017031489aafcea3cd4885166deb7391.eu.r2.cloudflarestorage.com/oms/new_firmware/{iot,cabinet,sidecar}/…`
+     (AWS SigV4 query, 600 s) and `https://qn-hps-file.dinsafer.com/{inverter,hps}/…`.
+     The old `files.oms.emaldo.com/new_firmware/…` paths 404. In 2.35.7 the
+     updater subscribes to `cloudr/updater` (push, `ver/bmt-go/internal/
+     routers/cloudr/updater`) and hands URLs to `internal/ota/otadownloader`
+     — the download path never names a host itself, it fetches whatever the
+     manifest returns.
    * **v2.35.7 vs v2.35.3** (downloaded, UPX-4.22-packed — `upx -d`
      restores the ELF; go1.24.1 → go1.25.4; pclntab diff 41,908 → 42,113
      functions, full write-up in the capture repo's `firmware/ota/README.md`).
