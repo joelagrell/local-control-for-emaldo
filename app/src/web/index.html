@@ -520,6 +520,8 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div><label>Device name</label><input id="cfg_device_name"></div>
       <div data-adv><label>Display enabled</label><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div>
       <div data-adv><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
+      <div data-adv><label>Display brightness (%)</label><input id="cfg_brightness" type="number" min="0" max="100" step="1" value="50"></div>
+      <div data-adv><label>Backlight off after (s, 0 = always on)</label><input id="cfg_bl_timeout" type="number" min="0" step="10" value="60"></div>
     </div>
     <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
       for a different model.</p>

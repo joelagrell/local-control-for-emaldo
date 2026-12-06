@@ -987,6 +987,7 @@ async function loadConfig() {
   const r = await call("/api/v1/config");
   if (!r.ok || typeof r.j !== "object") return;
   CFG = r.j;
+  brightnessControls();
   $("s_cfg").textContent = JSON.stringify(CFG, null, 2);
   const m = CFG.mqtt || {}, pr = CFG.prices || {}, so = CFG.solar || {},
         hw = CFG.hardware || {}, po = CFG.policy || {}, dv = CFG.device || {};
@@ -1036,6 +1037,8 @@ async function loadConfig() {
   $("cfg_device_name").value = dv.name || "Power Core";
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
+  $("cfg_brightness").value = hw.display_brightness ?? 50;
+  $("cfg_bl_timeout").value = hw.display_backlight_timeout_secs ?? 60;
   if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 20;
 }
 
@@ -1074,6 +1077,24 @@ function readSolarStrings() {
     });
   });
   return out;
+}
+
+// Dim the front-panel backlight from Settings without touching the rest of the
+// config: the number input applies live (debounced) so the slider effect is
+// visible on the battery before the full config is saved.
+let blTimer = null;
+function brightnessControls() {
+  const el = $("cfg_brightness");
+  if (!el || el.dataset.wired) return;
+  el.dataset.wired = "1";
+  el.addEventListener("input", () => {
+    clearTimeout(blTimer);
+    blTimer = setTimeout(async () => {
+      const v = Math.max(0, Math.min(100, parseInt(el.value, 10) || 0));
+      const r = await call("/api/v1/config", { "hardware.display_brightness": v });
+      if (r.ok) msg("cfg_msg", "brightness set to " + v + "%", "");
+    }, 350);
+  });
 }
 
 async function saveSettings() {
@@ -1127,6 +1148,8 @@ async function saveSettings() {
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
     poll_interval_secs: n("cfg_poll", 5), display_enabled: b("cfg_display"),
     display_ups_installed: $("cfg_ups").checked,
+    display_brightness: Math.max(0, Math.min(100, n("cfg_brightness", 50))),
+    display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
   const r = await call("/api/v1/config", { config: c });

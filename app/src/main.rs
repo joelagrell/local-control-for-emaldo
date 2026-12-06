@@ -15,6 +15,7 @@
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
 mod backtest;
+mod backlight;
 mod bridge;
 mod bus;
 mod can;
@@ -176,12 +177,46 @@ fn parse_num(s: &str) -> Option<i64> {
     }
 }
 
+/// `lce backlight` prints the current level/power; `lce backlight N` sets the
+/// level (0-100); `off`/`on` switch the front light without changing the level.
+fn backlight_cli(args: &[String]) -> i32 {
+    match backlight::Backlight::open(backlight::DEFAULT_ROOT) {
+        Ok(b) => match args.first().map(String::as_str) {
+            None => {
+                println!("level {}% max {} on {}", b.level(), b.max(), b.is_on());
+                0
+            }
+            Some("off") => match b.set_power(false) {
+                Ok(()) => { println!("backlight off"); 0 }
+                Err(e) => { eprintln!("backlight: {e}"); 1 }
+            },
+            Some("on") => match b.set_power(true) {
+                Ok(()) => { println!("backlight on at {}%", b.level()); 0 }
+                Err(e) => { eprintln!("backlight: {e}"); 1 }
+            },
+            Some(s) => match s.parse::<u8>().map_err(|e| e.to_string()).and_then(|v| b.set_level(v).map_err(|e| e.to_string())) {
+                Ok(v) => { println!("backlight set to {v}%"); 0 }
+                Err(e) => { eprintln!("backlight: {e} (use 0-100, off or on)"); 1 }
+            },
+        },
+        Err(e) => {
+            eprintln!("backlight: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     // Dispatch before any TLS provider is installed: each role installs the
     // crypto provider it is built and tested with.
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("panel-probe") {
         std::process::exit(panel::probe());
+    }
+    // `lce backlight` and `lce panel-probe` are handled before the role
+    // dispatch, so each role's TLS provider is still unused here.
+    if argv.first().map(String::as_str) == Some("backlight") {
+        std::process::exit(backlight_cli(&argv[1..]));
     }
     let role = match role_of(&argv) {
         Role::Auto => detect_role(&argv),

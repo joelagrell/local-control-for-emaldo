@@ -19,7 +19,14 @@
 //   - The emulator backs the framebuffer with a regular file (15001 bytes,
 //     400x300, 1 bpp, row stride 50), so when FBIOGET_* fail we fall back
 //     to exactly that geometry and to the file backend (no refresh).
+//   - The front-panel backlight (pwm-backlight at
+//     /sys/class/backlight/backlight-display, see app/src/backlight.rs) is
+//     set from the configured level at start and switched off after an idle
+//     timeout, then brought back the moment the screen has something new to
+//     show (the vendor app does the same: brightness level plus a separate
+//     power-off for the power-saving interval).
 
+use crate::backlight;
 use crate::config::Store as ConfigStore;
 use crate::font;
 use crate::panel::{self, Panel};
@@ -36,6 +43,91 @@ const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 // docs/PANEL_UC8276.md). fbtft exposes only standard fb ops; on a
 // char device the update trigger is the fsync this module already does.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Front-panel backlight schedule shared by both render paths: apply the
+/// configured level at start, switch the light off once the screen has been
+/// idle for `display_backlight_timeout_secs`, and back on the first time a
+/// new frame is due. A fault or an in-progress upgrade keeps it lit; that is
+/// judged by the caller (it has the state) and passed in, so this holds only
+/// the timing and the sysfs handle.
+pub(crate) struct BacklightTimer {
+    light: Option<backlight::Backlight>,
+    level: u8,
+    timeout: Duration,
+    last_activity: Instant,
+    on: bool,
+}
+
+impl BacklightTimer {
+    pub(crate) fn new(level: u8, timeout_secs: u64) -> BacklightTimer {
+        let light = backlight::Backlight::open(backlight::DEFAULT_ROOT).ok();
+        let mut t = BacklightTimer {
+            light,
+            level: level.min(100),
+            timeout: Duration::from_secs(timeout_secs),
+            last_activity: Instant::now(),
+            on: false,
+        };
+        // At start the light comes on at the configured level (and stays while
+        // the boot clear runs; the idle timer starts when the loop begins).
+        if let Some(b) = &t.light {
+            let _ = b.set_level(t.level);
+            t.on = true;
+        }
+        t
+    }
+
+    pub(crate) fn present(&self) -> bool {
+        self.light.is_some()
+    }
+
+    /// Pick up a level or timeout changed in the web UI. The level is written
+    /// only when it actually changed, so the loop does not hammer sysfs.
+    pub(crate) fn retune(&mut self, level: u8, timeout_secs: u64) {
+        self.timeout = Duration::from_secs(timeout_secs);
+        let level = level.min(100);
+        if level != self.level {
+            self.level = level;
+            if let Some(b) = &self.light {
+                let _ = b.set_level(level);
+                self.on = true;
+                self.last_activity = Instant::now();
+            }
+        }
+    }
+
+    /// A frame is about to be shown: record activity and light the panel.
+    pub(crate) fn touch(&mut self) {
+        self.last_activity = Instant::now();
+        if !self.on {
+            if let Some(b) = &self.light {
+                if b.set_power(true).is_ok() {
+                    self.on = true;
+                }
+            }
+        }
+    }
+
+    /// Called once per loop tick. With `keep_lit` (fault/upgrading) it behaves
+    /// like `touch`; otherwise it switches off after the idle timeout. A
+    /// timeout of 0 means "never switch off".
+    pub(crate) fn idle_tick(&mut self, keep_lit: bool) {
+        if keep_lit {
+            self.touch();
+            return;
+        }
+        if self.timeout.is_zero() || !self.on {
+            return;
+        }
+        if self.last_activity.elapsed() >= self.timeout {
+            if let Some(b) = &self.light {
+                if b.set_power(false).is_ok() {
+                    self.on = false;
+                }
+            }
+        }
+    }
+}
 
 /// How the e-ink panel is told to pick up new pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,16 +357,28 @@ impl Renderer {
         }
 
         let mut last_fp = String::new();
+        let mut bl = BacklightTimer::new(cfg.hardware.display_brightness, cfg.hardware.display_backlight_timeout_secs);
+        if !bl.present() {
+            self.telem.add_event(
+                "info",
+                "display",
+                "no front-panel backlight on this host; brightness setting ignored",
+            );
+        }
         loop {
             // Re-read the store: the web UI can toggle the KeepOn row live.
-            let ups = self.cfg.get().hardware.display_ups_installed;
+            let hw = self.cfg.get().hardware;
+            let ups = hw.display_ups_installed;
+            bl.retune(hw.display_brightness, hw.display_backlight_timeout_secs);
             let st = self.telem.current();
             let fp = Self::state_fingerprint(&st, ups);
             if fp != last_fp {
                 last_fp = fp;
                 self.render(&mut cv, &st, ups);
                 flush_diff(fb0, cv.shadow, Some(fd), mode);
+                bl.touch();
             }
+            bl.idle_tick(!st.faults.is_empty());
             std::thread::sleep(REFRESH_INTERVAL);
         }
     }
@@ -330,9 +434,19 @@ impl Renderer {
         }
         let mut last_fp = String::new();
         let mut last_full = Instant::now();
+        let mut bl = BacklightTimer::new(cfg.hardware.display_brightness, cfg.hardware.display_backlight_timeout_secs);
+        if !bl.present() {
+            self.telem.add_event(
+                "info",
+                "display",
+                "no front-panel backlight on this host; brightness setting ignored",
+            );
+        }
         loop {
             // Re-read the store: the web UI can toggle the KeepOn row live.
-            let ups = self.cfg.get().hardware.display_ups_installed;
+            let hw = self.cfg.get().hardware;
+            let ups = hw.display_ups_installed;
+            bl.retune(hw.display_brightness, hw.display_backlight_timeout_secs);
             let st = self.telem.current();
             let fp = Self::state_fingerprint(&st, ups);
             if fp != last_fp {
@@ -350,6 +464,7 @@ impl Renderer {
                     self.render(&mut cv, &st, ups);
                 }
                 let full = full_every > 0 && last_full.elapsed() >= Duration::from_secs(full_every);
+                bl.touch();
                 match panel.update(&frame, full) {
                     Ok(true) => {
                         if full {
@@ -370,6 +485,7 @@ impl Renderer {
                     }
                 }
             }
+            bl.idle_tick(!st.faults.is_empty());
             std::thread::sleep(REFRESH_INTERVAL);
         }
     }

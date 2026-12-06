@@ -198,10 +198,31 @@ pub struct HardwareConfig {
     /// (default) shows UTC. Also localizes this process's log timestamps.
     #[serde(default = "default_display_timezone")]
     pub display_timezone: String,
+    /// Front-panel backlight (`/sys/class/backlight/backlight-display`) while
+    /// the front light is on, 0-100 (the vendor app's "set brightness and
+    /// sound" slider uses the same range). The driver writes it once at start
+    /// and whenever it changes here; the kernel backs it with the pwm-backlight
+    /// device, so it survives restarts. 50 is the device-tree default.
+    #[serde(default = "default_display_brightness")]
+    pub display_brightness: u8,
+    /// Seconds an idle screen stays lit before the driver switches the
+    /// backlight off (the vendor app's "turn off backlight" power-save path).
+    /// Turning off is skipped while the panel shows a fault or is upgrading.
+    /// 0 keeps the backlight always on.
+    #[serde(default = "default_display_backlight_timeout")]
+    pub display_backlight_timeout_secs: u64,
 }
 
 fn default_display_timezone() -> String {
     "UTC".to_string()
+}
+
+fn default_display_brightness() -> u8 {
+    50
+}
+
+fn default_display_backlight_timeout() -> u64 {
+    60
 }
 
 fn default_display_backend() -> String {
@@ -971,6 +992,8 @@ impl Default for HardwareConfig {
             display_full_every: default_display_full_every(),
             display_ups_installed: false,
             display_timezone: default_display_timezone(),
+            display_brightness: default_display_brightness(),
+            display_backlight_timeout_secs: default_display_backlight_timeout(),
         };
         hw.resolve();
         hw

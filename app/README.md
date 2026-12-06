@@ -66,6 +66,7 @@ it, and isolating the vendor (cloud + remote tunnel), with rollback, is in
 | `src/tls.rs` | rustls server/client config; self-signed cert auto-generated + persisted |
 | `src/web.rs` + `src/history.rs` | HTTP/1.1 server: auth, REST, SSE, PWA/UI, 48 h charts |
 | `src/display.rs` + `src/font.rs` | e-ink `/dev/fb0` renderer: shadow-buffer diff, 8x8 font, SOC glyph, `msync` refresh |
+| `src/backlight.rs` | front-panel backlight (`/sys/class/backlight/backlight-display`): brightness level, idle power-off/on; `lce backlight [N\|off\|on]` |
 | `src/timectl.rs` | minimal civil-time helpers (local delivery dates for prices) |
 | `src/sim.rs` | synthetic telemetry (`hardware.simulate = true`) |
 | `src/ptytest.rs` | PTY end-to-end Modbus test harness (host tests) |
@@ -381,6 +382,11 @@ battery physically charges/discharges (`../docs/DRIVER_OPERATION.md`).
 
 **E-ink display**: userspace UC8276 backend (`display_backend=spidev`) with
 busy-gated submissions, live on the unit (`../docs/PANEL_UC8276.md`).
+**Backlight**: the panel's front light (pwm-backlight, `backlight-display`) is
+set to `hardware.display_brightness` (0-100, default 50) and switched off after
+`display_backlight_timeout_secs` idle (default 60 s, 0 = always on), back on the
+moment the screen has something new — both settings live in Settings; verified
+live (level and on/off via the class files).
 
 The housekeeping MCU (`/dev/mcu1`) Bmtp read set is recovered and
 bench-validated, but its inverter telemetry is silent on this unit; the live
