@@ -8,7 +8,9 @@
 // DKK/kWh and a validity window (ValidFrom/ValidTo). We pick the operator by a
 // case-insensitive substring of its name, keep the record valid on the query
 // date, and expose the 24 hourly prices in EUR/kWh (PriceN = hour N-1, local
-// time). The caller adds this to the import markup.
+// time). It replaces the flat import markup; the tariff model adds
+// `hourly_extra_eur_kwh` (system/transmission tariffs, elafgift, retailer) on
+// top.
 //
 // The API is aggressively rate-limited (HTTP 429 after a few requests), so
 // this is fetched at most once per day and cached by the caller.

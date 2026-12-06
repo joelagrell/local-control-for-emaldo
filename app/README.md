@@ -184,7 +184,9 @@ example:
           "import_markup_eur_kwh": 0,    // spot + this (netselskab + tax + retail)
           "vat_rate": 0, "vat_on_import": true,
           "export_fee_eur_kwh": 0, "export_floor_eur_kwh": 0, "vat_on_export": false,
-          "hourly_grid_eur": []          // 24 hourly values; set by the DK fetch
+          "hourly_grid_eur": [],         // 24 hourly values; set by the DK fetch
+          "hourly_extra_eur_kwh": 0      // with hourly_grid_eur: system +
+                                         // transmission tariff, elafgift, retail
         }
       },
       "override_slots": []              // 96x15min, e2e semantics (PROTOCOL.md §8)

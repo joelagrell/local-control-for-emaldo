@@ -55,6 +55,11 @@ pub struct TariffConfig {
     /// Empty = use the flat markup.
     #[serde(default)]
     pub hourly_grid_eur: Vec<f64>,
+    /// Per-kWh charges added on top of `hourly_grid_eur` while it is set:
+    /// everything except the netselskab tariff (in DK: Energinet's system and
+    /// transmission tariffs, elafgift, the retailer's margin). Without the
+    /// hourly overlay the flat `import_markup_eur_kwh` already covers them.
+    pub hourly_extra_eur_kwh: f64,
 }
 
 impl Default for TariffConfig {
@@ -69,6 +74,7 @@ impl Default for TariffConfig {
             export_floor_eur_kwh: 0.0,
             vat_on_export: false,
             hourly_grid_eur: Vec::new(),
+            hourly_extra_eur_kwh: 0.0,
         }
     }
 }
@@ -89,11 +95,9 @@ impl TariffConfig {
         }
         let markup = match hour {
             Some(h) if self.hourly_grid_eur.len() == 24 => {
-                // Hourly grid tariff replaces the flat grid part; keep the
-                // non-grid part of the flat markup (retailer + tax) as the
-                // difference between the configured markup and the grid mean
-                // is not knowable here, so use the hourly value directly.
-                self.hourly_grid_eur[h.min(23)]
+                // The hourly grid tariff replaces the flat markup; the other
+                // per-kWh charges come from `hourly_extra_eur_kwh`.
+                self.hourly_grid_eur[h.min(23)] + self.hourly_extra_eur_kwh
             }
             _ => self.import_markup_eur_kwh,
         };
@@ -123,17 +127,21 @@ impl TariffConfig {
     /// overrides them with their own netselskab/retailer numbers.
     pub fn preset_values(preset: &str) -> Self {
         match preset {
-            // Denmark: high elafgift + netselskab tariff; 25 % VAT.
+            // Denmark, 2026 rates (DKK/kWh ex VAT): Energinet system tariff
+            // 0.072 + transmission tariff 0.043 + elafgift 0.008 (cut to the
+            // EU minimum for 2026-27) = 0.123, plus a mean netselskab tariff
+            // of ~0.25; 25 % VAT. The retailer's margin is the user's own.
             "dk" => Self {
                 enabled: true,
                 preset: "dk".into(),
-                import_markup_eur_kwh: 0.85,
+                import_markup_eur_kwh: 0.05,
                 vat_rate: 0.25,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
+                hourly_extra_eur_kwh: 0.0165,
             },
             // Sweden: energy tax + grid tariff; 25 % VAT.
             "se" => Self {
@@ -146,6 +154,7 @@ impl TariffConfig {
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
+                hourly_extra_eur_kwh: 0.0,
             },
             // Finland: energy tax + grid tariff; 25.5 % VAT.
             "fi" => Self {
@@ -158,6 +167,7 @@ impl TariffConfig {
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
+                hourly_extra_eur_kwh: 0.0,
             },
             _ => Self::default(),
         }
@@ -261,5 +271,38 @@ mod tests {
             ..Default::default()
         };
         assert!((t2.import_price_at(0.20, Some(1)) - 0.30).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hourly_grid_tariff_keeps_the_other_charges() {
+        // DK: the netselskab tariff comes hourly from Energi Data Service,
+        // but system/transmission tariffs and elafgift still apply.
+        let mut hourly = vec![0.0103f64; 24];
+        hourly[18] = 0.0928;
+        let t = TariffConfig {
+            enabled: true,
+            import_markup_eur_kwh: 0.05,
+            vat_rate: 0.25,
+            hourly_grid_eur: hourly,
+            hourly_extra_eur_kwh: 0.0165,
+            ..Default::default()
+        };
+        // (0.10 + 0.0928 + 0.0165) * 1.25
+        assert!((t.import_price_at(0.10, Some(18)) - 0.261625).abs() < 1e-9);
+        // An old config without the field keeps its old prices.
+        let old: TariffConfig = serde_json::from_str(
+            r#"{"enabled":true,"hourly_grid_eur":[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]}"#,
+        )
+        .unwrap();
+        assert!((old.import_price_at(0.10, Some(3)) - 0.20).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dk_preset_is_in_eur_not_dkk() {
+        // The non-spot part of a Danish kWh is ~0.1-0.9 DKK (0.01-0.12 EUR)
+        // ex VAT; 0.85 EUR would be ~6.3 DKK.
+        let dk = TariffConfig::preset_values("dk");
+        assert!(dk.import_markup_eur_kwh > 0.01 && dk.import_markup_eur_kwh < 0.15);
+        assert!(dk.hourly_extra_eur_kwh > 0.0 && dk.hourly_extra_eur_kwh < dk.import_markup_eur_kwh);
     }
 }

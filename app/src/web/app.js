@@ -1017,6 +1017,7 @@ async function loadConfig() {
   $("cfg_tariff_enabled").value = String(!!tf.enabled);
   $("cfg_tariff_preset").value = tf.preset || "custom";
   $("cfg_tariff_markup").value = tf.import_markup_eur_kwh ?? 0;
+  $("cfg_tariff_hourly_extra").value = tf.hourly_extra_eur_kwh ?? 0;
   $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
   $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
@@ -1113,6 +1114,7 @@ async function saveSettings() {
       enabled: b("cfg_tariff_enabled"),
       preset: $("cfg_tariff_preset").value,
       import_markup_eur_kwh: n("cfg_tariff_markup", 0),
+      hourly_extra_eur_kwh: n("cfg_tariff_hourly_extra", 0),
       vat_rate: n("cfg_tariff_vat", 0),
       vat_on_import: $("cfg_tariff_vat_import").checked,
       export_fee_eur_kwh: n("cfg_tariff_export_fee", 0),
@@ -1138,6 +1140,8 @@ function updateDkRow() {
   const dk = area.startsWith("DK");
   const row = $("eds_row");
   if (row) row.style.display = dk ? "" : "none";
+  const extra = $("tariff_extra_row");
+  if (extra) extra.style.display = dk ? "" : "none";
 }
 
 function wireDriverSettings() {
