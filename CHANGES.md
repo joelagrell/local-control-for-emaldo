@@ -2,10 +2,39 @@
 
 Dated entries, newest first.
 
-## Unreleased — pluggable planners (`lce-planner-api`)
+## v0.10.0 — 2026-12-06
 
-Pluggable planning models, contributed by Martin Lykke Olesen (contract + host
-wiring). See `docs/PLANNER_PLUGINS.md`.
+Planner improvements from a year-long backtest, pluggable planning models, and
+a dimmable front-panel backlight. The planner work is contributed by Martin
+Lykke Olesen (see CREDITS.md).
+
+### Dimmable front-panel backlight
+
+- **Display brightness and backlight timeout** in Settings: the panel's front
+  light (pwm-backlight, `/sys/class/backlight/backlight-display`) is set to
+  `hardware.display_brightness` (0-100, default 50) and switched off after
+  `display_backlight_timeout_secs` idle (default 60 s, 0 = always on), back on
+  the moment the screen has something new — the same level + power-off the
+  vendor app uses. The brightness input also applies live.
+- `lce backlight [N|off|on]` diagnostic subcommand.
+
+### Planners from the year-long backtest
+
+- `optimizer.rs` (DP): seven corrections found in a year of live battery data —
+  correct round-trip-efficiency accounting on both legs, valley/peak selection
+  on net price, a proper idle-sleep rule, and consistent accounting of the
+  reserve — so the Optimal plan matches measured behaviour.
+- `optimizer.rs` (greedy): with "sell to grid" off, discharges are sized by the
+  house load and only the PV surplus is stored, instead of dumping the whole
+  pack at every peak.
+- `policy.rs`: Discharge and SelfUse slots follow the house; the follow-house
+  intent can optionally route PV surplus instead of swallowing it.
+- `tariff.rs`: the hourly grid tariff keeps the per-kWh surcharges; a DK preset
+  expressed in EUR, with a matching UI row.
+
+### Pluggable planners (`lce-planner-api`)
+
+Pluggable planning models (contract + host wiring). See `docs/PLANNER_PLUGINS.md`.
 
 - New `lce-planner-api` contract crate (`bridge/crates/planner-api`): `Planner`
   trait, `PlannerInput`, `Plan`, and `validate()`.
