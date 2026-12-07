@@ -215,6 +215,11 @@ impl Controller {
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
                 st.verified.insert(req.register, req.value);
+            } else if rec.result.starts_with("partial:") || rec.result.starts_with("error:") {
+                // Invalidate stale confirmation (e.g. an inverter still booting
+                // after waking from sleep) so the policy loop retries every 10 s
+                // until all inverters confirm.
+                st.verified.remove(&req.register);
             }
             let snap = st.clone();
             drop(st);

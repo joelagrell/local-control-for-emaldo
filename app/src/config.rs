@@ -552,7 +552,7 @@ fn default_override_default() -> u8 {
     0x80
 }
 fn default_power_scale() -> i32 {
-    10
+    1
 }
 fn default_min_write_ms() -> u64 {
     5000

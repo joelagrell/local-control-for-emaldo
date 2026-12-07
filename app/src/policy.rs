@@ -559,7 +559,15 @@ fn should_sleep(
                     .iter()
                     .find(|s| s.start >= slot_end)
                     .map(|n| match n.intent {
-                        Intent::Charge | Intent::Hold => true,
+                        Intent::Charge => {
+                            let max_soc = if cfg.optimizer.max_soc_percent > 0.0 {
+                                cfg.optimizer.max_soc_percent
+                            } else {
+                                100.0
+                            };
+                            st.battery.soc_percent < max_soc
+                        }
+                        Intent::Hold => true,
                         Intent::SelfUse => n.power_w > 0.0,
                         Intent::Discharge => st.battery.soc_percent > discharge_floor(cfg),
                         Intent::Sleep | Intent::Idle => false,
@@ -777,6 +785,16 @@ fn current_action(
     let mut w = follow_house(intent, w, policy, st);
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
+    }
+    if w > 0 && intent == crate::optimizer::Intent::Charge {
+        let max_soc = if policy.optimizer.max_soc_percent > 0.0 {
+            policy.optimizer.max_soc_percent
+        } else {
+            100.0
+        };
+        if st.battery.soc_percent >= max_soc {
+            w = 0;
+        }
     }
     (w, plan.reason.clone())
 }
@@ -1978,5 +1996,54 @@ Connection: close
         s.prices.currency = "SEK".into();
         let sum = plain_summary(&c, &s, -1500, "dp: ...", Some((Intent::Discharge, 2.88)));
         assert!(sum.contains("2.88 SEK/kWh"), "expected SEK/kWh in: {sum}");
+    }
+
+    #[test]
+    fn sleep_at_charge_target_and_wake_only_if_soc_below_target() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let now_i: i64 = 1_700_000_100;
+        let slot_start = now_i - now_i.rem_euclid(900);
+        let prewake_now = slot_start + 900 - 20;
+
+        let mut c = cfg_opt();
+        c.mode = "optimize".into();
+        c.sleep.enabled = true;
+        c.optimizer.max_soc_percent = 100.0;
+
+        let mut s = st_with(100.0);
+        s.battery.modules = 3;
+
+        let plan_chg = Plan {
+            slots: vec![
+                PlanSlot { start: slot_start, price: 1.5, pv_w: 0.0, intent: Intent::Charge, power_w: 4000.0, estimated: false },
+                PlanSlot { start: slot_start + 900, price: 1.5, pv_w: 0.0, intent: Intent::Charge, power_w: 4000.0, estimated: false },
+            ],
+            now_intent: Intent::Charge,
+            now_power_w: 4000,
+            ..Default::default()
+        };
+
+        // 1. At 100% SoC during a planned Charge slot -> current_action clamps to 0 W -> sleeps!
+        let (w_full, _) = current_action(&plan_chg, &c, &s);
+        assert_eq!(w_full, 0);
+        assert!(should_sleep(&c, &s, slot_start + 100, Some(&plan_chg), w_full));
+        // Even in prewake window, stays asleep if still at 100% SoC!
+        assert!(should_sleep(&c, &s, prewake_now, Some(&plan_chg), 0));
+
+        // 2. If SoC drops below 100% (e.g. 98%) before next Charge slot -> wakes in prewake window!
+        s.battery.soc_percent = 98.0;
+        assert!(!should_sleep(&c, &s, prewake_now, Some(&plan_chg), 0));
+
+        // 3. Same for scheduled charge override (slot = 80 -> charge to 80%):
+        c.override_slots = vec![80; 96];
+        c.override_repeat = true;
+        s.battery.soc_percent = 80.0;
+        assert_eq!(override_setpoint(&c, &s, 80).unwrap().0, 0);
+        assert!(should_sleep(&c, &s, prewake_now, None, 0));
+        s.battery.soc_percent = 78.0;
+        assert!(!should_sleep(&c, &s, prewake_now, None, 0));
+
+        // 4. Default power_scale is 1 (1 W/unit on real Power Core 2.0 HiSolar hardware)
+        assert_eq!(crate::config::ControlConfig::default().power_scale, 1);
     }
 }
