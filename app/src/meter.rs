@@ -172,6 +172,8 @@ pub fn start(
         .spawn(move || {
             let mut counters = Counters::load(&dir);
             let mut misses = 0u32;
+            let mut avg_win: std::collections::VecDeque<f64> =
+                std::collections::VecDeque::with_capacity(3);
             loop {
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
@@ -181,7 +183,13 @@ pub fn start(
                         misses = 0;
                         counters.integrate(&r, tz_offset);
                         counters.store(&dir);
-                        publish(&telem, &counters, &r);
+                        let raw_net = if r.total_reg_w != 0 {
+                            r.total_reg_w as f64
+                        } else {
+                            r.total_w as f64
+                        };
+                        let net_w_avg = push_grid_avg(&mut avg_win, raw_net);
+                        publish(&telem, &counters, &r, net_w_avg);
                     }
                     None => {
                         misses += 1;
@@ -200,8 +208,26 @@ pub fn start(
         .expect("spawn meter sampler");
 }
 
-fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
+/// Rolling 3-sample moving average (~6 s at 2 s B-sensor polling) of net grid
+/// power. Resets immediately on a >300 W step so large appliances (heat pump,
+/// kettle) still get 1-tick response while small measurement jitter is smoothed.
+fn push_grid_avg(win: &mut std::collections::VecDeque<f64>, sample: f64) -> f64 {
+    if !win.is_empty() {
+        let cur_avg = win.iter().sum::<f64>() / win.len() as f64;
+        if (sample - cur_avg).abs() > 300.0 {
+            win.clear();
+        }
+    }
+    if win.len() >= 3 {
+        win.pop_front();
+    }
+    win.push_back(sample);
+    win.iter().sum::<f64>() / win.len() as f64
+}
+
+fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_w_avg: f64) {
     telem.update(|st| {
+        let net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
         st.meter = crate::telemetry::MeterState {
             available: true,
             updated_at: r.at,
@@ -210,7 +236,8 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             power_w: r.power_w,
             import_w: r.import_w as f64,
             export_w: r.export_w as f64,
-            net_w: if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 },
+            net_w,
+            net_w_avg,
             freq_hz: r.freq_hz,
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
@@ -222,7 +249,7 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
         // internal CT is fitted).
         st.grid.import_w = r.import_w as f64;
         st.grid.export_w = r.export_w as f64;
-        st.grid.net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+        st.grid.net_w = net_w;
         st.grid.source = "meter".into();
         st.grid.updated_at = r.at;
         st.load.derived = true;
@@ -320,12 +347,26 @@ mod tests {
             total_reg_w: 900,
             ..Default::default()
         };
-        publish(&telem, &Counters::default(), &r);
+        publish(&telem, &Counters::default(), &r, 900.0);
         let st = telem.current();
         assert_eq!(st.grid.source, "meter");
         assert_eq!(st.grid.net_w, 900.0);
+        assert_eq!(st.meter.net_w_avg, 900.0);
         // house load = pv(0) + grid(900) - battery(-800) = 1700 W
         assert_eq!(st.load.net_w, 1700.0);
         assert!(st.load.derived);
+    }
+
+    #[test]
+    fn grid_avg_smooths_jitter_and_resets_on_large_step() {
+        let mut win = std::collections::VecDeque::new();
+        assert!((push_grid_avg(&mut win, 100.0) - 100.0).abs() < 1e-6);
+        assert!((push_grid_avg(&mut win, 130.0) - 115.0).abs() < 1e-6);
+        assert!((push_grid_avg(&mut win, 100.0) - 110.0).abs() < 1e-6);
+        // Window caps at 3 samples
+        assert!((push_grid_avg(&mut win, 130.0) - 120.0).abs() < 1e-6);
+        // Large step (>300 W) resets window immediately
+        assert!((push_grid_avg(&mut win, 1800.0) - 1800.0).abs() < 1e-6);
+        assert_eq!(win.len(), 1);
     }
 }

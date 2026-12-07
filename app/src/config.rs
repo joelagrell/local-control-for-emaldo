@@ -571,7 +571,7 @@ fn default_phase_map() -> [usize; 3] {
     [0, 1, 2]
 }
 fn default_min_write_ms() -> u64 {
-    3500
+    2500
 }
 fn default_max_writes() -> u32 {
     15

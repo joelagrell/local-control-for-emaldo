@@ -224,6 +224,9 @@ pub struct MeterState {
     pub export_w: f64,
     /// Signed net (+ = import).
     pub net_w: f64,
+    /// Smoothed net grid power over the last ~6 s (3 B-sensor samples), W (+ = import).
+    #[serde(default)]
+    pub net_w_avg: f64,
     pub freq_hz: f64,
     /// Local day the counters cover.
     pub day: String,

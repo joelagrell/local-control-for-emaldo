@@ -409,17 +409,24 @@ impl Engine {
                 Some(sent) => cs.confirmed_w == Some(sent),
                 None => true,
             };
+            let mut active_discharge_follow = false;
             let setpoint_w = if !want_sleep
                 && !cfg.optimizer.sell_from_battery
                 && st.meter.available
                 && now.saturating_sub(st.meter.updated_at) <= 15
                 && is_active_discharge_slot(&cfg, &st, now as i64, active_plan.as_ref())
             {
+                active_discharge_follow = true;
                 if !verified_prev && ticks_since_send < 2 {
                     last_sent.unwrap_or(0)
                 } else {
                     let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
-                    discharge_follow_target(base_sp, st.grid.net_w, cfg.discharge_limit_w.max(0))
+                    let grid_signal = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                        st.meter.net_w_avg
+                    } else {
+                        st.grid.net_w
+                    };
+                    discharge_follow_target(base_sp, grid_signal, cfg.discharge_limit_w.max(0))
                 }
             } else {
                 setpoint_w
@@ -481,12 +488,13 @@ impl Engine {
                     self.act.apply_per_phase(inv_w, &reason);
                 }
             } else {
+                let deadband = if active_discharge_follow { 20 } else { 50 };
                 let changed = match last_sent {
                     None => true,
                     Some(prev) => {
                         (reg == 0 && prev != 0)
                             || (reg != 0 && prev == 0)
-                            || (reg - prev).abs() >= 50
+                            || (reg - prev).abs() >= deadband
                     }
                 };
                 if changed || ticks_since_send >= keepalive_ticks || retry {
