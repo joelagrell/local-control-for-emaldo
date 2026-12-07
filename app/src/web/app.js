@@ -921,7 +921,17 @@ async function loadSchedule() {
     lab.textContent = hhmm(i) + "–" + hhmm(i + 1);
     const sel = document.createElement("select");
     ACTIONS.forEach((a) => { const o = document.createElement("option"); o.value = a; o.textContent = ACTION_LABEL[a] || a; sel.appendChild(o); });
-    sel.value = (j.labels || [])[i] || "none";
+    const rawLabel = (j.labels || [])[i] || "none";
+    const key = rawLabel.split(" ")[0];
+    if (ACTIONS.includes(key)) {
+      sel.value = key;
+    } else {
+      const custom = document.createElement("option");
+      custom.value = String(code);
+      custom.textContent = rawLabel;
+      sel.appendChild(custom);
+      sel.value = String(code);
+    }
     sel.title = `slot ${i} (${hhmm(i)}–${hhmm(i + 1)}) code 0x${code.toString(16)}`;
     cell.appendChild(lab);
     cell.appendChild(sel);
@@ -931,7 +941,7 @@ async function loadSchedule() {
 }
 
 async function saveSchedule() {
-  const slots = slotSelects().map((s) => s.value);
+  const slots = slotSelects().map((s) => (/^\d+$/.test(s.value) ? Number(s.value) : s.value));
   if (!slots.length) { msg("sched-msg", "no slots loaded", "warn"); return; }
   msg("sched-msg", "writing…");
   const r = await call("/api/v1/schedule", { high: +$("ov-high").value, low: +$("ov-low").value, enable: $("ov-enable").checked ? 1 : 0, repeat: $("ov-repeat") && $("ov-repeat").checked ? 1 : 0, slots });
