@@ -67,6 +67,7 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("policy/charge_limit_w", policy.charge_limit_w.into());
     p("policy/discharge_limit_w", policy.discharge_limit_w.into());
     p("policy/grid_limit_w", policy.grid_limit_w.into());
+    p("policy/fuse_limit_a", policy.fuse_limit_a.into());
     p("policy/override_default", policy.override_default.into());
     p(
         "policy/override",
@@ -123,6 +124,9 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         p("grid/net_w", st.meter.net_w.into());
         p("grid/import_today_kwh", st.meter.import_kwh.into());
         p("grid/export_today_kwh", st.meter.export_kwh.into());
+        p("meter/current_l1_a", st.meter.current_a[0].into());
+        p("meter/current_l2_a", st.meter.current_a[1].into());
+        p("meter/current_l3_a", st.meter.current_a[2].into());
         p("meter/day", st.meter.day.clone().into());
     }
     if st.solar.enabled {
@@ -297,6 +301,11 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/policy/grid_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 20000, "step": 100,
         "mode": "box", "entity_category": "config"}));
+    add("number", "fuse_limit", "Main fuse limit", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_fuse_limit"),
+        "stat_t": format!("{base}/policy/fuse_limit_a"),
+        "unit_of_meas": "A", "min": 0, "max": 63, "step": 0.5,
+        "mode": "box", "entity_category": "config", "icon": "mdi:fuse"}));
     add("select", "work_mode", "Work mode", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
@@ -349,6 +358,11 @@ pub fn publish_discovery(
         add("sensor", "grid_export_today", "Grid export today", serde_json::json!({
             "stat_t": format!("{base}/grid/export_today_kwh"), "unit_of_meas": "kWh",
             "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-export"}));
+        for (idx, phase) in [(1, "l1"), (2, "l2"), (3, "l3")] {
+            add("sensor", &format!("grid_current_{phase}"), &format!("Grid current L{idx}"), serde_json::json!({
+                "stat_t": format!("{base}/meter/current_{phase}_a"), "unit_of_meas": "A",
+                "dev_cla": "current", "stat_cla": "measurement", "icon": "mdi:current-ac"}));
+        }
     }
     if st.solar.enabled {
         add("sensor", "solar_forecast_now", "PV forecast (next hour)", serde_json::json!({

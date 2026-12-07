@@ -311,6 +311,23 @@ impl Bus {
         timeout: Duration,
         skip_noop: bool,
     ) -> Vec<(usize, Result<(), String>)> {
+        let n = self.len().max(1);
+        let vals = vec![value; n];
+        self.write_setpoint_per_phase(slave, blk_start, blk_len, reg, &vals, timeout, skip_noop)
+    }
+
+    /// Write an FC16 setpoint block with per-port values (`values[i]` for port `i`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_setpoint_per_phase(
+        &self,
+        slave: u8,
+        blk_start: u16,
+        blk_len: u16,
+        reg: u16,
+        values: &[u16],
+        timeout: Duration,
+        skip_noop: bool,
+    ) -> Vec<(usize, Result<(), String>)> {
         let mut guard = self.ports.lock().unwrap();
         let mut out = Vec::new();
         let idx = (reg - blk_start) as usize;
@@ -319,6 +336,7 @@ impl Bus {
             let Some(port) = slot.as_mut() else {
                 continue;
             };
+            let value = values.get(i).copied().unwrap_or(0);
             let res = (|| -> Result<(), String> {
                 let b = retry_stale_port(port, |p| {
                     modbus::read_registers_fast(p, modbus::FC_READ_HOLDING, slave, blk_start, blk_len, timeout)

@@ -66,6 +66,9 @@ pub struct WriteRequest {
     /// every inverter; three phases therefore deliver 3x the register
     /// value). False = raw register semantics (api write_register).
     pub system_watts: bool,
+    /// Optional per-phase register values `[inv0, inv1, inv2]` for asymmetric
+    /// per-phase load balancing across the 3 single-phase inverters.
+    pub per_phase: Option<[i32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +184,7 @@ impl Controller {
             source: source.into(),
             reason: reason.into(),
             system_watts: false,
+            per_phase: None,
         });
     }
 
@@ -195,6 +199,19 @@ impl Controller {
             source: source.into(),
             reason: reason.into(),
             system_watts: true,
+            per_phase: None,
+        });
+    }
+
+    /// Enqueue an asymmetric per-phase setpoint write `[inv0, inv1, inv2]`.
+    pub fn request_per_phase(&self, register: u16, watts: [i32; 3], source: &str, reason: &str) {
+        let _ = self.tx.send(WriteRequest {
+            register,
+            value: watts.iter().sum(),
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
+            per_phase: Some(watts),
         });
     }
 
@@ -267,7 +284,17 @@ impl Controller {
         } else {
             (spec.min, spec.max)
         };
-        if req.value < lo || req.value > hi {
+        if let Some(pp) = req.per_phase {
+            for (idx, &v) in pp.iter().enumerate() {
+                if v < spec.min || v > spec.max {
+                    rec.result = format!("rejected: phase {idx} out of range {}..{}", spec.min, spec.max);
+                    self.telem.add_event("warn", "control", format!(
+                        "rejected write {}={pp:?} ({}): phase {idx} out of range {}..{}",
+                        spec.name, req.source, spec.min, spec.max));
+                    return rec;
+                }
+            }
+        } else if req.value < lo || req.value > hi {
             rec.result = format!("rejected: out of range {lo}..{hi}");
             self.telem.add_event("warn", "control", format!(
                 "rejected write {}={} ({}): out of range {lo}..{hi}",
@@ -310,14 +337,30 @@ impl Controller {
             // Fan out the setpoint to every inverter (vendor does the same).
             // Each port is written and read back inside the same quiet
             // window under the bus lock; no separate read pass.
-            // A system-wide wattage is divided per phase first: the bank
-            // delivers phases x register value otherwise.
-            let per = if req.system_watts { req.value / phases } else { req.value };
-            let per_raw = (per as i64 & 0xFFFF) as u16;
-            let results = {
+            let (results, split) = if let Some(pp) = req.per_phase {
+                let raw_vals: [u16; 3] = [
+                    (pp[0] as i64 & 0xFFFF) as u16,
+                    (pp[1] as i64 & 0xFFFF) as u16,
+                    (pp[2] as i64 & 0xFFFF) as u16,
+                ];
+                crate::modbus::probe(&format!("write_setpoint_per_phase enter ports={:?} pp={:?}", self.bus.port_indices(), pp));
+                let r = self.bus.write_setpoint_per_phase(
+                    slave, BLK_START, BLK_LEN, req.register, &raw_vals, timeout, cfg.control.skip_noop_writes,
+                );
+                (r, format!(" ({:?} W/phase)", pp))
+            } else {
+                let per = if req.system_watts { req.value / phases } else { req.value };
+                let per_raw = (per as i64 & 0xFFFF) as u16;
                 crate::modbus::probe(&format!("write_setpoint_all enter ports={:?}", self.bus.port_indices()));
-                self.bus.write_setpoint_all(
-                slave, BLK_START, BLK_LEN, req.register, per_raw, timeout, cfg.control.skip_noop_writes)
+                let r = self.bus.write_setpoint_all(
+                    slave, BLK_START, BLK_LEN, req.register, per_raw, timeout, cfg.control.skip_noop_writes,
+                );
+                let s = if req.system_watts {
+                    format!(" ({} W/phase x {phases})", per)
+                } else {
+                    String::new()
+                };
+                (r, s)
             };
             let mut ok = 0;
             let mut fails = Vec::new();
@@ -334,11 +377,6 @@ impl Controller {
             }
             if fails.is_empty() {
                 rec.result = "written+verified".into();
-                let split = if req.system_watts {
-                    format!(" ({} W/phase x {phases})", per)
-                } else {
-                    String::new()
-                };
                 self.telem.add_event("info", "control", format!(
                     "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
             } else if ok > 0 {
@@ -671,6 +709,12 @@ pub trait Actuator: Send + Sync {
     /// the pre-write snapshot; the E2E path honours the same flag.
     fn apply(&self, watts: i32, reason: &str);
 
+    /// Apply asymmetric per-phase setpoints `[inv0, inv1, inv2]` in watts.
+    /// Default implementation falls back to symmetric `apply(sum)`.
+    fn apply_per_phase(&self, watts: [i32; 3], reason: &str) {
+        self.apply(watts.iter().sum(), reason);
+    }
+
     /// What has actually been applied, for the engine's retry logic and for the
     /// web UI.
     fn status(&self) -> Applied;
@@ -716,6 +760,18 @@ impl Actuator for RegisterActuator {
         // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
             .request_system(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
+    }
+
+    fn apply_per_phase(&self, watts: [i32; 3], reason: &str) {
+        let scale = self.cfg.get().control.power_scale.max(1);
+        let lim = crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+        let scaled = [
+            (watts[0] / scale).clamp(-lim, lim),
+            (watts[1] / scale).clamp(-lim, lim),
+            (watts[2] / scale).clamp(-lim, lim),
+        ];
+        self.ctrl
+            .request_per_phase(crate::regs::hs_control::MAX_POWER, scaled, "policy", reason);
     }
 
     fn status(&self) -> Applied {

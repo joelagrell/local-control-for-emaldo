@@ -58,6 +58,10 @@ pub trait PolicySource: Send + Sync {
     fn site(&self) -> Option<lce_planner_api::Site> {
         None
     }
+    /// Maps meter phase index [L1, L2, L3] -> inverter port index (0..2).
+    fn phase_map(&self) -> [usize; 3] {
+        [0, 1, 2]
+    }
 }
 
 /// What external planners get beyond the policy and telemetry: the history
@@ -142,6 +146,8 @@ impl Engine {
 
     fn run(&self) {
         let mut last_sent: Option<i32> = None;
+        let mut last_sent_phases: Option<[i32; 3]> = None;
+        let mut prev_meter_w: [i32; 3] = [0, 0, 0];
         let mut ticks_since_send: u32 = u32::MAX;
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
@@ -364,6 +370,32 @@ impl Engine {
             } else {
                 (setpoint_w, reason)
             };
+            // Per-phase fuse load balancing for charging (when fuse_limit_a > 0):
+            // distributes battery charge asymmetrically across the 3 phases up to
+            // (fuse_limit_a - fuse_margin_a), with 15 s / 30 s stale fail-safe and
+            // 1.33x melting-fuse hard spike guard.
+            let mut per_phase_target: Option<[i32; 3]> = None;
+            let (setpoint_w, reason) = if !want_sleep && setpoint_w > 0 && cfg.fuse_limit_a > 0.0 {
+                let (inv_w, meter_w, note) = balance_charge_per_phase(
+                    &cfg,
+                    self.src.phase_map(),
+                    &st,
+                    now,
+                    setpoint_w,
+                    prev_meter_w,
+                );
+                let total_w: i32 = inv_w.iter().sum();
+                prev_meter_w = meter_w;
+                per_phase_target = Some(inv_w);
+                let r = match note {
+                    Some(n) => format!("{reason}; {n}"),
+                    None => reason,
+                };
+                (total_w, r)
+            } else {
+                prev_meter_w = [0, 0, 0];
+                (setpoint_w, reason)
+            };
             if let Some(sc) = &self.sleep {
                 sc.set_desired(want_sleep, &reason);
             }
@@ -387,12 +419,14 @@ impl Engine {
                 && cfg.override_default == 0x80
             {
                 last_sent = None; // hands off; next non-auto tick writes fresh
+                last_sent_phases = None;
                 continue;
             }
             if want_sleep {
                 // No setpoint writes against powered-down inverters; the
                 // cleared last_sent makes the first awake tick re-send.
                 last_sent = None;
+                last_sent_phases = None;
                 continue;
             }
             let reg = setpoint_w;
@@ -403,8 +437,25 @@ impl Engine {
             let verified = cs.confirmed_w == Some(reg);
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
+            if let Some(inv_w) = per_phase_target {
+                let changed = match last_sent_phases {
+                    None => true,
+                    Some(prev) => {
+                        // Always apply immediately when dropping to 0 (hard spike / stale)
+                        // or when any phase shifts by >= 50 W (avoids Modbus jitter).
+                        (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                            || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50)
+                    }
+                };
+                if changed || ticks_since_send >= keepalive_ticks || retry {
+                    last_sent = Some(reg);
+                    last_sent_phases = Some(inv_w);
+                    ticks_since_send = 0;
+                    self.act.apply_per_phase(inv_w, &reason);
+                }
+            } else if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
                 last_sent = Some(reg);
+                last_sent_phases = None;
                 ticks_since_send = 0;
                 self.act.apply(reg, &reason);
             }
@@ -523,6 +574,116 @@ fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
 /// None for the invalid 101..=127 range (the caller keeps its own
 /// action). The discharge side honours the same floor as every other
 /// discharge; the absolute-min defence wraps the result afterwards.
+/// Per-phase asymmetric battery charge balancer against `policy.fuse_limit_a`.
+/// Returns `(inverter_port_w, meter_phase_w, optional_note)`.
+///
+/// Safety rules (adapted for thermal gG/Diazed melting fuses):
+/// - Meter stale > 30 s (or unavailable): `[0, 0, 0]`.
+/// - Meter stale > 15 s: halve allowed charge (`50 %`).
+/// - Hard spike (`max(grid_a) > 1.33 * fuse_limit_a`): immediately `[0, 0, 0]`.
+/// - Normal / moderate load: asymmetric water-filling up to
+///   `target_a = fuse_limit_a - fuse_margin_a` per phase (max `3600 W` / inverter),
+///   routing meter phases L1..L3 to inverter ports via `hw_phase_map`.
+fn balance_charge_per_phase(
+    cfg: &crate::config::PolicyConfig,
+    hw_phase_map: [usize; 3],
+    st: &crate::telemetry::State,
+    now: u64,
+    desired_total_w: i32,
+    prev_meter_w: [i32; 3],
+) -> ([i32; 3], [i32; 3], Option<&'static str>) {
+    const MAX_INV_W: i32 = 3600;
+    if desired_total_w <= 0 || cfg.fuse_limit_a <= 0.0 {
+        let per = (desired_total_w / 3).clamp(-MAX_INV_W, MAX_INV_W);
+        return ([per, per, per], [per, per, per], None);
+    }
+
+    let age = now.saturating_sub(st.meter.updated_at);
+    if !st.meter.available || age > 30 {
+        return ([0, 0, 0], [0, 0, 0], Some("fuse: meter stale >30s -> 0 W"));
+    }
+    if age > 15 {
+        let prev_sum = prev_meter_w.iter().sum::<i32>().max(0);
+        let cap = if prev_sum > 0 { prev_sum / 2 } else { desired_total_w / 2 };
+        let per = (cap / 3).clamp(0, MAX_INV_W);
+        let mut inv_w = [0i32; 3];
+        for p in 0..3 {
+            inv_w[hw_phase_map[p].min(2)] = per;
+        }
+        return (inv_w, [per, per, per], Some("fuse: meter stale >15s -> 50%"));
+    }
+
+    let mut voltages = [230.0f64; 3];
+    let mut house_a = [0.0f64; 3];
+    let hard_spike_a = cfg.fuse_limit_a * 1.33;
+    for p in 0..3 {
+        let v = if st.meter.voltage_v[p] > 180.0 {
+            st.meter.voltage_v[p]
+        } else {
+            230.0
+        };
+        voltages[p] = v;
+        let grid_a = if st.meter.power_w[p] >= 0 {
+            st.meter.current_a[p].max(st.meter.power_w[p] as f64 / v)
+        } else {
+            st.meter.power_w[p] as f64 / v
+        };
+        if grid_a > hard_spike_a {
+            return ([0, 0, 0], [0, 0, 0], Some("fuse: hard spike >133% -> 0 W"));
+        }
+        let bat_a = (prev_meter_w[p].max(0) as f64) / v;
+        house_a[p] = grid_a - bat_a;
+    }
+
+    let target_a = (cfg.fuse_limit_a - cfg.fuse_margin_a.max(0.0)).max(1.0);
+    let mut headroom_w = [0i32; 3];
+    for p in 0..3 {
+        let avail_a = (target_a - house_a[p]).max(0.0);
+        headroom_w[p] = (avail_a * voltages[p]).floor().clamp(0.0, MAX_INV_W as f64) as i32;
+    }
+
+    // Water-filling distribution: share evenly across phases that still have
+    // spare headroom, redistributing any capped phase's share to the others.
+    let mut meter_w = [0i32; 3];
+    let mut remaining = desired_total_w.min(headroom_w.iter().sum());
+    for _ in 0..4 {
+        if remaining <= 0 {
+            break;
+        }
+        let open: Vec<usize> = (0..3).filter(|&p| meter_w[p] < headroom_w[p]).collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = (remaining / open.len() as i32).max(1);
+        let mut moved = 0i32;
+        for &p in &open {
+            if remaining <= 0 {
+                break;
+            }
+            let add = share.min(headroom_w[p] - meter_w[p]).min(remaining);
+            meter_w[p] += add;
+            remaining -= add;
+            moved += add;
+        }
+        if moved == 0 {
+            break;
+        }
+    }
+
+    let mut inv_w = [0i32; 3];
+    for p in 0..3 {
+        inv_w[hw_phase_map[p].min(2)] = meter_w[p];
+    }
+    let throttled = meter_w.iter().sum::<i32>() < desired_total_w
+        || meter_w.iter().any(|&w| w != meter_w[0]);
+    let note = if throttled {
+        Some("fuse: per-phase balanced")
+    } else {
+        None
+    };
+    (inv_w, meter_w, note)
+}
+
 /// Decide whether the inverters should be powered off (sleep) in the
 /// current tick: true whenever sleep is enabled, battery telemetry is
 /// present, mode is not hands-off `"auto"`, and no charging or discharging
@@ -2045,5 +2206,92 @@ Connection: close
 
         // 4. Default power_scale is 1 (1 W/unit on real Power Core 2.0 HiSolar hardware)
         assert_eq!(crate::config::ControlConfig::default().power_scale, 1);
+    }
+
+    #[test]
+    fn balance_charge_asymmetric_waterfilling_respects_fuse_limit() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.5;
+        c.fuse_margin_a = 1.0; // continuous target = 19.5 A/phase
+
+        let mut s = st_with(40.0);
+        s.meter.available = true;
+        s.meter.updated_at = 1_000;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        // L1 heavily loaded (14 A house), L2 & L3 lightly loaded (1 A each)
+        s.meter.current_a = [14.0, 1.0, 1.0];
+        s.meter.power_w = [3220, 230, 230];
+
+        let (inv_w, meter_w, note) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_002, 8000, [0, 0, 0]);
+        assert_eq!(inv_w, meter_w);
+        // L1 headroom: (19.5 - 14.0) * 230 = 1265 W
+        assert_eq!(meter_w[0], 1265);
+        // Remaining 6735 W splits across L2 & L3 (~3367/3368 W each, <= 3600 W)
+        assert_eq!(meter_w.iter().sum::<i32>(), 8000);
+        assert!(meter_w[1] <= 3600 && meter_w[2] <= 3600);
+        assert!(note.is_some());
+    }
+
+    #[test]
+    fn balance_charge_hard_spike_zeros_immediately() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.0; // hard spike > 26.6 A
+        c.fuse_margin_a = 1.0;
+
+        let mut s = st_with(40.0);
+        s.meter.available = true;
+        s.meter.updated_at = 1_000;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        s.meter.current_a = [27.0, 2.0, 2.0];
+        s.meter.power_w = [6210, 460, 460];
+
+        let (inv_w, meter_w, note) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_002, 6000, [2000, 2000, 2000]);
+        assert_eq!(inv_w, [0, 0, 0]);
+        assert_eq!(meter_w, [0, 0, 0]);
+        assert_eq!(note, Some("fuse: hard spike >133% -> 0 W"));
+    }
+
+    #[test]
+    fn balance_charge_stale_meter_two_stage_failsafe() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.5;
+        c.fuse_margin_a = 1.0;
+
+        let mut s = st_with(40.0);
+        s.meter.available = true;
+        s.meter.updated_at = 1_000;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+
+        // 16 s stale (>15 s, <=30 s) -> halve previous 6000 W -> 3000 W (1000 W/phase)
+        let (inv16, _, note16) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_016, 6000, [2000, 2000, 2000]);
+        assert_eq!(inv16, [1000, 1000, 1000]);
+        assert_eq!(note16, Some("fuse: meter stale >15s -> 50%"));
+
+        // 31 s stale (>30 s) -> 0 W
+        let (inv31, _, note31) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_031, 6000, [1000, 1000, 1000]);
+        assert_eq!(inv31, [0, 0, 0]);
+        assert_eq!(note31, Some("fuse: meter stale >30s -> 0 W"));
+    }
+
+    #[test]
+    fn balance_charge_respects_phase_map_permutation() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.0;
+        c.fuse_margin_a = 1.0; // target 19 A
+
+        let mut s = st_with(40.0);
+        s.meter.available = true;
+        s.meter.updated_at = 1_000;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        // Only meter L1 is loaded (15 A -> 920 W headroom); L2/L3 free
+        s.meter.current_a = [15.0, 0.0, 0.0];
+        s.meter.power_w = [3450, 0, 0];
+
+        // phase_map [2, 0, 1] -> L1 maps to inv2, L2 -> inv0, L3 -> inv1
+        let (inv_w, meter_w, _) = balance_charge_per_phase(&c, [2, 0, 1], &s, 1_001, 6000, [0, 0, 0]);
+        assert_eq!(meter_w[0], 920);
+        assert_eq!(inv_w[2], 920);
+        assert_eq!(inv_w[0], meter_w[1]);
+        assert_eq!(inv_w[1], meter_w[2]);
     }
 }

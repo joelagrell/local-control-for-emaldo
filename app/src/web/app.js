@@ -1102,6 +1102,8 @@ function fillSettingsFields(CFG) {
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
   $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  if ($("cfg_fuse_limit")) $("cfg_fuse_limit").value = po.fuse_limit_a ?? 0;
+  if ($("cfg_fuse_margin")) $("cfg_fuse_margin").value = po.fuse_margin_a ?? 1.0;
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
@@ -1228,6 +1230,8 @@ async function saveSettings() {
   const pol = c.policy || {};
   pol.reserve_percent = n("cfg_reserve", 15);
   pol.absolute_min_percent = n("cfg_absmin", 10);
+  if ($("cfg_fuse_limit")) pol.fuse_limit_a = n("cfg_fuse_limit", 0);
+  if ($("cfg_fuse_margin")) pol.fuse_margin_a = n("cfg_fuse_margin", 1.0);
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),

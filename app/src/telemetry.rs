@@ -216,6 +216,9 @@ pub struct MeterState {
     pub updated_at: u64,
     pub voltage_v: [f64; 3],
     pub current_a: [f64; 3],
+    /// Signed active power per phase, W (+ = import, - = export).
+    #[serde(default)]
+    pub power_w: [i32; 3],
     /// Grid import/export at the meter, W.
     pub import_w: f64,
     pub export_w: f64,

@@ -194,7 +194,7 @@ pub fn start(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval_secs.max(5)));
+                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
             }
         })
         .expect("spawn meter sampler");
@@ -207,6 +207,7 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             updated_at: r.at,
             voltage_v: r.voltage_v,
             current_a: r.current_a,
+            power_w: r.power_w,
             import_w: r.import_w as f64,
             export_w: r.export_w as f64,
             net_w: if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 },

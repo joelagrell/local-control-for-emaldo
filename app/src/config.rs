@@ -151,6 +151,9 @@ pub struct HardwareConfig {
     pub meter_slave: u8,
     #[serde(default = "default_meter_interval")]
     pub meter_interval_secs: u64,
+    /// Maps meter phase index [L1, L2, L3] (0..2) -> inverter port index (0..2).
+    #[serde(default = "default_phase_map")]
+    pub phase_map: [usize; 3],
     #[serde(default = "default_fb")]
     pub framebuffer: String,
     #[serde(default = "default_true")]
@@ -289,6 +292,13 @@ pub struct PolicyConfig {
     /// substitute for a certified anti-reflux device.
     #[serde(default)]
     pub grid_limit_w: i32,
+    /// Main fuse rating per phase in amps (0 = disabled, e.g. 20.5 for a 20 A
+    /// melting fuse with 1 A margin -> 19.5 A continuous target).
+    #[serde(default)]
+    pub fuse_limit_a: f64,
+    /// Continuous safety margin below `fuse_limit_a` (amps, default 1.0 A).
+    #[serde(default = "default_fuse_margin_a")]
+    pub fuse_margin_a: f64,
     /// e2e-compatible override: 96 slots x 15 min (PROTOCOL.md §8):
     /// 0x80 = no override, 0 = idle, 1..100 = charge to N%, 129..255 =
     /// discharge to (256-N)%. Empty = no override table.
@@ -554,6 +564,12 @@ fn default_override_default() -> u8 {
 fn default_power_scale() -> i32 {
     1
 }
+fn default_fuse_margin_a() -> f64 {
+    1.0
+}
+fn default_phase_map() -> [usize; 3] {
+    [0, 1, 2]
+}
 fn default_min_write_ms() -> u64 {
     5000
 }
@@ -574,6 +590,8 @@ impl Default for PolicyConfig {
             charge_limit_w: 0,
             discharge_limit_w: 0,
             grid_limit_w: 0,
+            fuse_limit_a: 0.0,
+            fuse_margin_a: default_fuse_margin_a(),
             override_slots: Vec::new(),
             override_repeat: false,
             override_until: 0,
@@ -995,6 +1013,7 @@ impl Default for HardwareConfig {
             meter_baud: default_meter_baud(),
             meter_slave: default_meter_slave(),
             meter_interval_secs: default_meter_interval(),
+            phase_map: default_phase_map(),
             framebuffer: default_fb(),
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
@@ -1376,6 +1395,9 @@ impl crate::policy::PolicySource for Store {
     }
     fn control(&self) -> ControlConfig {
         self.inner.read().unwrap().control.clone()
+    }
+    fn phase_map(&self) -> [usize; 3] {
+        self.inner.read().unwrap().hardware.phase_map
     }
     fn history_dir(&self) -> Option<std::path::PathBuf> {
         Some(self.dir())
