@@ -456,13 +456,23 @@ impl Poller {
             if let Some(p) = &snap.powers {
                 s.battery.power_w = p.battery_w as f64;
                 s.pv.power_w = p.pv_w as f64;
-                s.grid.net_w = p.grid_w as f64;
-                s.grid.import_w = p.grid_w.max(0) as f64;
-                s.grid.export_w = (-p.grid_w).max(0) as f64;
-                s.grid.source = "mcu".into();
-                s.grid.updated_at = crate::telemetry::now_unix();
-                s.load.net_w = p.load_w as f64;
-                s.load.derived = false; // direct inverter reading
+                let now = crate::telemetry::now_unix();
+                let meter_fresh =
+                    s.meter.available && now.saturating_sub(s.meter.updated_at) < 30;
+                if p.grid_valid && !meter_fresh {
+                    s.grid.net_w = p.grid_w as f64;
+                    s.grid.import_w = p.grid_w.max(0) as f64;
+                    s.grid.export_w = (-p.grid_w).max(0) as f64;
+                    s.grid.source = "mcu".into();
+                    s.grid.updated_at = now;
+                    s.load.net_w = p.load_w as f64;
+                    s.load.derived = false; // direct inverter reading
+                } else {
+                    if !p.grid_valid {
+                        s.load.derived = true;
+                    }
+                    crate::telemetry::derive_load(s);
+                }
                 s.mcu
                     .extra
                     .insert("ev_power_w".into(), p.ev_w.to_string());

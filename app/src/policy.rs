@@ -432,9 +432,12 @@ impl Engine {
             let reg = setpoint_w;
             // Send on change; refresh every keepalive_secs as a keepalive;
             // and retry every ~10 s while writes are enabled but the last
-            // attempt has not been verified (rate-limited, bus reconnect,
+            // sent attempt has not been verified (rate-limited, bus reconnect,
             // or externally changed hardware).
-            let verified = cs.confirmed_w == Some(reg);
+            let verified = match last_sent {
+                Some(sent) => cs.confirmed_w == Some(sent),
+                None => cs.confirmed_w == Some(reg),
+            };
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
@@ -453,11 +456,21 @@ impl Engine {
                     ticks_since_send = 0;
                     self.act.apply_per_phase(inv_w, &reason);
                 }
-            } else if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
-                last_sent = Some(reg);
-                last_sent_phases = None;
-                ticks_since_send = 0;
-                self.act.apply(reg, &reason);
+            } else {
+                let changed = match last_sent {
+                    None => true,
+                    Some(prev) => {
+                        (reg == 0 && prev != 0)
+                            || (reg != 0 && prev == 0)
+                            || (reg - prev).abs() >= 50
+                    }
+                };
+                if changed || ticks_since_send >= keepalive_ticks || retry {
+                    last_sent = Some(reg);
+                    last_sent_phases = None;
+                    ticks_since_send = 0;
+                    self.act.apply(reg, &reason);
+                }
             }
         }
     }
@@ -705,6 +718,37 @@ fn should_sleep(
     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
     if !have_battery {
         return false;
+    }
+    // Never power off the inverters mid-slot during an active discharge or
+    // cover-the-house slot while above the SoC floor/target — even if real-time
+    // house load momentarily drops to 0 W (e.g. PV surplus or brief dip).
+    // Sleep during discharge only when halted at the min-SoC floor or target.
+    if let Some(slot) = schedule_slot(cfg, now_i) {
+        if slot == 101 {
+            return false;
+        }
+        if slot >= 129 {
+            let target = (256 - slot as u32) as f64;
+            if st.battery.soc_percent > target && st.battery.soc_percent > discharge_floor(cfg) {
+                return false;
+            }
+        }
+    } else if cfg.mode == "discharge" {
+        if st.battery.soc_percent > discharge_floor(cfg) {
+            return false;
+        }
+    } else if cfg.mode == "optimize" {
+        if let Some(p) = plan {
+            let cur_intent = p
+                .slots
+                .iter()
+                .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                .map(|s| s.intent)
+                .unwrap_or(p.now_intent);
+            if cur_intent == Intent::Discharge && st.battery.soc_percent > discharge_floor(cfg) {
+                return false;
+            }
+        }
     }
     let slot_end = now_i - now_i.rem_euclid(900) + 900;
     let mut prewake = false;
@@ -2293,5 +2337,70 @@ Connection: close
         assert_eq!(inv_w[2], 920);
         assert_eq!(inv_w[0], meter_w[1]);
         assert_eq!(inv_w[1], meter_w[2]);
+    }
+
+    #[test]
+    fn should_sleep_stays_awake_during_active_discharge_zero_load_but_sleeps_at_floor() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+
+        let now_i = 1_796_616_000i64; // exact 15-min slot boundary
+        let mut s_mid = st_with(60.0);
+        s_mid.battery.modules = 3;
+        let mut s_floor = st_with(10.0);
+        s_floor.battery.modules = 3;
+
+        // 1. Manual mode = "discharge", reserve = 10%
+        let mut c = cfg_opt();
+        c.mode = "discharge".into();
+        c.sleep.enabled = true;
+        c.reserve_percent = 10.0;
+        assert!(
+            !should_sleep(&c, &s_mid, now_i, None, 0),
+            "active manual discharge above floor must NOT sleep on temporary 0 W load"
+        );
+        assert!(
+            should_sleep(&c, &s_floor, now_i, None, 0),
+            "manual discharge at min-SoC floor must sleep"
+        );
+
+        // 2. Scheduled override discharge to 5% (0xfb = 251 -> 256 - 251 = 5%)
+        let mut c_sched = cfg_opt();
+        c_sched.sleep.enabled = true;
+        c_sched.reserve_percent = 10.0;
+        c_sched.override_slots = vec![0xfbu8; 96];
+        c_sched.override_repeat = true;
+        assert!(
+            !should_sleep(&c_sched, &s_mid, now_i, None, 0),
+            "active scheduled discharge above floor/target must NOT sleep on temporary 0 W load"
+        );
+        assert!(
+            should_sleep(&c_sched, &s_floor, now_i, None, 0),
+            "scheduled discharge at reserve floor must sleep"
+        );
+
+        // 3. Optimize mode with Intent::Discharge slot
+        let mut c_opt = cfg_opt();
+        c_opt.sleep.enabled = true;
+        c_opt.reserve_percent = 10.0;
+        let plan = Plan {
+            now_intent: Intent::Discharge,
+            slots: vec![PlanSlot {
+                start: now_i,
+                intent: Intent::Discharge,
+                power_w: -1000.0,
+                price: 2.0,
+                pv_w: 0.0,
+                estimated: false,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !should_sleep(&c_opt, &s_mid, now_i, Some(&plan), 0),
+            "active optimize discharge above floor must NOT sleep on temporary 0 W load"
+        );
+        assert!(
+            should_sleep(&c_opt, &s_floor, now_i, Some(&plan), 0),
+            "optimize discharge at min-SoC floor must sleep"
+        );
     }
 }

@@ -216,22 +216,16 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             import_kwh: c.import_wh / 1000.0,
             export_kwh: c.export_wh / 1000.0,
         };
-        // Mirror the meter into the main grid view while no fresher
-        // MCU/inverter power reading exists. This used to be gated on
-        // "import == 0 && export == 0", which froze st.grid at the FIRST
-        // mirrored value forever — the optimizer then steered with
-        // hours-old grid/load data (live 2026-11-30: grid pinned at 545 W
-        // through an 8 kW charge). Source-aware instead: the MCU path
-        // wins only while it is actually delivering.
-        let mcu_fresh = st.grid.source == "mcu"
-            && r.at.saturating_sub(st.grid.updated_at) < 60;
-        if !mcu_fresh {
-            st.grid.import_w = r.import_w as f64;
-            st.grid.export_w = r.export_w as f64;
-            st.grid.net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
-            st.grid.source = "meter".into();
-            st.grid.updated_at = r.at;
-        }
+        // Always mirror the RS485 b-sensor into the main grid view: when
+        // polling it is the authoritative 1 W-resolution grid meter (unlike
+        // MCU snapshots which have grid_valid=false / grid_w=0 when no
+        // internal CT is fitted).
+        st.grid.import_w = r.import_w as f64;
+        st.grid.export_w = r.export_w as f64;
+        st.grid.net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+        st.grid.source = "meter".into();
+        st.grid.updated_at = r.at;
+        st.load.derived = true;
         crate::telemetry::derive_load(st);
     });
 }
@@ -305,5 +299,33 @@ mod tests {
             3600,
         );
         assert!(c.import_wh <= 250.0 + 1.0, "wh {}", c.import_wh);
+    }
+
+    #[test]
+    fn publish_overrides_mcu_grid_and_derives_load() {
+        let telem = crate::telemetry::Store::new();
+        telem.update(|s| {
+            s.grid.source = "mcu".into();
+            s.grid.net_w = 0.0;
+            s.grid.updated_at = 1000;
+            s.battery.power_w = -800.0;
+            s.load.net_w = 0.0;
+            s.load.derived = false;
+        });
+        let r = MeterReading {
+            at: 1002,
+            import_w: 900,
+            export_w: 0,
+            total_w: 900,
+            total_reg_w: 900,
+            ..Default::default()
+        };
+        publish(&telem, &Counters::default(), &r);
+        let st = telem.current();
+        assert_eq!(st.grid.source, "meter");
+        assert_eq!(st.grid.net_w, 900.0);
+        // house load = pv(0) + grid(900) - battery(-800) = 1700 W
+        assert_eq!(st.load.net_w, 1700.0);
+        assert!(st.load.derived);
     }
 }
