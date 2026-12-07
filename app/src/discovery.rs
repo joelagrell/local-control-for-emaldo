@@ -313,17 +313,23 @@ pub fn publish_discovery(
     add("sensor", "load_net_power", "Load net power", serde_json::json!({
         "stat_t": format!("{base}/load/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
     if st.prices.enabled || !st.prices.today.is_empty() {
+        let cur = if st.prices.currency.is_empty() {
+            "EUR"
+        } else {
+            st.prices.currency.as_str()
+        };
+        let unit = format!("{cur}/kWh");
         add("sensor", "price_today_mean", "Price today (mean)", serde_json::json!({
             "stat_t": format!("{base}/prices/today_mean_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": unit, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:currency-eur"}));
         add("sensor", "price_tomorrow_mean", "Price tomorrow (mean)", serde_json::json!({
             "stat_t": format!("{base}/prices/tomorrow_mean_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": unit, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:currency-eur"}));
         add("sensor", "price_next", "Spot price (current slot)", serde_json::json!({
             "stat_t": format!("{base}/prices/next_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": unit, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:flash"}));
     }
     if st.policy.mode == "optimize" {

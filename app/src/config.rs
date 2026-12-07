@@ -355,7 +355,7 @@ impl Default for SleepConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_slots: 4,
+            min_slots: 1,
             reassert_secs: 3,
             mcu_dir: "/sys/class/mcu/mcu1".into(),
             prewake_secs: 60,

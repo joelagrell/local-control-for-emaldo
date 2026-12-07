@@ -486,12 +486,12 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div><label>Tariff model</label><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div>
       <div><label>Preset</label><select id="cfg_tariff_preset">
         <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
-      <div><label>Import markup (EUR/kWh)</label><input id="cfg_tariff_markup" type="number" step="0.001" title="Everything charged on top of the spot price per kWh: energy tax, grid tariff and the retailer's margin"></div>
-      <div id="tariff_extra_row"><label>With the DK hourly tariff: other charges (EUR/kWh)</label><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div>
+      <div><label>Import markup (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_tariff_markup" type="number" step="0.001" title="Everything charged on top of the spot price per kWh: energy tax, grid tariff and the retailer's margin"></div>
+      <div id="tariff_extra_row"><label>With the DK hourly tariff: other charges (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div>
       <div><label>VAT rate (e.g. 0.25)</label><input id="cfg_tariff_vat" type="number" step="0.001"></div>
       <div><label><input id="cfg_tariff_vat_import" type="checkbox"> VAT on import</label></div>
-      <div><label>Export fee (EUR/kWh)</label><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
-      <div><label>Export floor (EUR/kWh)</label><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
+      <div><label>Export fee (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
+      <div><label>Export floor (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
     </div>
     <div class="row" id="eds_row" data-dk>
       <div><label>DK netselskab (exact name)</label><input id="eds_owner" placeholder="TREFOR El-net Øst A/S"></div>
@@ -501,7 +501,7 @@ body:not(.adv) [data-adv] { display:none !important; }
     <h3>Planner</h3>
     <div class="row">
       <div><label>Planner</label><select id="cfg_planner"><option value="greedy">Greedy (default)</option><option value="dp">DP (cost-optimal)</option></select></div>
-      <div><label>Wear cost (EUR/kWh)</label><input id="cfg_wear" type="number" step="0.001"></div>
+      <div><label>Wear cost (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_wear" type="number" step="0.001"></div>
       <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
       <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label></div>
     </div>
@@ -514,7 +514,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="10"></div>
       <div data-adv><label>Optimizer: margin from absolute min to plan down to (%)</label><input id="cfg_opt_margin" type="number" step="1" value="0"></div>
       <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle (switches the inverters off in quiet hours — saves the ~170 W standby draw)</label></div>
-      <div data-adv><label>Optimizer: min price spread (EUR/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
+      <div data-adv><label>Optimizer: min price spread (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
       <div data-adv><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>
       <div data-adv><label>Optimizer: max charge to SOC (%)</label><input id="cfg_opt_max" type="number" value="100"></div>
       <div data-adv><label>CAN listen (BMS)</label><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div>

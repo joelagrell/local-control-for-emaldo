@@ -270,8 +270,7 @@ impl Engine {
             // For the plain-language summary in optimize mode: the current
             // slot's intent and price (the reason string alone doesn't say).
             let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
-            // Sleep mode: the plan's sleep slots switch the inverters off.
-            let mut want_sleep = false;
+            let mut active_plan: Option<crate::optimizer::Plan> = None;
             if cfg.mode == "optimize" {
                 // Don't act until we have a real SOC (CAN/battery present);
                 // otherwise the optimizer sees 0% and only wants to charge.
@@ -321,45 +320,15 @@ impl Engine {
                     .or(Some((plan.now_intent, 0.0)));
                 // A schedule override is a hard constraint: the active
                 // slot's action beats the optimizer's plan.
-                let override_active = schedule_slot(&cfg, now as i64).is_some();
                 let (w, r) = match schedule_slot(&cfg, now as i64)
                     .and_then(|s| override_setpoint(&cfg, &st, s))
                 {
                     Some((ow, or)) => (ow, or),
                     None => (w, r),
                 };
-                // Sleep: only the plan's sleep slots qualify. An active
-                // schedule override keeps the unit awake, as does the
-                // pre-wake window before the next non-sleep slot (the
-                // inverters need ~25 s to boot and answer Modbus again).
-                // The absolute-min floor deliberately does NOT block
-                // sleep: a sleeping battery loses nothing at all, which
-                // is a better defence than the grid-paid hold — the hold
-                // only runs in awake slots.
-                if self.sleep.is_some() && cfg.sleep.enabled {
-                    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                    let cur = plan.slots.iter().find(|s| s.start <= now_i && s.start + 900 > now_i);
-                    let mut prewake = false;
-                    if let Some(c) = cur {
-                        let end = c.start + 900;
-                        if end - now_i <= cfg.sleep.prewake_secs as i64 {
-                            prewake = plan
-                                .slots
-                                .iter()
-                                .find(|s| s.start >= end)
-                                .map(|n| n.intent != crate::optimizer::Intent::Sleep)
-                                .unwrap_or(false);
-                        }
-                    }
-                    want_sleep = cur
-                        .map(|c| c.intent == crate::optimizer::Intent::Sleep)
-                        .unwrap_or(false)
-                        && !override_active
-                        && have_battery
-                        && !prewake;
-                }
                 setpoint_w = w;
                 reason = r;
+                active_plan = Some(plan.clone());
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
                 plan_cache = None;
@@ -367,6 +336,13 @@ impl Engine {
                 setpoint_w = w;
                 reason = r;
             }
+            // Sleep mode: whenever no charging/discharging is active in the
+            // current 15-min slot (idle mode, scheduled idle, resting plan
+            // slot, or discharge halted at min-SoC floor), switch the
+            // inverters off unless the pre-wake window before an active next
+            // slot has begun.
+            let want_sleep = self.sleep.is_some()
+                && should_sleep(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w);
             // Absolute-minimum defence, applied to whatever the mode/plan
             // produced. Mode "auto" is hands-off (no writes at all); the
             // watchdog above still wins with setpoint 0.
@@ -379,7 +355,12 @@ impl Engine {
             // battery loses nothing, so it needs no grid-paid hold — sleep
             // IS the absolute-min defence while it lasts.
             let (setpoint_w, reason) = if want_sleep {
-                (0, "sleep: planned slot, inverters off".to_string())
+                let msg = if st.battery.soc_percent <= discharge_floor(&cfg) {
+                    "sleep: min SoC reached, inverters off"
+                } else {
+                    "sleep: idle slot, inverters off"
+                };
+                (0, msg.to_string())
             } else {
                 (setpoint_w, reason)
             };
@@ -542,6 +523,56 @@ fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
 /// None for the invalid 101..=127 range (the caller keeps its own
 /// action). The discharge side honours the same floor as every other
 /// discharge; the absolute-min defence wraps the result afterwards.
+/// Decide whether the inverters should be powered off (sleep) in the
+/// current tick: true whenever sleep is enabled, battery telemetry is
+/// present, mode is not hands-off `"auto"`, and no charging or discharging
+/// is active (`setpoint_w == 0`) — including `mode = "idle"`, scheduled
+/// `idle` overrides, resting optimizer slots, AND `discharge` slots halted
+/// at the min-SoC floor. Stays awake during `prewake_secs` before a next
+/// 15-min slot that will actually be active.
+fn should_sleep(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now_i: i64,
+    plan: Option<&crate::optimizer::Plan>,
+    setpoint_w: i32,
+) -> bool {
+    use crate::optimizer::Intent;
+    if !cfg.sleep.enabled || cfg.mode == "auto" || setpoint_w != 0 {
+        return false;
+    }
+    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+    if !have_battery {
+        return false;
+    }
+    let slot_end = now_i - now_i.rem_euclid(900) + 900;
+    let mut prewake = false;
+    if slot_end - now_i <= cfg.sleep.prewake_secs as i64 {
+        if let Some(s) = schedule_slot(cfg, slot_end) {
+            if let Some((nw, _)) = override_setpoint(cfg, st, s) {
+                prewake = nw != 0;
+            }
+        } else if cfg.mode == "optimize" {
+            if let Some(p) = plan {
+                prewake = p
+                    .slots
+                    .iter()
+                    .find(|s| s.start >= slot_end)
+                    .map(|n| match n.intent {
+                        Intent::Charge | Intent::Hold => true,
+                        Intent::SelfUse => n.power_w > 0.0,
+                        Intent::Discharge => st.battery.soc_percent > discharge_floor(cfg),
+                        Intent::Sleep | Intent::Idle => false,
+                    })
+                    .unwrap_or(false);
+            }
+        } else if cfg.mode == "charge" {
+            prewake = st.battery.soc_percent < cfg.override_high as f64;
+        }
+    }
+    !prewake
+}
+
 fn override_setpoint(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
@@ -562,8 +593,14 @@ fn override_setpoint(
         _ => {
             let target = (256 - slot as u32) as f64;
             if soc > target && soc > discharge_floor(p) {
+                let w = if !p.optimizer.sell_from_battery && st.meter.available {
+                    let house = st.grid.net_w - st.battery.power_w;
+                    -((house.max(0.0).round() as i32).min(p.discharge_limit_w.max(0)))
+                } else {
+                    -p.discharge_limit_w.max(0)
+                };
                 Some((
-                    -p.discharge_limit_w.max(0),
+                    w,
                     format!("schedule override: discharge to {target:.0}% (soc {soc:.0}%)"),
                 ))
             } else {
@@ -628,9 +665,14 @@ fn plain_summary(
             format!("{} W", w.abs())
         }
     };
+    let cur = if st.prices.currency.is_empty() {
+        "EUR"
+    } else {
+        st.prices.currency.as_str()
+    };
     let price_note = |p: f64| {
         if p > 0.0 {
-            format!(" ({p:.2} EUR/kWh)")
+            format!(" ({p:.2} {cur}/kWh)")
         } else {
             String::new()
         }
@@ -1163,6 +1205,9 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
         "discharge" => {
             if soc <= discharge_floor(p) {
                 0
+            } else if !p.optimizer.sell_from_battery && st.meter.available {
+                let house = st.grid.net_w - st.battery.power_w;
+                -((house.max(0.0).round() as i32).min(p.discharge_limit_w.max(0)))
             } else {
                 -p.discharge_limit_w.max(0)
             }
@@ -1844,5 +1889,94 @@ Connection: close
             p.slots.iter().map(|s| (s.start, s.power_w as i32)).collect()
         };
         assert_ne!(sig(&g), sig(&d), "greedy and dp produced identical plans");
+    }
+
+    #[test]
+    fn should_sleep_on_idle_mode_schedule_idle_and_min_soc() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let mut s = st_with(50.0);
+        s.battery.modules = 3;
+        let now_i: i64 = 1_700_000_100; // well before slot end
+
+        // 1. mode = "idle" sleeps immediately
+        let mut c = cfg_opt();
+        c.mode = "idle".into();
+        c.sleep.enabled = true;
+        assert!(should_sleep(&c, &s, now_i, None, 0));
+
+        // 2. mode = "auto" never sleeps
+        c.mode = "auto".into();
+        assert!(!should_sleep(&c, &s, now_i, None, 0));
+
+        // 3. optimize mode with Day Schedule 0x00 forced-idle override sleeps
+        c.mode = "optimize".into();
+        c.override_slots = vec![0x00; 96];
+        c.override_repeat = true;
+        assert!(should_sleep(&c, &s, now_i, None, 0));
+
+        // 4. discharge halted at min-SoC floor sleeps even if planner says Discharge
+        c.override_slots.clear();
+        c.reserve_percent = 10.0;
+        s.battery.soc_percent = 10.0; // at floor
+        let slot_start = now_i - now_i.rem_euclid(900);
+        let plan = Plan {
+            slots: vec![
+                PlanSlot { start: slot_start, price: 3.0, pv_w: 0.0, intent: Intent::Discharge, power_w: -1000.0, estimated: false },
+                PlanSlot { start: slot_start + 900, price: 3.2, pv_w: 0.0, intent: Intent::Discharge, power_w: -1000.0, estimated: false },
+            ],
+            now_intent: Intent::Discharge,
+            now_power_w: -1000,
+            ..Default::default()
+        };
+        // current_action clamps w to 0 at floor -> should_sleep returns true even in prewake window
+        let prewake_now = slot_start + 900 - 20;
+        assert!(should_sleep(&c, &s, prewake_now, Some(&plan), 0));
+
+        // 5. prewake wakes before an active Charge slot
+        let plan_chg = Plan {
+            slots: vec![
+                PlanSlot { start: slot_start, price: 2.5, pv_w: 0.0, intent: Intent::Sleep, power_w: 0.0, estimated: false },
+                PlanSlot { start: slot_start + 900, price: 1.5, pv_w: 0.0, intent: Intent::Charge, power_w: 4000.0, estimated: false },
+            ],
+            now_intent: Intent::Sleep,
+            now_power_w: 0,
+            ..Default::default()
+        };
+        assert!(!should_sleep(&c, &s, prewake_now, Some(&plan_chg), 0));
+        assert!(should_sleep(&c, &s, slot_start + 100, Some(&plan_chg), 0));
+    }
+
+    #[test]
+    fn scheduled_discharge_follows_realtime_house_load() {
+        let mut c = cfg_opt();
+        c.discharge_limit_w = 8000;
+        c.reserve_percent = 7.0;
+        c.optimizer.sell_from_battery = false;
+
+        let mut s = st_with(50.0);
+        s.meter.available = true;
+        // Heat pump + house drawing 1700 W while battery is currently supplying 460 W (-460 W)
+        // -> grid shows 1240 W import -> true house = 1240 - (-460) = 1700 W
+        s.grid.net_w = 1240.0;
+        s.battery.power_w = -460.0;
+
+        // Day Schedule discharge down to 10% (256 - 10 = 246)
+        let (w, _) = override_setpoint(&c, &s, 246).unwrap();
+        assert_eq!(w, -1700, "scheduled discharge must cover 1700 W real-time house load");
+
+        // With sell_from_battery = true, discharge uses full discharge_limit_w
+        c.optimizer.sell_from_battery = true;
+        let (w_sell, _) = override_setpoint(&c, &s, 246).unwrap();
+        assert_eq!(w_sell, -8000);
+    }
+
+    #[test]
+    fn plain_summary_uses_configured_currency() {
+        use crate::optimizer::Intent;
+        let c = cfg_opt();
+        let mut s = st_with(50.0);
+        s.prices.currency = "SEK".into();
+        let sum = plain_summary(&c, &s, -1500, "dp: ...", Some((Intent::Discharge, 2.88)));
+        assert!(sum.contains("2.88 SEK/kWh"), "expected SEK/kWh in: {sum}");
     }
 }

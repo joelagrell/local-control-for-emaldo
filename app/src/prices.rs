@@ -379,9 +379,10 @@ pub fn start(
                     Ok(p) => {
                         publish(&telem, &p, offset);
                         telem.add_event("info", "prices", format!(
-                            "{} {}: {} slots, today mean {:?} EUR/MWh",
+                            "{} {}: {} slots, today mean {:?} {}/MWh",
                             p.delivery_area, p.currency, p.slots.len(),
-                            p.day_mean(&p.today, offset).map(|v| (v * 100.0).round() / 100.0)));
+                            p.day_mean(&p.today, offset).map(|v| (v * 100.0).round() / 100.0),
+                            p.currency));
                         last_ok = Some(p);
                         delay = refresh_secs.max(300);
                     }

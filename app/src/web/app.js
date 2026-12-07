@@ -453,10 +453,19 @@ function renderBridgeExtras(s) {
 
 // ---------------------------------------------------------------- driver
 
+let activeCur = "EUR";
+function setActiveCurrency(c) {
+  const v = (c || "").trim();
+  if (!v) return;
+  activeCur = v;
+  document.querySelectorAll(".cur-unit").forEach((el) => { el.textContent = activeCur; });
+}
+
 function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
   window.LASTSTATE = st;
+  if (st.prices && st.prices.currency) setActiveCurrency(st.prices.currency);
   const pv   = (st.pv && st.pv.power_w) || 0;
   const grid = (st.grid && st.grid.net_w) || 0;
   const bat  = st.battery.power_w || 0;
@@ -793,7 +802,7 @@ function renderPlanner(st) {
   const pmid = (pmin + pmax) / 2;
   const axis = (v) => '<text x="6" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
   g += axis(pmax) + axis(pmid) + axis(pmin);
-  g += '<text x="6" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">EUR/kWh</text>';
+  g += '<text x="6" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + activeCur + '/kWh</text>';
   g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
   // Projected battery trajectory (dashed): integrate the plan's slot powers
   // from the current SOC, so the whole charge/discharge/sleep story is
@@ -813,7 +822,7 @@ function renderPlanner(st) {
     });
   }
   svg.innerHTML = g;
-  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %"
+  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " " + activeCur + "/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %"
     + (estIdx >= 0 ? " · prices after midnight are ESTIMATED (today's curve repeated; day-ahead publishes around midday)" : "");
 }
 
@@ -1073,6 +1082,7 @@ function fillSettingsFields(CFG) {
   $("cfg_prices_enabled").value = String(!!pr.enabled);
   $("cfg_prices_area").value = pr.area || "";
   $("cfg_prices_currency").value = pr.currency || "EUR";
+  setActiveCurrency(pr.currency || "EUR");
   $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
   $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
   $("cfg_solar_enabled").value = String(!!so.enabled);
@@ -1345,9 +1355,10 @@ function wireDriverSettings() {
     const j = r.j || {};
     if (r.ok && j.no_battery) {
       const f = (x) => (x == null ? "?" : x.toFixed(2));
-      msg("backtest_msg", "no battery €" + f(j.no_battery.cost_eur) + " · greedy €" + f(j.greedy.cost_eur)
-        + " (saves €" + f(j.greedy_saving_eur) + ") · DP €" + f(j.dp.cost_eur) + " (saves €" + f(j.dp_saving_eur)
-        + "; DP vs greedy €" + f(j.dp_vs_greedy_eur) + ")");
+      const pfx = activeCur === "EUR" ? "€" : (activeCur + " ");
+      msg("backtest_msg", "no battery " + pfx + f(j.no_battery.cost_eur) + " · greedy " + pfx + f(j.greedy.cost_eur)
+        + " (saves " + pfx + f(j.greedy_saving_eur) + ") · DP " + pfx + f(j.dp.cost_eur) + " (saves " + pfx + f(j.dp_saving_eur)
+        + "; DP vs greedy " + pfx + f(j.dp_vs_greedy_eur) + ")");
     } else { msg("backtest_msg", "failed: " + (j.error || r.status), "warn"); }
   });
   $("do-walk").addEventListener("click", async () => {
