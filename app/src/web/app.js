@@ -522,9 +522,14 @@ function renderDriverState(st) {
   const packs = (st.can && st.can.batteries) || [];
   if (packs.length) {
     tree += treeGroup("Packs (" + packs.length + ")",
-      packs.map((x) => treeRow("Pack " + x.cabinet + "·" + x.position,
-        (x.soc_percent || 0) + "% · " + ((x.voltage_mv || 0) / 1000).toFixed(2) + " V · " +
-        ((x.current_ma || 0) / 1000).toFixed(2) + " A")).join(""), false);
+      packs.map((x) => {
+        const temp = (x.temp_max_c > 0)
+          ? " · " + (((x.temp_min_c || 0) + (x.temp_max_c || 0)) / 2).toFixed(1) + " °C"
+          : "";
+        return treeRow("Pack " + x.cabinet + "·" + x.position,
+          (x.soc_percent || 0) + "% · " + ((x.voltage_mv || 0) / 1000).toFixed(2) + " V · " +
+          ((x.current_ma || 0) / 1000).toFixed(2) + " A" + temp);
+      }).join(""), false);
   }
   let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, i.running ? "running" : "off")).join("");
   inv += treeRow("MCU", (st.mcu && st.mcu.present) ? "present" : "absent");

@@ -1186,25 +1186,71 @@ fn main() {
     };
     start_mqtt();
 
-    // Republish state changes to MQTT.
+    // Republish state changes to MQTT (and refresh HA discovery configs when
+    // dynamic capabilities like CAN battery packs, prices currency, meter,
+    // solar or optimizer mode first become available after boot).
     {
         let mqtt_client = mqtt_client.clone();
         let store = store.clone();
+        let telem_pub = telem.clone();
+        let dev_id = dev_id.clone();
         let rx = telem.subscribe();
         std::thread::Builder::new()
             .name("mqtt-pub".into())
-            .spawn(move || loop {
-                match rx.recv() {
-                    Ok(st) => {
-                        let cfg = store.get();
-                        if cfg.mqtt.broker_url.is_empty() {
-                            continue;
+            .spawn(move || {
+                let mut last_disc_sig: Option<(String, bool, String, bool, bool, usize, usize)> =
+                    None;
+                loop {
+                    match rx.recv() {
+                        Ok(st) => {
+                            let cfg = store.get();
+                            if cfg.mqtt.broker_url.is_empty() {
+                                continue;
+                            }
+                            if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
+                                if cfg.mqtt.ha_discovery {
+                                    let sig = (
+                                        st.policy.mode.clone(),
+                                        st.prices.enabled || !st.prices.today.is_empty(),
+                                        st.prices.currency.clone(),
+                                        st.meter.available,
+                                        st.solar.enabled,
+                                        st.inverters.len(),
+                                        st.can.batteries.len(),
+                                    );
+                                    if last_disc_sig.as_ref() != Some(&sig) {
+                                        let name = if cfg.device.name.is_empty() {
+                                            "Emaldo Power Core".to_string()
+                                        } else {
+                                            cfg.device.name.clone()
+                                        };
+                                        let n = discovery::publish_discovery(
+                                            mc,
+                                            &cfg.mqtt.discovery_prefix,
+                                            &dev_id,
+                                            &name,
+                                            &st,
+                                            &cfg.mqtt.topic_prefix,
+                                            &cfg.mqtt.unique_prefix,
+                                        );
+                                        telem_pub.add_event(
+                                            "info",
+                                            "mqtt",
+                                            format!("published {n} discovery configs"),
+                                        );
+                                        last_disc_sig = Some(sig);
+                                    }
+                                }
+                                discovery::publish_state(
+                                    mc,
+                                    &cfg.mqtt.topic_prefix,
+                                    &st,
+                                    &cfg.policy,
+                                );
+                            }
                         }
-                        if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
-                            discovery::publish_state(mc, &cfg.mqtt.topic_prefix, &st, &cfg.policy);
-                        }
+                        Err(_) => return,
                     }
-                    Err(_) => return,
                 }
             })
             .expect("spawn mqtt-pub thread");

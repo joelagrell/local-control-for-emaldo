@@ -81,7 +81,16 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     );
     if let Some(v) = optimizer_values(st) {
         for (t, val) in v {
-            p(t.as_str(), val);
+            if t == "sleep/sleeping" {
+                let raw = if st.sleep.sleeping {
+                    b"ON".as_slice()
+                } else {
+                    b"OFF".as_slice()
+                };
+                c.publish(&format!("{base}/{t}"), raw, 0);
+            } else {
+                p(t.as_str(), val);
+            }
         }
     }
     p("grid/net_w", st.grid.net_w.into());
@@ -142,6 +151,15 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             inv.frequency_hz.into(),
         );
         p(&format!("inverter/{}/running", inv.index), inv.running.into());
+    }
+    for pack in &st.can.batteries {
+        if pack.temp_min_c.is_finite() && pack.temp_max_c.is_finite() && pack.temp_max_c > 0.0 {
+            let temp_c = ((pack.temp_min_c + pack.temp_max_c) / 2.0 * 10.0).round() / 10.0;
+            p(
+                &format!("pack/{}_{}/temp_c", pack.cabinet, pack.position),
+                temp_c.into(),
+            );
+        }
     }
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
@@ -276,6 +294,8 @@ pub fn publish_discovery(
         }));
         add("binary_sensor", "inverter_sleep", "Inverter sleep", serde_json::json!({
             "stat_t": format!("{base}/sleep/sleeping"),
+            "pl_on": "ON",
+            "pl_off": "OFF",
             "icon": "mdi:sleep"}));
     }
     // ---- Controls (HA writes to cmd_t, the bridge dispatches) -------------
@@ -342,13 +362,18 @@ pub fn publish_discovery(
             "icon": "mdi:flash"}));
     }
     if st.policy.mode == "optimize" {
+        let cur = if st.prices.currency.is_empty() {
+            "EUR"
+        } else {
+            st.prices.currency.as_str()
+        };
         add("sensor", "plan_power", "Optimizer setpoint", serde_json::json!({
             "stat_t": format!("{base}/plan/now_power_w"), "unit_of_meas": "W",
             "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:battery-sync"}));
         add("sensor", "plan_intent", "Optimizer intent", serde_json::json!({
             "stat_t": format!("{base}/plan/now_intent"), "icon": "mdi:state-machine"}));
         add("sensor", "plan_est_saving", "Optimizer est. saving", serde_json::json!({
-            "stat_t": format!("{base}/plan/est_saving_eur"), "unit_of_meas": "EUR",
+            "stat_t": format!("{base}/plan/est_saving_eur"), "unit_of_meas": cur,
             "dev_cla": "monetary", "stat_cla": "measurement", "icon": "mdi:cash-plus"}));
     }
     if st.meter.available {
@@ -383,6 +408,20 @@ pub fn publish_discovery(
             serde_json::json!({
                 "stat_t": format!("{base}/inverter/{}/power_w", inv.index),
                 "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
+        );
+    }
+    for pack in &st.can.batteries {
+        add(
+            "sensor",
+            &format!("battery_pack_{}_{}_temp", pack.cabinet, pack.position),
+            &format!("Battery pack {}.{} temperature", pack.cabinet, pack.position),
+            serde_json::json!({
+                "stat_t": format!("{base}/pack/{}_{}/temp_c", pack.cabinet, pack.position),
+                "unit_of_meas": "°C",
+                "dev_cla": "temperature",
+                "stat_cla": "measurement",
+                "icon": "mdi:thermometer",
+            }),
         );
     }
     let mut n = 0usize;
