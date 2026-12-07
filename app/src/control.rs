@@ -222,7 +222,27 @@ impl Controller {
     }
 
     fn worker(&self, rx: Receiver<WriteRequest>) {
-        for req in rx {
+        let mut pending: VecDeque<WriteRequest> = VecDeque::new();
+        loop {
+            let mut req = match pending.pop_front() {
+                Some(r) => r,
+                None => match rx.recv() {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
+            };
+            // Coalesce stale queued policy writes for the same register:
+            // when a slow Modbus write finishes, jump straight to the latest
+            // policy target instead of burning the rate-limit on superseded values.
+            if req.source == "policy" {
+                while let Ok(next) = rx.try_recv() {
+                    if next.source == "policy" && next.register == req.register {
+                        req = next;
+                    } else {
+                        pending.push_back(next);
+                    }
+                }
+            }
             let rec = self.process(&req);
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
@@ -232,7 +252,10 @@ impl Controller {
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
                 st.verified.insert(req.register, req.value);
-            } else if rec.result.starts_with("partial:") || rec.result.starts_with("error:") {
+            } else if rec.result.starts_with("partial:")
+                || rec.result.starts_with("error:")
+                || rec.result.starts_with("waiting:")
+            {
                 // Invalidate stale confirmation (e.g. an inverter still booting
                 // after waking from sleep) so the policy loop retries every 10 s
                 // until all inverters confirm.
@@ -314,6 +337,15 @@ impl Controller {
             self.telem.add_event("info", "control", format!(
                 "DRY-RUN write {}={} ({}, {}): not sent (control.writes_enabled=false)",
                 spec.name, req.value, req.source, req.reason));
+            return rec;
+        }
+        // Gate 4b: inverters waking up / bus not connected yet — avoid noisy
+        // error logs while serial ports are re-enumerating after sleep.
+        if !self.bus.is_connected() {
+            rec.result = "waiting: bus not connected".into();
+            self.telem.add_event("info", "control", format!(
+                "waiting to write {}={} ({}): inverter bus not connected yet",
+                spec.name, req.value, req.source));
             return rec;
         }
         // Gate 5: snapshot before the first real write.

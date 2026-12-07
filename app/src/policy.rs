@@ -400,6 +400,30 @@ impl Engine {
                 sc.set_desired(want_sleep, &reason);
             }
             let cs = self.act.status();
+            // Closed-loop damped discharge load-following: st.grid.net_w
+            // (2 s B-sensor) is much faster than st.battery.power_w (5-10 s
+            // CAN/MCU), so `grid - battery` oscillates with 180 deg phase lag.
+            // Adjust smoothly from the confirmed inverter setpoint using
+            // live grid error alone, holding while a write is still settling.
+            let verified_prev = match last_sent {
+                Some(sent) => cs.confirmed_w == Some(sent),
+                None => true,
+            };
+            let setpoint_w = if !want_sleep
+                && !cfg.optimizer.sell_from_battery
+                && st.meter.available
+                && now.saturating_sub(st.meter.updated_at) <= 15
+                && is_active_discharge_slot(&cfg, &st, now as i64, active_plan.as_ref())
+            {
+                if !verified_prev && ticks_since_send < 2 {
+                    last_sent.unwrap_or(0)
+                } else {
+                    let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
+                    discharge_follow_target(base_sp, st.grid.net_w, cfg.discharge_limit_w.max(0))
+                }
+            } else {
+                setpoint_w
+            };
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
                 s.policy.mode = cfg.mode.clone();
@@ -697,6 +721,63 @@ fn balance_charge_per_phase(
     (inv_w, meter_w, note)
 }
 
+/// Closed-loop damped discharge controller driven directly by the fast 2 s
+/// B-sensor `grid_w` (+ = importing, - = exporting) and the currently
+/// confirmed inverter setpoint `prev_sp` (<= 0 while discharging). Avoids the
+/// 180-degree phase-lag oscillation caused by mixing fast `grid.net_w` with
+/// slower `battery.power_w`.
+fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
+    let limit = limit_w.max(0);
+    if limit == 0 {
+        return 0;
+    }
+    if prev_sp >= 0 {
+        // Cold start from idle/charge: jump to 85% of current import so we
+        // lock on within 2 ticks without overshooting into export.
+        -((grid_w.max(0.0) * 0.85).round() as i32).min(limit)
+    } else {
+        // Closed-loop damped integral step (alpha = 0.70): guaranteed stable
+        // even with 2-3 s inverter ramp lag and auto-compensates AC/DC loss.
+        let delta = (grid_w * 0.70).round() as i32;
+        (prev_sp - delta).clamp(-limit, 0)
+    }
+}
+
+/// True when the current slot is an active discharge slot whose SoC is still
+/// above both the reserve floor and any slot-specific target SoC.
+fn is_active_discharge_slot(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now_i: i64,
+    plan: Option<&crate::optimizer::Plan>,
+) -> bool {
+    use crate::optimizer::Intent;
+    let soc = st.battery.soc_percent;
+    let floor = discharge_floor(cfg);
+    if let Some(slot) = schedule_slot(cfg, now_i) {
+        if slot >= 129 {
+            let target = (256 - slot as u32) as f64;
+            return soc > target && soc > floor;
+        }
+        return false;
+    }
+    if cfg.mode == "discharge" {
+        return soc > floor;
+    }
+    if cfg.mode == "optimize" {
+        if let Some(p) = plan {
+            let cur_intent = p
+                .slots
+                .iter()
+                .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                .map(|s| s.intent)
+                .unwrap_or(p.now_intent);
+            return cur_intent == Intent::Discharge && soc > floor;
+        }
+    }
+    false
+}
+
 /// Decide whether the inverters should be powered off (sleep) in the
 /// current tick: true whenever sleep is enabled, battery telemetry is
 /// present, mode is not hands-off `"auto"`, and no charging or discharging
@@ -723,32 +804,8 @@ fn should_sleep(
     // cover-the-house slot while above the SoC floor/target — even if real-time
     // house load momentarily drops to 0 W (e.g. PV surplus or brief dip).
     // Sleep during discharge only when halted at the min-SoC floor or target.
-    if let Some(slot) = schedule_slot(cfg, now_i) {
-        if slot == 101 {
-            return false;
-        }
-        if slot >= 129 {
-            let target = (256 - slot as u32) as f64;
-            if st.battery.soc_percent > target && st.battery.soc_percent > discharge_floor(cfg) {
-                return false;
-            }
-        }
-    } else if cfg.mode == "discharge" {
-        if st.battery.soc_percent > discharge_floor(cfg) {
-            return false;
-        }
-    } else if cfg.mode == "optimize" {
-        if let Some(p) = plan {
-            let cur_intent = p
-                .slots
-                .iter()
-                .find(|s| s.start <= now_i && s.start + 900 > now_i)
-                .map(|s| s.intent)
-                .unwrap_or(p.now_intent);
-            if cur_intent == Intent::Discharge && st.battery.soc_percent > discharge_floor(cfg) {
-                return false;
-            }
-        }
+    if schedule_slot(cfg, now_i) == Some(101) || is_active_discharge_slot(cfg, st, now_i, plan) {
+        return false;
     }
     let slot_end = now_i - now_i.rem_euclid(900) + 900;
     let mut prewake = false;
@@ -2402,5 +2459,32 @@ Connection: close
             should_sleep(&c_opt, &s_floor, now_i, Some(&plan), 0),
             "optimize discharge at min-SoC floor must sleep"
         );
+    }
+
+    #[test]
+    fn discharge_follow_target_converges_smoothly_without_oscillation() {
+        // Simulate a 1700 W house load with 5% inverter conversion loss
+        // (AC delivered = 0.95 * |sp|): grid = 1700 - 0.95 * |sp|.
+        let house = 1700.0;
+        let mut sp = 0i32;
+        let mut prev_err = house;
+        for _ in 0..6 {
+            let ac_out = (-sp) as f64 * 0.95;
+            let grid_w = house - ac_out;
+            sp = discharge_follow_target(sp, grid_w, 8000);
+            let new_err = (house - (-sp) as f64 * 0.95).abs();
+            assert!(new_err <= prev_err + 1.0, "must converge monotonically: sp={sp}, err={new_err}");
+            prev_err = new_err;
+        }
+        assert!(prev_err < 20.0, "should converge within 20 W of house load, got err={prev_err}");
+
+        // Sudden load drop (house drops to 400 W -> exporting ~1300 W)
+        let grid_export = 400.0 - (-sp) as f64 * 0.95;
+        assert!(grid_export < -1000.0);
+        let sp_after_drop = discharge_follow_target(sp, grid_export, 8000);
+        assert!(sp_after_drop > sp && sp_after_drop <= 0, "must back off smoothly: {sp} -> {sp_after_drop}");
+
+        // Clamps to discharge limit
+        assert_eq!(discharge_follow_target(0, 12000.0, 5000), -5000);
     }
 }

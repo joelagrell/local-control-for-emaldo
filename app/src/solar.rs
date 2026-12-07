@@ -56,6 +56,12 @@ pub struct Forecast {
     pub day_kwh: f64,
 }
 
+/// Convert compass azimuth (`0° = N, 90° = E, 180° = S, 270° = W`) to
+/// Open-Meteo's `[-180, 180]` convention (`0° = S, -90° = E, +90° = W`).
+pub fn open_meteo_azimuth(compass_deg: f64) -> f64 {
+    compass_deg.rem_euclid(360.0) - 180.0
+}
+
 pub fn build_url(cfg: &SolarConfig) -> String {
     // Tilt/azimuth for global_tilted_irradiance: use the first string's
     // orientation (the dominant one); the physics model still handles each
@@ -65,11 +71,12 @@ pub fn build_url(cfg: &SolarConfig) -> String {
         .first()
         .map(|s| (s.tilt_deg, s.azimuth_deg))
         .unwrap_or((30.0, 180.0));
+    let om_az = open_meteo_azimuth(az);
     format!(
         "https://{HOST}{PATH}?latitude={:.5}&longitude={:.5}\
          &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m,global_tilted_irradiance,sunshine_duration,is_day\
          &tilt={:.1}&azimuth={:.1}&forecast_days=3&timezone=UTC",
-        cfg.latitude, cfg.longitude, tilt, az
+        cfg.latitude, cfg.longitude, tilt, om_az
     )
 }
 
@@ -310,12 +317,13 @@ pub fn refresh(dir: &std::path::Path, cfg: &SolarConfig) -> Result<Forecast, Str
 /// live history. Same variables as the live call so the tilt/azimuth match.
 pub fn history_url(cfg: &SolarConfig, start_date: &str, end_date: &str) -> String {
     let (tilt, az) = cfg.strings.first().map(|s| (s.tilt_deg, s.azimuth_deg)).unwrap_or((30.0, 180.0));
+    let om_az = open_meteo_azimuth(az);
     format!(
         "https://historical-forecast-api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
          &start_date={start_date}&end_date={end_date}\
          &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m,global_tilted_irradiance,sunshine_duration,is_day\
          &tilt={:.1}&azimuth={:.1}&timezone=UTC",
-        cfg.latitude, cfg.longitude, tilt, az
+        cfg.latitude, cfg.longitude, tilt, om_az
     )
 }
 
@@ -468,5 +476,29 @@ mod tests {
         assert!((f.kwp - 4.35).abs() < 1e-9);
         assert!(f.peak_w > 2000.0 && f.peak_w < 5000.0, "peak {}", f.peak_w);
         assert!(f.power_w[1] < f.power_w[0]);
+    }
+
+    #[test]
+    fn open_meteo_azimuth_converts_compass_to_signed_range() {
+        assert!((open_meteo_azimuth(180.0) - 0.0).abs() < 1e-6);
+        assert!((open_meteo_azimuth(90.0) - (-90.0)).abs() < 1e-6);
+        assert!((open_meteo_azimuth(270.0) - 90.0).abs() < 1e-6);
+        assert!((open_meteo_azimuth(299.0) - 119.0).abs() < 1e-6);
+        let cfg = SolarConfig {
+            enabled: true,
+            latitude: 59.33,
+            longitude: 18.07,
+            strings: vec![SolarString {
+                name: "Array_1".into(),
+                panels: 10,
+                panel_wp: 450,
+                tilt_deg: 5.0,
+                azimuth_deg: 299.0,
+                bifacial: false,
+            }],
+            ..Default::default()
+        };
+        let url = build_url(&cfg);
+        assert!(url.contains("&azimuth=119.0&"), "unexpected url: {url}");
     }
 }

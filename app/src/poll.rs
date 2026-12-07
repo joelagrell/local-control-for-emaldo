@@ -109,6 +109,14 @@ impl Poller {
                 continue;
             }
 
+            // Skip serial probing while inverters are intentionally powered off
+            // in sleep mode (prevents timeout warning spam every 30 s).
+            if me.telem.current().sleep.sleeping {
+                Poller::ensure_mcu_thread(me);
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+
             // Open all configured inverter ports (A/B/C) when set; else the
             // single serial_port. Index 0 is the primary for telemetry.
             let port_list: Vec<String> = if cfg.hardware.inverter_ports.is_empty() {
@@ -204,7 +212,7 @@ impl Poller {
                 // failed with "bus not connected". It gets its own thread the
                 // first time it is wanted (see `mcu_thread_started`).
                 Poller::ensure_mcu_thread(me);
-                std::thread::sleep(Duration::from_secs(30));
+                std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
             Poller::ensure_mcu_thread(me);
@@ -645,9 +653,12 @@ impl Poller {
             self.poll_mcu();
             // A transient read failure must NOT tear down the bus (that would
             // drop the controller's access for 30 s and stall writes). Log it
-            // and keep the ports attached; retry next tick.
-            if let Err(e) = self.read_once() {
-                self.telem.add_event("warn", "hermes", format!("read cycle: {e}"));
+            // and keep the ports attached; retry next tick. Skip polling
+            // altogether while inverters are intentionally powered off in sleep.
+            if !self.telem.current().sleep.sleeping {
+                if let Err(e) = self.read_once() {
+                    self.telem.add_event("warn", "hermes", format!("read cycle: {e}"));
+                }
             }
             std::thread::sleep(interval);
         }
