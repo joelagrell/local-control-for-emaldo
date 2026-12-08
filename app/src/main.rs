@@ -28,6 +28,7 @@ mod display;
 mod dns;
 mod dp;
 mod eds;
+mod evgun;
 mod font;
 mod geo;
 mod mcu;
@@ -92,7 +93,7 @@ fn role_of(argv: &[String]) -> Role {
     // Global options may precede the command word (`lce --config X
     // mode status`), so the command is the first token that is neither an
     // option nor the value of one.
-    const VALUE_OPTS: [&str; 2] = ["--config", "--state-dir"];
+    const VALUE_OPTS: [&str; 3] = ["--config", "--state-dir", "--ev-port"];
     let mut i = 0;
     while i < argv.len() {
         let w = argv[i].as_str();
@@ -256,6 +257,8 @@ fn main() {
     let mut zero_setpoint = false;
     let mut reset_web_password = false;
     let mut switches_probe = false;
+    let mut ev_probe = false;
+    let mut ev_port: Option<String> = None;
     let args: Vec<String> = std::env::args().collect();
     // `lce driver …` is equivalent to the bare driver invocation.
     let mut i = if args.get(1).map(String::as_str) == Some("driver") { 2 } else { 1 };
@@ -337,6 +340,13 @@ fn main() {
             "--prices-probe" => prices_probe = true,
             "--solar-probe" => solar_probe = true,
             "--switches-probe" => switches_probe = true,
+            "--ev-probe" => ev_probe = true,
+            "--ev-port" => {
+                if let Some(p) = args.get(i + 1) {
+                    ev_port = Some(p.clone());
+                    i += 1;
+                }
+            }
             "--write-probe" => {
                 write_probe = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(300));
                 if args.get(i + 1).and_then(|v| v.parse::<i32>().ok()).is_some() {
@@ -531,6 +541,17 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("switches probe: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if ev_probe {
+        let port = ev_port.unwrap_or_else(|| evgun::DEFAULT_PORT.to_string());
+        match evgun::probe(&port, 800) {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("ev probe: {e}");
                 std::process::exit(1);
             }
         }
