@@ -81,26 +81,25 @@ impl SerialPort {
                 return Err(format!("tcsetattr: {}", std::io::Error::last_os_error()));
             }
 
-            if rs485 {
-                // Best-effort RS485; ENOTTY/EINVAL just means plain UART.
-                // (libc has no serial_rs485 on all targets; defined here.)
-                #[repr(C)]
-                struct SerialRs485 {
-                    flags: u32,
-                    delay_rts_before_send: u32,
-                    delay_rts_after_send: u32,
-                    padding: [u32; 5],
-                }
-                const TIOCSRS485: libc::c_ulong = 0x542F;
-                const SER_RS485_ENABLED: u32 = 1;
-                let rs = SerialRs485 {
-                    flags: SER_RS485_ENABLED,
-                    delay_rts_before_send: 0,
-                    delay_rts_after_send: 0,
-                    padding: [0; 5],
-                };
-                let _ = libc::ioctl(fd, TIOCSRS485, &rs);
+            // Best-effort RS485 config: explicitly clear when `rs485 == false`
+            // so a previously enabled flag on the tty is reset.
+            // (libc has no serial_rs485 on all targets; defined here.)
+            #[repr(C)]
+            struct SerialRs485 {
+                flags: u32,
+                delay_rts_before_send: u32,
+                delay_rts_after_send: u32,
+                padding: [u32; 5],
             }
+            const TIOCSRS485: libc::c_ulong = 0x542F;
+            const SER_RS485_ENABLED: u32 = 1;
+            let rs = SerialRs485 {
+                flags: if rs485 { SER_RS485_ENABLED } else { 0 },
+                delay_rts_before_send: 0,
+                delay_rts_after_send: 0,
+                padding: [0; 5],
+            };
+            let _ = libc::ioctl(fd, TIOCSRS485, &rs);
         }
         Ok(SerialPort { file })
     }

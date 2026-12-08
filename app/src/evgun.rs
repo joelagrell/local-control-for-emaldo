@@ -4,8 +4,9 @@
 // Serial driver for the Emaldo Power Core 2.0 built-in EV charger ("EV-gun").
 //
 // Protocol recovered from vendor binary (peripherals/evgun/ev.go):
-//   Port:    /dev/ttyCH9344USB4 @ 9600 baud, 8N1 (plain UART, no TIOCSRS485)
-//   Framing: <payload> + 2-byte standard CRC-16/MODBUS ([crc_lo, crc_hi], poly 0xA001, init 0xFFFF)
+//   Port:    /dev/ttyCH9344USB4 @ 9600 baud, 8N1 (plain UART, TIOCSRS485=0)
+//   Framing: <payload> + 2-byte swapped CRC-16/MODBUS ([crc_hi, crc_lo], poly 0xA001, init 0xFFFF)
+//            Verified against vendor table_A/table_B: 01040034->ce41, 0104000a->1ec0, 01040010->d541.
 //
 // Read-only commands:
 //   Read state:         01 04 00 0A       -> resp[3] = state (2 = charging)
@@ -41,22 +42,25 @@ const CMD_START_CHARGING: &[u8] = &[0x01, 0x10, 0x00, 0x30, 0x00, 0x01];
 #[allow(dead_code)]
 const CMD_STOP_CHARGING: &[u8] = &[0x01, 0x10, 0x00, 0x31, 0x00, 0x01];
 
-/// Append 2-byte standard CRC-16/MODBUS (`[crc_lo, crc_hi]`) to `payload`.
+/// Append 2-byte swapped CRC-16/MODBUS (`[crc_hi, crc_lo]`, matching vendor evgun) to `payload`.
 pub fn build_frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 2);
     out.extend_from_slice(payload);
-    out.extend_from_slice(&modbus::crc16(payload));
+    let [lo, hi] = modbus::crc16(payload);
+    out.push(hi);
+    out.push(lo);
     out
 }
 
-/// Check that a reply has at least 5 bytes and a valid trailing `[crc_lo, crc_hi]` CRC-16/MODBUS.
+/// Check that a reply has at least 5 bytes and a valid trailing `[crc_hi, crc_lo]` CRC-16/MODBUS.
 pub fn verify_frame(resp: &[u8]) -> bool {
     if resp.len() < 5 {
         return false;
     }
     let body = &resp[..resp.len() - 2];
     let got = [resp[resp.len() - 2], resp[resp.len() - 1]];
-    modbus::crc16(body) == got
+    let [lo, hi] = modbus::crc16(body);
+    got == [hi, lo]
 }
 
 pub fn hex_str(bytes: &[u8]) -> String {
@@ -398,12 +402,19 @@ mod tests {
 
     #[test]
     fn frame_crc_roundtrip() {
+        assert_eq!(
+            build_frame(CMD_READ_INIT_34),
+            vec![0x01, 0x04, 0x00, 0x34, 0xCE, 0x41]
+        );
+        assert_eq!(
+            build_frame(CMD_READ_STATE),
+            vec![0x01, 0x04, 0x00, 0x0A, 0x1E, 0xC0]
+        );
+        assert_eq!(
+            build_frame(CMD_READ_CP_STATUS),
+            vec![0x01, 0x04, 0x00, 0x10, 0xD5, 0x41]
+        );
         let f = build_frame(CMD_READ_STATE);
-        assert_eq!(f.len(), 6);
-        assert_eq!(&f[..4], &[0x01, 0x04, 0x00, 0x0A]);
-        let [lo, hi] = modbus::crc16(CMD_READ_STATE);
-        assert_eq!(f[4], lo);
-        assert_eq!(f[5], hi);
         assert!(verify_frame(&f));
 
         let mut bad = f.clone();
