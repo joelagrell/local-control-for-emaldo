@@ -1,0 +1,42 @@
+# Fork Changelog (`joelagrell/local-control-for-emaldo`)
+
+Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upgrading from the initial `v0.10.0` deployment on Emaldo Power Core 2.0 `PC1-BAK15-HS10`).
+
+---
+
+## Built-in EV Charger (`EV-gun`) & Joint 3-Phase Load Balancing (Fas 3–5)
+- **EV-gun serial driver (`evgun.rs`, `serial.rs::open_plain`, `--ev-probe`):**
+  - Full read/write support for the built-in Emaldo EV charger on `/dev/ttyCH9344USB4` (`9600` baud 8N1 plain UART, `TIOCSRS485` cleared, vendor swapped CRC16 `[crc_hi, crc_lo]`).
+  - Automatic inverter AC output enable (`bus.rs::enable_ac_output_all`, Modbus FC16 `0x0FD3 = 1` / `ToggleAlternatingCurrent`) on startup and wake so the EV-gun board receives AC power.
+  - Reads HW/SW versions, state, IEC 61851 CP status, max ampere, relay/PCB temperatures, and per-phase L1/L2/L3 voltage & current; actuates start/stop and dynamic current (`6..=16 A`).
+- **IEC 61851 regulator & thermal melting-fuse protection (`evgun.rs`):**
+  - Enforces 6 A minimum, fast ramp-down (`2 s`), slow ramp-up hysteresis (`30 s`), 2-stage stale B-sensor fail-safe (`>15 s` → 50 %, `>30 s` → pause), immediate pause on `>133 %` hard spike, and a configurable thermal gG melting-fuse hold window (`120 s` at `6 A`) on moderate `100–133 %` overloads.
+  - Supports modes `off` (actively blocks charging), `now`, `schedule` (96 quarter-hour slots + `repeat_daily`), and `solar` (PV surplus).
+- **Joint 3-phase EV + battery load balancing (`evgun.rs`, `policy.rs`):**
+  - EV charger scales symmetrically across all 3 phases against `fuse_limit_a - fuse_margin_a`; battery charging asymmetrically water-fills the remaining per-phase headroom and proactively reserves pending EV ramp-up current.
+- **Smart EV-aware inverter sleep (`policy.rs::ev_needs_inverters`):**
+  - Allows the car to stay plugged in 24/7 without preventing inverter sleep; inverters wake automatically only for `now`, active/pre-wake EV schedule slots, solar surplus, or active charging.
+
+## Per-Phase Battery Load Balancing & Fast 2 s B-Sensor (Fas 2)
+- **2 s B-sensor polling (`meter.rs`):** Lowered `meter_interval_secs` from `15 s` to `2 s` with signed per-phase power (`power_w[0..2]`) and a 3-sample (`~6 s`) rolling average `net_w_avg` with fast `>300 W` step reset.
+- **Asymmetric per-phase inverter writes (`bus.rs`, `control.rs`, `policy.rs`):** Added `write_setpoint_per_phase` with configurable `hardware.phase_map` (`[0, 1, 2]` live-verified), `policy.fuse_limit_a` (e.g. `20.5 A`), `policy.fuse_margin_a` (`1.0 A`), `1.33×` hard spike cutoff, and `15 s / 30 s` stale meter fail-safe.
+
+## Inverter Sleep, Adaptive House-Load Following & Signal Filtering (Fas 1 + 5.5)
+- **Inverter sleep on all idle/min-SoC/charge-target slots (`policy.rs`, `poll.rs`):**
+  - Sleeps on all quiet 15-min slots (`min_slots = 1`, including `mode=idle`, scheduled `idle`, discharge at min-SoC floor, and charge at target SoC), with smart `prewake_secs` and silenced Modbus polling during sleep + faster 5 s reconnect on wake.
+- **Adaptive closed-loop house-load following (`policy.rs`):**
+  - Real-time house-load following in all `discharge` slots (both optimizer and Day Schedule when `sell_from_battery=false`), preferring B-sensor over invalid MCU readings.
+  - Excludes active `vehicle_w` when *"Don't discharge into the car"* is enabled, waits `>= 2` policy ticks (`~4 s`) to settle writes without rate-limit churn, and uses adaptive damping (`α = 0.85` fast export back-off, `α = 0.80` large `>400 W` steps, `α = 0.65` fine trim) with a `±15 W` inner deadband.
+- **Signal filtering (`telemetry.rs::SignalFilter`):**
+  - **Median-of-3 + 3-sample moving average** (with 2-sample `>400 W` step-confirm bypass) on `battery.power_w`, `grid.net_w`, and `pv.power_w`, plus **Median-of-3 only** on derived `load.net_w` (eliminating 1-tick `0 W` dropouts without double-filtering lag). Raw per-phase `meter.current_a` stays unfiltered for `>133 %` spike protection.
+
+## Web UI, Home Assistant MQTT & Bugfixes
+- **Web UI (`web/index.html`, `web/app.js`):**
+  - Dynamic currency (`SEK/kWh`, `SEK/MWh`, `SEK`) across charts, settings, backtest, logs, and MQTT.
+  - Hero SVG updated with animated **EV** node & power flow; new Overview info cards for **Solar / MPPT** and **EV Charger (L1/L2/L3)**; quick EV control card with synced *"Don't discharge into the car"* toggle; 96-slot **EV Charging Schedule**; and inline explanations in Settings.
+  - Fixed Day Schedule dropdown prefix matching (`slot_label`) so custom slot codes are preserved.
+- **Home Assistant MQTT Discovery (`discovery.rs`, `commands.rs`, `main.rs`):**
+  - Dynamic discovery refresh after boot; bare non-JSON MQTT command payload fallback (`ON`/`OFF`/mode strings).
+  - Added EV controls & sensors (`ev_enabled`, `ev_mode`, `ev_max_current`, `ev_power`, `ev_state`, `ev_current`, `ev_relay_temp`), per-phase grid currents (`grid_current_l1/l2/l3`), `main_fuse_limit`, and individual battery pack temperatures.
+  - Raised `charge_limit` / `discharge_limit` max to `10800 W` (fixing `Unknown` feedback in HA); fixed `inverter_sleep` to publish unquoted `ON`/`OFF`; dynamic currency unit on `optimizer_est_saving`.
+- **Reliability fixes:** Default `power_scale = 1`, cleared stale `verified` cache on `partial:`/`error:` inverter writes for automatic retry, coalesced policy writes, and converted Open-Meteo azimuth `0..360°` → `-180..180°` (fixing HTTP 400 solar forecast errors).
