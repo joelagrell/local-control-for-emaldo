@@ -1,3 +1,13 @@
+> **Fork notice:** This is a maintained fork of [johanneswilm/local-control-for-emaldo](https://github.com/johanneswilm/local-control-for-emaldo) (based on `v0.11.0`, see the [upstream README](https://github.com/johanneswilm/local-control-for-emaldo#readme) and original documentation below).
+>
+> **What this fork adds** *(tested live on Emaldo Power Core 2.0 `PC1-BAK15-HS10` — full details in [`FORK_CHANGELOG.md`](FORK_CHANGELOG.md))* :
+> - **Built-in EV charger (`EV-gun`) driver:** Full serial control on `/dev/ttyCH9344USB4` (`9600` 8N1 plain UART, swapped CRC16), automatic inverter AC power-on (`0x0FD3 = 1`), IEC 61851 `6–16 A` regulator with fast ramp-down / slow ramp-up hysteresis, `off` / `now` / `schedule` (96 slots) / `solar` modes, and active charge blocking when off/outside schedule.
+> - **Joint 3-phase main-fuse load balancing:** Fast `2 s` B-sensor polling with symmetric 3-phase EV scaling + asymmetric per-phase battery charging (`write_setpoint_per_phase`), `1.33×` hard spike guard, thermal gG melting-fuse hold window, and 2-stage stale-meter fail-safe.
+> - **Expanded inverter sleep & adaptive house-load following:** Sleeps on all quiet 15-min slots (including `idle`, min-SoC floor, and charge target) while remaining EV-aware (car can stay plugged in 24/7 without blocking sleep); closed-loop adaptive house-load following with `ev_no_discharge` support and Median-of-3 / moving-average signal filtering.
+> - **Web UI & Home Assistant MQTT extensions:** Dynamic currency (`SEK/kWh`, etc.), Hero SVG EV flow, Solar/MPPT & EV (L1/L2/L3) Overview cards, EV schedule & controls, 7 new HA EV entities, per-phase grid current & pack temperature sensors, and `10800 W` charge/discharge limits.
+
+---
+
 # Local control for Emaldo
 
 **Unofficial community project — not endorsed by or affiliated with Emaldo.
