@@ -429,11 +429,20 @@ impl Engine {
                     last_sent.unwrap_or(0)
                 } else {
                     let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
-                    let grid_signal = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                    let raw_grid = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
                         st.meter.net_w_avg
                     } else {
                         st.grid.net_w
                     };
+                    // Respect "Don't discharge into the car" in real-time load
+                    // following: exclude active EV charging power so the battery
+                    // covers only the house load and never drains into the car.
+                    let ev_exclude_w = if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                        st.vehicle_w
+                    } else {
+                        0.0
+                    };
+                    let grid_signal = raw_grid - ev_exclude_w;
                     discharge_follow_target(base_sp, grid_signal, cfg.discharge_limit_w.max(0))
                 }
             } else {
@@ -750,24 +759,38 @@ fn balance_charge_per_phase(
     (inv_w, meter_w, note)
 }
 
-/// Closed-loop damped discharge controller driven directly by the fast 2 s
-/// B-sensor `grid_w` (+ = importing, - = exporting) and the currently
-/// confirmed inverter setpoint `prev_sp` (<= 0 while discharging). Avoids the
-/// 180-degree phase-lag oscillation caused by mixing fast `grid.net_w` with
-/// slower `battery.power_w`.
+/// Closed-loop adaptive damped discharge controller driven directly by the fast
+/// 2 s B-sensor `grid_w` (+ = importing, - = exporting) and the currently
+/// confirmed inverter setpoint `prev_sp` (<= 0 while discharging).
+/// - Inner ±25 W deadband avoids tiny Modbus churn when already locked on.
+/// - Faster back-off (`alpha = 0.85`) on export (`grid_w < -25 W`) stops
+///   wasting battery energy to the grid when a big load turns off.
+/// - Faster lock-on (`alpha = 0.80`) on big import steps (`grid_w > 400 W`),
+///   critically damped (`alpha = 0.65`) for fine trims (`25..=400 W`).
 fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
     let limit = limit_w.max(0);
     if limit == 0 {
         return 0;
     }
     if prev_sp >= 0 {
-        // Cold start from idle/charge: jump to 85% of current import so we
-        // lock on within 2 ticks without overshooting into export.
-        -((grid_w.max(0.0) * 0.85).round() as i32).min(limit)
+        // Cold start from idle/charge: jump to 88% of current import so we
+        // lock on within 1-2 ticks without overshooting into export.
+        if grid_w <= 15.0 {
+            return 0;
+        }
+        -((grid_w * 0.88).round() as i32).min(limit)
     } else {
-        // Closed-loop damped integral step (alpha = 0.70): guaranteed stable
-        // even with 2-3 s inverter ramp lag and auto-compensates AC/DC loss.
-        let delta = (grid_w * 0.70).round() as i32;
+        if grid_w.abs() <= 15.0 {
+            return prev_sp.clamp(-limit, 0);
+        }
+        let alpha = if grid_w < -15.0 {
+            0.85
+        } else if grid_w > 400.0 {
+            0.80
+        } else {
+            0.65
+        };
+        let delta = (grid_w * alpha).round() as i32;
         (prev_sp - delta).clamp(-limit, 0)
     }
 }

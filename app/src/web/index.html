@@ -204,7 +204,8 @@ body:not(.adv) [data-adv] { display:none !important; }
         <path id="a_pv"   class="arc" style="stroke:var(--solar)"   d="M180 70 C 250 110, 270 150, 320 180"/>
         <path id="a_grid" class="arc" style="stroke:var(--grid)"    d="M460 70 C 400 110, 370 150, 320 180"/>
         <path id="a_bat"  class="arc" style="stroke:var(--battery)" d="M80 180 C 160 180, 240 180, 320 180"/>
-        <path id="a_load" class="arc" style="stroke:var(--load)"    d="M320 180 C 340 220, 360 250, 400 290"/>
+        <path id="a_ev"   class="arc" style="stroke:#38bdf8"        d="M320 180 C 400 180, 480 180, 520 180"/>
+        <path id="a_load" class="arc" style="stroke:var(--load)"    d="M320 180 C 320 220, 320 250, 320 278"/>
         <!-- centre -->
         <circle cx="320" cy="180" r="30" fill="#0c2233" stroke="#7cf6b0" stroke-width="2"/>
         <path d="M322 160 l-14 24 h12 l-3 16 15-24 h-12 z" fill="var(--acc2)"/>
@@ -231,12 +232,20 @@ body:not(.adv) [data-adv] { display:none !important; }
           <text id="v_bat" x="77" y="232" class="node-val charge" text-anchor="middle">–</text>
           <text id="v_soc" x="77" y="250" class="node-label" text-anchor="middle">–</text>
         </g>
+        <!-- EV Charger (right) -->
+        <g id="n_ev">
+          <rect x="530" y="152" width="46" height="56" rx="7" fill="#0c2233" stroke="#38bdf8" stroke-width="1.5"/>
+          <path d="M555 164 l-9 16 h8 l-2 12 10-16 h-8 z" fill="#38bdf8"/>
+          <text x="553" y="140" class="node-label" text-anchor="middle" dy="-4">EV</text>
+          <text id="v_ev" x="553" y="232" class="node-val" text-anchor="middle">0 W</text>
+          <text id="v_ev_sub" x="553" y="250" class="node-label" text-anchor="middle">–</text>
+        </g>
         <!-- Load (bottom) -->
         <g id="n_load">
-          <path d="M380 300 l20 -26 l20 26 z" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
-          <rect x="390" y="300" width="20" height="14" rx="2" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
-          <text x="400" y="332" class="node-label" text-anchor="middle">Load</text>
-          <text id="v_load" x="400" y="352" class="node-val" text-anchor="middle">–</text>
+          <path d="M300 300 l20 -26 l20 26 z" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
+          <rect x="310" y="300" width="20" height="14" rx="2" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
+          <text x="320" y="332" class="node-label" text-anchor="middle">Load</text>
+          <text id="v_load" x="320" y="352" class="node-val" text-anchor="middle">–</text>
         </g>
       </svg>
     <div class="soc-bar"><span id="soc_bar" style="width:0%"></span></div>
@@ -244,12 +253,15 @@ body:not(.adv) [data-adv] { display:none !important; }
       <span><i style="background:var(--solar)"></i>Solar</span>
       <span><i style="background:var(--grid)"></i>Grid</span>
       <span><i style="background:var(--battery)"></i>Battery</span>
+      <span><i style="background:#38bdf8"></i>EV</span>
       <span><i style="background:var(--load)"></i>Load</span>
     </div>
     <p class="mut small" id="s_meta" style="text-align:center;margin:8px 0 0"></p>
   </section>
   <div class="grid">
     <div class="card"><h2>Battery</h2><div class="big" id="soc">–</div><div id="soc-sub" class="muted small"></div></div>
+    <div class="card" data-pane="driver"><h2>Solar / MPPT</h2><div class="big" id="pv_big">–</div><div id="pv_sub" class="muted small"></div></div>
+    <div class="card" data-pane="driver"><h2>EV Charger (L1/L2/L3)</h2><div class="big" id="ev_info_big">–</div><div id="ev_info_sub" class="muted small"></div></div>
     <div class="card"><h2>Power</h2><div id="power"></div></div>
     <div class="card"><h2>Today</h2><div id="today"></div></div>
     <div class="card"><h2>Connectivity</h2><div id="conn"></div></div>
@@ -282,6 +294,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <label>Max current (6–16 A)
         <input id="ev_quick_max" type="number" min="6" max="16" step="1" value="8">
       </label>
+      <div style="align-self:end"><label><input id="ev_quick_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
       <div style="align-self:end"><button id="ev_quick_apply" class="primary">Apply EV</button> <span id="ev_quick_msg" class="muted small"></span></div>
     </div>
   </div>

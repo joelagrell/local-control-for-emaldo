@@ -77,13 +77,15 @@ function setArc(id, active, rev) {
 
 /// Drive the flow diagram. Same element ids as the original driver page:
 /// v_pv / v_grid / v_bat / v_load / v_soc, bat_fill, soc_bar, s_meta.
-function renderHero(pv, grid, bat, load, soc, meta) {
+function renderHero(pv, grid, bat, load, soc, meta, evW, evSub) {
   if (!$("v_pv")) return;
   const f = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
   $("v_pv").textContent = f(pv);
   $("v_grid").textContent = f(grid);
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
+  if ($("v_ev")) $("v_ev").textContent = f(evW || 0);
+  if ($("v_ev_sub")) $("v_ev_sub").textContent = evSub || "idle";
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " % charged";
   $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
 
@@ -99,6 +101,7 @@ function renderHero(pv, grid, bat, load, soc, meta) {
   setArc("a_grid", Math.abs(grid) > 20, grid < 0);
   // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
   setArc("a_bat", Math.abs(bat) > 20, bat > 0);
+  setArc("a_ev", (evW || 0) > 20);
   setArc("a_load", load > 20);
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
@@ -484,9 +487,43 @@ function renderDriverState(st) {
   ]);
   $("power").innerHTML = kv([
     ["solar", fmtkW(pv)], ["grid", fmtkW(grid) + (grid > 0 ? " import" : grid < 0 ? " export" : "")],
-    ["battery", fmtkW(bat)], ["load", fmtkW(load)],
+    ["battery", fmtkW(bat)], ["EV", fmtkW(st.vehicle_w || 0)], ["load", fmtkW(load)],
     ["updated", new Date((st.updated_at || 0) * 1000).toLocaleTimeString()],
   ]);
+  if ($("pv_big")) {
+    $("pv_big").textContent = fmtkW(pv);
+    const invs = st.inverters || [];
+    const sol = st.solar || {};
+    const mcuExtra = (st.mcu && st.mcu.extra) || {};
+    const pvRows = [
+      ["MPPT inputs", st.pv && st.pv.mppts ? String(st.pv.mppts) : (mcuExtra.mppt_status || "0 / idle")],
+      ["forecast now", sol.kwp ? fmtkW(sol.current_w || 0) : "–"],
+      ["forecast peak", sol.kwp ? fmtkW(sol.peak_w || 0) : "–"],
+      ["forecast today", sol.kwp ? (sol.today_kwh || 0).toFixed(1) + " kWh (" + sol.kwp.toFixed(1) + " kWp)" : "–"],
+    ];
+    invs.forEach((inv) => {
+      pvRows.push([
+        "inv " + inv.index + " (DC/AC)",
+        (inv.running ? fmtkW(inv.power_w || 0) + " · " + (inv.frequency_hz || 0).toFixed(2) + " Hz" : "off"),
+      ]);
+    });
+    $("pv_sub").innerHTML = kv(pvRows);
+  }
+  if ($("ev_info_big")) {
+    const ev = st.ev || {};
+    const evW = ev.power_w || st.vehicle_w || 0;
+    $("ev_info_big").textContent = ev.enabled ? fmtkW(evW) : "off";
+    const v = ev.voltage_v || [0, 0, 0];
+    const c = ev.current_a || [0, 0, 0];
+    $("ev_info_sub").innerHTML = kv([
+      ["status", ev.status || "offline"],
+      ["L1", Number(v[0] || 0).toFixed(1) + " V · " + Number(c[0] || 0).toFixed(2) + " A · " + Math.round((v[0] || 0) * (c[0] || 0)) + " W"],
+      ["L2", Number(v[1] || 0).toFixed(1) + " V · " + Number(c[1] || 0).toFixed(2) + " A · " + Math.round((v[1] || 0) * (c[1] || 0)) + " W"],
+      ["L3", Number(v[2] || 0).toFixed(1) + " V · " + Number(c[2] || 0).toFixed(2) + " A · " + Math.round((v[2] || 0) * (c[2] || 0)) + " W"],
+      ["target / max", (ev.target_ampere || 0) + " / " + (ev.max_ampere || 0) + " A (CP=" + (ev.cp_status ?? "–") + ")"],
+      ["relay / PCB", ev.online ? Number(ev.relay_temp_c || 0).toFixed(1) + " / " + Number(ev.pcb_temp_c || 0).toFixed(1) + " °C" : "–"],
+    ]);
+  }
   const pol = st.policy || {};
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
@@ -506,10 +543,15 @@ function renderDriverState(st) {
   ]);
   renderEvCard(st.ev);
 
+  const evW = (st.ev && st.ev.power_w) || st.vehicle_w || 0;
+  const evSub = st.ev && st.ev.enabled
+    ? (st.ev.charging ? (st.ev.target_ampere || st.ev.max_ampere || 0) + " A" : (st.ev.status || "offline"))
+    : "off";
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
-    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""));
+    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""),
+    evW, evSub);
 
   // Device tree, the same grouping the original page had.
   let tree = "";
@@ -1152,6 +1194,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_ev_thermal_win")) $("cfg_ev_thermal_win").value = ev.thermal_window_secs ?? 120;
   if ($("ev_quick_mode")) $("ev_quick_mode").value = ev.mode || "off";
   if ($("ev_quick_max")) $("ev_quick_max").value = ev.max_current_a ?? 8;
+  if ($("ev_quick_no_discharge")) $("ev_quick_no_discharge").checked = !!(op && op.ev_no_discharge);
   renderEvSchedule(ev);
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
@@ -1658,9 +1701,28 @@ function wireEvUi() {
       const mode = $("ev_quick_mode").value;
       const maxA = Math.max(6, Math.min(16, Math.round(Number($("ev_quick_max").value) || 8)));
       c.ev = Object.assign(c.ev || {}, { enabled: true, mode, max_current_a: maxA });
+      if ($("ev_quick_no_discharge")) {
+        c.policy = c.policy || {};
+        c.policy.optimizer = Object.assign(c.policy.optimizer || {}, {
+          ev_no_discharge: $("ev_quick_no_discharge").checked,
+        });
+      }
       const r = await call("/api/v1/config", { config: c });
       const j = r.j || {};
       msg("ev_quick_msg", r.ok ? ("saved: " + mode + " @ " + maxA + " A") : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+      if (r.ok) { CFG = j; fillSettingsFields(j); }
+    });
+  }
+  if ($("ev_quick_no_discharge")) {
+    $("ev_quick_no_discharge").addEventListener("change", async () => {
+      if (!CFG) await loadConfig();
+      const c = JSON.parse(JSON.stringify(CFG || {}));
+      const checked = $("ev_quick_no_discharge").checked;
+      c.policy = c.policy || {};
+      c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { ev_no_discharge: checked });
+      const r = await call("/api/v1/config", { config: c });
+      const j = r.j || {};
+      msg("ev_quick_msg", r.ok ? (checked ? "won't discharge into car" : "may discharge into car") : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
       if (r.ok) { CFG = j; fillSettingsFields(j); }
     });
   }
