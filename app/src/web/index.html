@@ -555,20 +555,20 @@ body:not(.adv) [data-adv] { display:none !important; }
     <div class="row">
       <div><label>Planner</label><select id="cfg_planner"><option value="greedy">Greedy (default)</option><option value="dp">DP (cost-optimal)</option></select></div>
       <div><label>Wear cost (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_wear" type="number" step="0.001"></div>
-      <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
-      <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label></div>
+      <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label><div class="muted small">Excludes active EV charging power from battery load-following so the battery covers only the house and never drains into the car.</div></div>
+      <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label><div class="muted small">Off: discharge only covers house load (0 W at meter). On: optimizer may export battery energy to the grid at high prices.</div></div>
     </div>
     <button id="backtest-run" class="ghost">Run backtest (no battery vs greedy vs DP)</button>
     <p class="muted small" id="backtest_msg"></p>
     <h3>Battery / hardware</h3>
     <div class="row">
       <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
-      <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="15"></div>
-      <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="10"></div>
-      <div><label>Main fuse limit (A, 0 = off)</label><input id="cfg_fuse_limit" type="number" step="0.5" min="0" max="63" value="0" title="Per-phase main fuse limit for asymmetric battery charge load balancing (e.g. 20.5 A for 20 A melting fuses)"></div>
-      <div><label>Fuse safety margin (A)</label><input id="cfg_fuse_margin" type="number" step="0.1" min="0" max="10" value="1.0" title="Continuous headroom below main fuse limit (e.g. 1.0 A with 20.5 A -> 19.5 A continuous target)"></div>
+      <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="15"><div class="muted small">Normal lower SoC floor for discharging and optimizer planning.</div></div>
+      <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="10"><div class="muted small">Hard safety floor — battery is never discharged below this level.</div></div>
+      <div><label>Main fuse limit (A, 0 = off)</label><input id="cfg_fuse_limit" type="number" step="0.5" min="0" max="63" value="0"><div class="muted small">Per-phase main fuse limit (e.g. 20.5 A for 20 A gG melting fuses). Shared between EV (symmetric) and battery (per-phase).</div></div>
+      <div><label>Fuse safety margin (A)</label><input id="cfg_fuse_margin" type="number" step="0.1" min="0" max="10" value="1.0"><div class="muted small">Continuous headroom below main fuse limit (20.5 − 1.0 = 19.5 A continuous target).</div></div>
       <div data-adv><label>Optimizer: margin from absolute min to plan down to (%)</label><input id="cfg_opt_margin" type="number" step="1" value="0"></div>
-      <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle (switches the inverters off in quiet hours — saves the ~170 W standby draw)</label></div>
+      <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle</label><div class="muted small">Switches inverters off in quiet slots (~170 W saved). Wakes automatically for battery slots, EV schedule/now, or pre-wake.</div></div>
       <div data-adv><label>Optimizer: min price spread (<span class="cur-unit">EUR</span>/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
       <div data-adv><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>
       <div data-adv><label>Optimizer: max charge to SOC (%)</label><input id="cfg_opt_max" type="number" value="100"></div>
@@ -584,12 +584,12 @@ body:not(.adv) [data-adv] { display:none !important; }
     </div>
     <h3>EV Charger (built-in EV-gun)</h3>
     <div class="row">
-      <div><label><input id="cfg_ev_enabled" type="checkbox"> Enable EV charger</label></div>
-      <div><label>EV mode</label><select id="cfg_ev_mode"><option value="off">off (blocked)</option><option value="now">now</option><option value="schedule">schedule</option><option value="solar">solar</option></select></div>
-      <div><label>EV max current (6–16 A)</label><input id="cfg_ev_max_a" type="number" min="6" max="16" step="1" value="8"></div>
-      <div data-adv><label>EV serial port</label><input id="cfg_ev_port" value="/dev/ttyCH9344USB4"></div>
-      <div data-adv><label>Ramp-up hysteresis (s)</label><input id="cfg_ev_ramp_up" type="number" min="5" max="300" step="5" value="30"></div>
-      <div data-adv><label>Thermal fuse window (s)</label><input id="cfg_ev_thermal_win" type="number" min="10" max="600" step="10" value="120"></div>
+      <div><label><input id="cfg_ev_enabled" type="checkbox"> Enable EV charger</label><div class="muted small">Enables polling &amp; control of the built-in EV-gun on USB4 (and automatic 0x0FD3 AC power).</div></div>
+      <div><label>EV mode</label><select id="cfg_ev_mode"><option value="off">off (blocked)</option><option value="now">now</option><option value="schedule">schedule</option><option value="solar">solar</option></select><div class="muted small">off: actively blocks car; now: charge immediately; schedule: follow 96-slot EV schedule; solar: charge on PV surplus.</div></div>
+      <div><label>EV max current (6–16 A)</label><input id="cfg_ev_max_a" type="number" min="6" max="16" step="1" value="8"><div class="muted small">Upper symmetric 3-phase current cap (IEC 61851 min 6 A; dynamically lowered by fuse limit).</div></div>
+      <div data-adv><label>EV serial port</label><input id="cfg_ev_port" value="/dev/ttyCH9344USB4"><div class="muted small">CH9344 UART device for the built-in EV-gun (default /dev/ttyCH9344USB4 @ 9600 baud).</div></div>
+      <div data-adv><label>Ramp-up hysteresis (s)</label><input id="cfg_ev_ramp_up" type="number" min="5" max="300" step="5" value="30"><div class="muted small">Minimum wait before stepping EV current up (downward steps are fast to protect the fuse).</div></div>
+      <div data-adv><label>Thermal fuse window (s)</label><input id="cfg_ev_thermal_win" type="number" min="10" max="600" step="10" value="120"><div class="muted small">How long moderate overload (100–133%) holds at 6 A before pausing EV; &gt;133% spikes pause immediately.</div></div>
     </div>
     <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
       for a different model.</p>

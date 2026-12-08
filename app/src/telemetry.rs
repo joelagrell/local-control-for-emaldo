@@ -423,6 +423,36 @@ impl SignalFilter {
         self.last_out = (avg * 10.0).round() / 10.0;
         self.last_out
     }
+
+    /// Median-of-3 only (no second moving average) — used for derived `load_w`
+    /// whose inputs (`grid_w`, `battery_w`, `pv_w`) are already moving-averaged,
+    /// avoiding double-filtering lag while still eliminating 1-tick async glitches.
+    pub fn push_median_only(&mut self, sample: f64) -> f64 {
+        if !sample.is_finite() {
+            return self.last_out;
+        }
+        if self.raw_len == 0 {
+            self.raw = [sample; 3];
+            self.raw_len = 1;
+            self.raw_idx = 1;
+            self.last_out = (sample * 10.0).round() / 10.0;
+            return self.last_out;
+        }
+        self.raw[self.raw_idx] = sample;
+        self.raw_idx = (self.raw_idx + 1) % 3;
+        if self.raw_len < 3 {
+            self.raw_len += 1;
+        }
+        let med = if self.raw_len < 3 {
+            (self.raw[0] + self.raw[1]) / 2.0
+        } else {
+            let mut s = self.raw;
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            s[1]
+        };
+        self.last_out = (med * 10.0).round() / 10.0;
+        self.last_out
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -474,7 +504,7 @@ impl Store {
             }
             if (g.state.load.net_w - prev_load).abs() > 1e-6 {
                 let raw = g.state.load.net_w;
-                g.state.load.net_w = g.filters.load_w.push(raw);
+                g.state.load.net_w = g.filters.load_w.push_median_only(raw);
             }
             if (g.state.pv.power_w - prev_pv).abs() > 1e-6 {
                 let raw = g.state.pv.power_w;

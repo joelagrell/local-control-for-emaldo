@@ -425,7 +425,10 @@ impl Engine {
                 && is_active_discharge_slot(&cfg, &st, now as i64, active_plan.as_ref())
             {
                 active_discharge_follow = true;
-                if !verified_prev && ticks_since_send < 2 {
+                // Wait at least 2 policy ticks (~4 s) after a write so the
+                // inverter ramp + 2 s B-sensor settle cleanly before the next
+                // adaptive adjustment (avoids rate-limit warnings & overshoot).
+                if ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3) {
                     last_sent.unwrap_or(0)
                 } else {
                     let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);

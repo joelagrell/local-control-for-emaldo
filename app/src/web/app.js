@@ -1185,7 +1185,7 @@ function fillSettingsFields(CFG) {
   $("cfg_meter").value = String(!!hw.meter_enabled);
   $("cfg_poll").value = hw.poll_interval_secs ?? 5;
   $("cfg_device_name").value = dv.name || "Power Core";
-  const ev = c.ev || {};
+  const ev = CFG.ev || {};
   if ($("cfg_ev_enabled")) $("cfg_ev_enabled").checked = !!ev.enabled;
   if ($("cfg_ev_mode")) $("cfg_ev_mode").value = ev.mode || "off";
   if ($("cfg_ev_max_a")) $("cfg_ev_max_a").value = ev.max_current_a ?? 8;
