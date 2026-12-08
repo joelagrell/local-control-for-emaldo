@@ -18,7 +18,13 @@ impl SerialPort {
     /// Open a tty at the given baud in 8N1 raw mode, enabling RS485
     /// direction control when the driver supports it.
     pub fn open(port: &str, baud: u32) -> Result<SerialPort, String> {
-        Self::open_inner(port, baud, false)
+        Self::open_inner(port, baud, false, true)
+    }
+
+    /// Open a tty at the given baud in 8N1 plain UART raw mode WITHOUT
+    /// enabling TIOCSRS485 (matching `go.bug.st/serial` used by vendor evgun).
+    pub fn open_plain(port: &str, baud: u32) -> Result<SerialPort, String> {
+        Self::open_inner(port, baud, false, false)
     }
 
     /// Open a device that may be either a tty or a raw character device.
@@ -26,10 +32,10 @@ impl SerialPort {
     /// driver), so `tcgetattr` returns ENOTTY there; that is not an error
     /// for the read-only MCU/Bmtp path. TTYs are still configured 8N1.
     pub fn open_mcu(port: &str, baud: u32) -> Result<SerialPort, String> {
-        Self::open_inner(port, baud, true)
+        Self::open_inner(port, baud, true, true)
     }
 
-    fn open_inner(port: &str, baud: u32, tolerate_notty: bool) -> Result<SerialPort, String> {
+    fn open_inner(port: &str, baud: u32, tolerate_notty: bool, rs485: bool) -> Result<SerialPort, String> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -75,24 +81,26 @@ impl SerialPort {
                 return Err(format!("tcsetattr: {}", std::io::Error::last_os_error()));
             }
 
-            // Best-effort RS485; ENOTTY/EINVAL just means plain UART.
-            // (libc has no serial_rs485 on all targets; defined here.)
-            #[repr(C)]
-            struct SerialRs485 {
-                flags: u32,
-                delay_rts_before_send: u32,
-                delay_rts_after_send: u32,
-                padding: [u32; 5],
+            if rs485 {
+                // Best-effort RS485; ENOTTY/EINVAL just means plain UART.
+                // (libc has no serial_rs485 on all targets; defined here.)
+                #[repr(C)]
+                struct SerialRs485 {
+                    flags: u32,
+                    delay_rts_before_send: u32,
+                    delay_rts_after_send: u32,
+                    padding: [u32; 5],
+                }
+                const TIOCSRS485: libc::c_ulong = 0x542F;
+                const SER_RS485_ENABLED: u32 = 1;
+                let rs = SerialRs485 {
+                    flags: SER_RS485_ENABLED,
+                    delay_rts_before_send: 0,
+                    delay_rts_after_send: 0,
+                    padding: [0; 5],
+                };
+                let _ = libc::ioctl(fd, TIOCSRS485, &rs);
             }
-            const TIOCSRS485: libc::c_ulong = 0x542F;
-            const SER_RS485_ENABLED: u32 = 1;
-            let rs = SerialRs485 {
-                flags: SER_RS485_ENABLED,
-                delay_rts_before_send: 0,
-                delay_rts_after_send: 0,
-                padding: [0; 5],
-            };
-            let _ = libc::ioctl(fd, TIOCSRS485, &rs);
         }
         Ok(SerialPort { file })
     }

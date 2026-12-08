@@ -4,8 +4,8 @@
 // Serial driver for the Emaldo Power Core 2.0 built-in EV charger ("EV-gun").
 //
 // Protocol recovered from vendor binary (peripherals/evgun/ev.go):
-//   Port:    /dev/ttyCH9344USB4 @ 9600 baud, 8N1
-//   Framing: <payload> + 2-byte CRC-16/MODBUS ([crc_lo, crc_hi], poly 0xA001, init 0xFFFF)
+//   Port:    /dev/ttyCH9344USB4 @ 9600 baud, 8N1 (plain UART, no TIOCSRS485)
+//   Framing: <payload> + 2-byte standard CRC-16/MODBUS ([crc_lo, crc_hi], poly 0xA001, init 0xFFFF)
 //
 // Read-only commands:
 //   Read state:         01 04 00 0A       -> resp[3] = state (2 = charging)
@@ -34,12 +34,14 @@ const CMD_READ_CP_STATUS: &[u8] = &[0x01, 0x04, 0x00, 0x10];
 const CMD_READ_MAX_AMPERE: &[u8] = &[0x01, 0x03, 0x00, 0x32, 0x00, 0x00];
 const CMD_READ_RELAY_TEMP: &[u8] = &[0x01, 0x04, 0x00, 0x07];
 const CMD_READ_PCB_TEMP: &[u8] = &[0x01, 0x04, 0x00, 0x08];
+const CMD_READ_INIT_34: &[u8] = &[0x01, 0x04, 0x00, 0x34];
+const CMD_READ_INIT_35: &[u8] = &[0x01, 0x04, 0x00, 0x35];
 #[allow(dead_code)]
 const CMD_START_CHARGING: &[u8] = &[0x01, 0x10, 0x00, 0x30, 0x00, 0x01];
 #[allow(dead_code)]
 const CMD_STOP_CHARGING: &[u8] = &[0x01, 0x10, 0x00, 0x31, 0x00, 0x01];
 
-/// Append 2-byte CRC-16/MODBUS (`[crc_lo, crc_hi]`) to `payload`.
+/// Append 2-byte standard CRC-16/MODBUS (`[crc_lo, crc_hi]`) to `payload`.
 pub fn build_frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 2);
     out.extend_from_slice(payload);
@@ -47,7 +49,7 @@ pub fn build_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Check that a reply has at least 5 bytes and a valid trailing CRC-16/MODBUS.
+/// Check that a reply has at least 5 bytes and a valid trailing `[crc_lo, crc_hi]` CRC-16/MODBUS.
 pub fn verify_frame(resp: &[u8]) -> bool {
     if resp.len() < 5 {
         return false;
@@ -224,12 +226,45 @@ pub fn toggle_charging(port: &mut SerialPort, start: bool, timeout: Duration) ->
 /// Strictly read-only diagnostic probe of the EV-gun serial port.
 /// Never sends any start/stop or current-set commands.
 pub fn probe(port_path: &str, timeout_ms: u64) -> Result<(), String> {
-    let mut port = SerialPort::open(port_path, DEFAULT_BAUD)?;
+    let mut port = SerialPort::open_plain(port_path, DEFAULT_BAUD)?;
     let timeout = Duration::from_millis(timeout_ms.max(100));
     let gap = Duration::from_millis(50);
 
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
+
+    let run_raw = |port: &mut SerialPort,
+                   name: &str,
+                   payload: &[u8],
+                   ok_count: &mut usize,
+                   err_count: &mut usize| {
+        match exchange(port, payload, timeout) {
+            Ok(rx) => {
+                *ok_count += 1;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "cmd": name,
+                        "ok": true,
+                        "len": rx.len(),
+                        "raw_hex": hex_str(&rx),
+                    })
+                );
+            }
+            Err(e) => {
+                *err_count += 1;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "cmd": name,
+                        "ok": false,
+                        "error": e,
+                    })
+                );
+            }
+        }
+        std::thread::sleep(gap);
+    };
 
     let run_u8 = |port: &mut SerialPort,
                   name: &str,
@@ -325,6 +360,8 @@ pub fn probe(port_path: &str, timeout_ms: u64) -> Result<(), String> {
         std::thread::sleep(gap);
     };
 
+    run_raw(&mut port, "init_34", CMD_READ_INIT_34, &mut ok_count, &mut err_count);
+    run_raw(&mut port, "init_35", CMD_READ_INIT_35, &mut ok_count, &mut err_count);
     run_u8(&mut port, "state", CMD_READ_STATE, &mut ok_count, &mut err_count);
     run_u8(&mut port, "cp_status", CMD_READ_CP_STATUS, &mut ok_count, &mut err_count);
     run_u8(&mut port, "max_ampere", CMD_READ_MAX_AMPERE, &mut ok_count, &mut err_count);
@@ -364,6 +401,9 @@ mod tests {
         let f = build_frame(CMD_READ_STATE);
         assert_eq!(f.len(), 6);
         assert_eq!(&f[..4], &[0x01, 0x04, 0x00, 0x0A]);
+        let [lo, hi] = modbus::crc16(CMD_READ_STATE);
+        assert_eq!(f[4], lo);
+        assert_eq!(f[5], hi);
         assert!(verify_frame(&f));
 
         let mut bad = f.clone();
