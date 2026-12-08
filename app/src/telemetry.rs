@@ -356,8 +356,86 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// 3-sample Median-of-3 + 3-sample Moving Average signal filter with fast
+/// 2-sample step-confirm bypass. Eliminates single-sample `0 W` dropouts and
+/// CAN/meter race glitches while keeping smooth values for Web UI, HA sensors,
+/// and closed-loop control (instantaneous per-phase `meter.current_a` stays
+/// unfiltered for >133% hard fuse spike protection).
+#[derive(Clone, Debug, Default)]
+pub struct SignalFilter {
+    raw: [f64; 3],
+    raw_len: usize,
+    raw_idx: usize,
+    ma: [f64; 3],
+    ma_len: usize,
+    ma_idx: usize,
+    last_out: f64,
+}
+
+impl SignalFilter {
+    pub fn push(&mut self, sample: f64) -> f64 {
+        if !sample.is_finite() {
+            return self.last_out;
+        }
+        if self.raw_len == 0 {
+            self.raw = [sample; 3];
+            self.raw_len = 1;
+            self.raw_idx = 1;
+            self.ma = [sample; 3];
+            self.ma_len = 1;
+            self.ma_idx = 1;
+            self.last_out = sample;
+            return sample;
+        }
+        let prev_raw = self.raw[(self.raw_idx + 2) % 3];
+        self.raw[self.raw_idx] = sample;
+        self.raw_idx = (self.raw_idx + 1) % 3;
+        if self.raw_len < 3 {
+            self.raw_len += 1;
+        }
+        // Median of the last 3 raw samples (or average of 2 when warming up).
+        let med = if self.raw_len < 3 {
+            (self.raw[0] + self.raw[1]) / 2.0
+        } else {
+            let mut s = self.raw;
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            s[1]
+        };
+        // Fast step-confirm bypass: if 2 consecutive raw samples agree on a real
+        // >400 W jump away from the moving average, snap the MA window so real
+        // load/charge steps aren't lagged.
+        if (sample - self.last_out).abs() > 400.0
+            && (prev_raw - self.last_out).abs() > 400.0
+            && (sample - self.last_out).signum() == (prev_raw - self.last_out).signum()
+        {
+            self.ma = [med; 3];
+            self.ma_len = 3;
+            self.ma_idx = 0;
+            self.last_out = (med * 10.0).round() / 10.0;
+            return self.last_out;
+        }
+        self.ma[self.ma_idx] = med;
+        self.ma_idx = (self.ma_idx + 1) % 3;
+        if self.ma_len < 3 {
+            self.ma_len += 1;
+        }
+        let avg = self.ma[..self.ma_len].iter().sum::<f64>() / self.ma_len as f64;
+        self.last_out = (avg * 10.0).round() / 10.0;
+        self.last_out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignalFilters {
+    battery_w: SignalFilter,
+    grid_w: SignalFilter,
+    load_w: SignalFilter,
+    pv_w: SignalFilter,
+}
+
 struct Inner {
     state: State,
+    filters: SignalFilters,
     events: Vec<Event>,
     subs: Vec<SyncSender<State>>,
 }
@@ -371,6 +449,7 @@ impl Store {
         Arc::new(Store {
             inner: Mutex::new(Inner {
                 state: State::default(),
+                filters: SignalFilters::default(),
                 events: Vec::new(),
                 subs: Vec::new(),
             }),
@@ -380,7 +459,27 @@ impl Store {
     pub fn update(&self, f: impl FnOnce(&mut State)) -> State {
         let (st, subs) = {
             let mut g = self.inner.lock().unwrap();
+            let prev_bat = g.state.battery.power_w;
+            let prev_grid = g.state.grid.net_w;
+            let prev_load = g.state.load.net_w;
+            let prev_pv = g.state.pv.power_w;
             f(&mut g.state);
+            if (g.state.battery.power_w - prev_bat).abs() > 1e-6 {
+                let raw = g.state.battery.power_w;
+                g.state.battery.power_w = g.filters.battery_w.push(raw);
+            }
+            if (g.state.grid.net_w - prev_grid).abs() > 1e-6 {
+                let raw = g.state.grid.net_w;
+                g.state.grid.net_w = g.filters.grid_w.push(raw);
+            }
+            if (g.state.load.net_w - prev_load).abs() > 1e-6 {
+                let raw = g.state.load.net_w;
+                g.state.load.net_w = g.filters.load_w.push(raw);
+            }
+            if (g.state.pv.power_w - prev_pv).abs() > 1e-6 {
+                let raw = g.state.pv.power_w;
+                g.state.pv.power_w = g.filters.pv_w.push(raw);
+            }
             g.state.updated_at = now_unix();
             (g.state.clone(), g.subs.clone())
         };
@@ -484,5 +583,26 @@ mod derive_load_tests {
         st.pv.power_w = 800.0;
         st.grid.net_w = -100.0; // exporting
         assert!((addition_w(&st) - (800.0 - 100.0 - 1222.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn signal_filter_kills_zero_dropout_and_tracks_real_step() {
+        let mut f = SignalFilter::default();
+        // Steady 2000 W
+        assert_eq!(f.push(2000.0), 2000.0);
+        assert_eq!(f.push(2000.0), 2000.0);
+        assert_eq!(f.push(2000.0), 2000.0);
+        // Single-tick 0 W dropout glitch -> median keeps 2000 W with zero dip!
+        assert_eq!(f.push(0.0), 2000.0);
+        assert_eq!(f.push(2000.0), 2000.0);
+        assert_eq!(f.push(2000.0), 2000.0);
+        // Real drop to 0 W (2 consecutive samples) -> snaps immediately on sample 2
+        assert_eq!(f.push(0.0), 2000.0);
+        assert_eq!(f.push(0.0), 0.0);
+        // Normal jitter smoothed by moving average
+        let v1 = f.push(100.0);
+        let v2 = f.push(130.0);
+        let v3 = f.push(115.0);
+        assert!(v1 >= 0.0 && v2 > v1 && (v3 - 76.7).abs() < 20.0, "{v1} {v2} {v3}");
     }
 }

@@ -337,12 +337,12 @@ pub fn publish_discovery(
     add("number", "charge_limit", "Max charge power", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": 10800, "step": 50,
         "mode": "box", "entity_category": "config"}));
     add("number", "discharge_limit", "Max discharge power", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": 10800, "step": 50,
         "mode": "box", "entity_category": "config"}));
     add("number", "grid_limit", "Grid limit", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_grid_limit"),
