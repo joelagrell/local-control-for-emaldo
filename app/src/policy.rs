@@ -62,6 +62,11 @@ pub trait PolicySource: Send + Sync {
     fn phase_map(&self) -> [usize; 3] {
         [0, 1, 2]
     }
+    /// Built-in EV charger configuration (used to wake inverters only when EV
+    /// charging is requested/scheduled, allowing sleep when plugged in idle).
+    fn ev(&self) -> crate::config::EvConfig {
+        crate::config::EvConfig::default()
+    }
 }
 
 /// What external planners get beyond the policy and telemetry: the history
@@ -347,7 +352,10 @@ impl Engine {
             // slot, or discharge halted at min-SoC floor), switch the
             // inverters off unless the pre-wake window before an active next
             // slot has begun.
+            let ev_cfg = self.src.ev();
+            let ev_awake = ev_needs_inverters(&ev_cfg, &st, now as i64, cfg.sleep.prewake_secs);
             let want_sleep = self.sleep.is_some()
+                && !ev_awake
                 && should_sleep(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w);
             // Absolute-minimum defence, applied to whatever the mode/plan
             // produced. Mode "auto" is hands-off (no writes at all); the
@@ -562,7 +570,7 @@ fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
 
 /// Local quarter-hour index (0..95) of a unix timestamp. The schedule
 /// table is local time and repeats daily.
-fn local_quarter_index(t: i64) -> usize {
+pub fn local_quarter_index(t: i64) -> usize {
     unsafe {
         let tt = t as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
@@ -661,6 +669,11 @@ fn balance_charge_per_phase(
     let mut voltages = [230.0f64; 3];
     let mut house_a = [0.0f64; 3];
     let hard_spike_a = cfg.fuse_limit_a * 1.33;
+    let ev_reserved_a = if st.ev.enabled && st.ev.target_ampere >= crate::evgun::MIN_AMPS {
+        st.ev.target_ampere as f64
+    } else {
+        0.0
+    };
     for p in 0..3 {
         let v = if st.meter.voltage_v[p] > 180.0 {
             st.meter.voltage_v[p]
@@ -677,7 +690,15 @@ fn balance_charge_per_phase(
             return ([0, 0, 0], [0, 0, 0], Some("fuse: hard spike >133% -> 0 W"));
         }
         let bat_a = (prev_meter_w[p].max(0) as f64) / v;
-        house_a[p] = grid_a - bat_a;
+        // Proactively reserve any pending EV ramp-up current above what the meter
+        // already sees so battery charging yields immediately to the EV charger.
+        let ev_actual_a = if st.ev.charging {
+            st.ev.current_a[p].max(0.0)
+        } else {
+            0.0
+        };
+        let extra_ev_a = (ev_reserved_a - ev_actual_a).max(0.0);
+        house_a[p] = grid_a - bat_a + extra_ev_a;
     }
 
     let target_a = (cfg.fuse_limit_a - cfg.fuse_margin_a.max(0.0)).max(1.0);
@@ -793,6 +814,38 @@ fn is_active_discharge_slot(
 /// `idle` overrides, resting optimizer slots, AND `discharge` slots halted
 /// at the min-SoC floor. Stays awake during `prewake_secs` before a next
 /// 15-min slot that will actually be active.
+/// Returns true only when the EV charger actively needs inverter AC power
+/// (`0x0FD3`) right now or within `prewake_secs` of a scheduled EV slot.
+/// Plugging a car in while `mode == "off"` or outside scheduled EV slots does
+/// NOT block inverter sleep — the battery strategy sleeps normally to save
+/// ~170 W standby, and wakes automatically when an EV slot or `now` starts.
+fn ev_needs_inverters(
+    ev: &crate::config::EvConfig,
+    st: &crate::telemetry::State,
+    now_i: i64,
+    prewake_secs: u64,
+) -> bool {
+    if !ev.enabled {
+        return false;
+    }
+    if st.ev.charging {
+        return true;
+    }
+    match ev.mode.trim().to_ascii_lowercase().as_str() {
+        "now" => true,
+        "schedule" => {
+            if crate::evgun::ev_schedule_active(ev, now_i) {
+                return true;
+            }
+            let slot_end = now_i - now_i.rem_euclid(900) + 900;
+            slot_end - now_i <= prewake_secs as i64
+                && crate::evgun::ev_schedule_active(ev, slot_end)
+        }
+        "solar" => -st.meter.net_w_avg >= 4000.0,
+        _ => false,
+    }
+}
+
 fn should_sleep(
     cfg: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,

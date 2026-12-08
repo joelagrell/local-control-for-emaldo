@@ -504,6 +504,7 @@ function renderDriverState(st) {
     ["packs", st.battery.modules ? st.battery.modules + " via CAN BMS" : "none"],
     ["inverters", (st.inverters || []).map((i) => i.index + (i.running ? "✓" : "✗")).join(" ") || "–"],
   ]);
+  renderEvCard(st.ev);
 
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
@@ -1142,6 +1143,16 @@ function fillSettingsFields(CFG) {
   $("cfg_meter").value = String(!!hw.meter_enabled);
   $("cfg_poll").value = hw.poll_interval_secs ?? 5;
   $("cfg_device_name").value = dv.name || "Power Core";
+  const ev = c.ev || {};
+  if ($("cfg_ev_enabled")) $("cfg_ev_enabled").checked = !!ev.enabled;
+  if ($("cfg_ev_mode")) $("cfg_ev_mode").value = ev.mode || "off";
+  if ($("cfg_ev_max_a")) $("cfg_ev_max_a").value = ev.max_current_a ?? 8;
+  if ($("cfg_ev_port")) $("cfg_ev_port").value = ev.port || "/dev/ttyCH9344USB4";
+  if ($("cfg_ev_ramp_up")) $("cfg_ev_ramp_up").value = ev.ramp_up_secs ?? 30;
+  if ($("cfg_ev_thermal_win")) $("cfg_ev_thermal_win").value = ev.thermal_window_secs ?? 120;
+  if ($("ev_quick_mode")) $("ev_quick_mode").value = ev.mode || "off";
+  if ($("ev_quick_max")) $("ev_quick_max").value = ev.max_current_a ?? 8;
+  renderEvSchedule(ev);
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
   $("cfg_brightness").value = hw.display_brightness ?? 50;
@@ -1267,6 +1278,16 @@ async function saveSettings() {
     display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
+  if ($("cfg_ev_enabled")) {
+    c.ev = Object.assign(c.ev || {}, {
+      enabled: $("cfg_ev_enabled").checked,
+      mode: $("cfg_ev_mode").value,
+      max_current_a: Math.max(6, Math.min(16, Math.round(n("cfg_ev_max_a", 8)))),
+      port: $("cfg_ev_port").value || "/dev/ttyCH9344USB4",
+      ramp_up_secs: Math.max(5, Math.round(n("cfg_ev_ramp_up", 30))),
+      thermal_window_secs: Math.max(10, Math.round(n("cfg_ev_thermal_win", 120))),
+    });
+  }
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
@@ -1576,7 +1597,109 @@ $("save-pw").addEventListener("click", async () => {
 $("log-refresh").addEventListener("click", loadLogs);
 $("logq").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs(); });
 
+// ---- Built-in EV charger UI (Fas 5) ----------------------------------------
+let EV_SLOTS = new Array(96).fill(false);
+
+function renderEvCard(ev) {
+  if (!$("ev_status")) return;
+  if (!ev || !ev.enabled) {
+    $("ev_status").textContent = "disabled";
+    $("ev_power").textContent = "0 W";
+    $("ev_current").textContent = "0.0 A";
+    $("ev_target").textContent = "–";
+    $("ev_temp").textContent = "–";
+    $("ev_reason").textContent = "Enable EV charger in Settings to poll /dev/ttyCH9344USB4.";
+    return;
+  }
+  const st = ev.status || (ev.online ? "connected" : "offline");
+  $("ev_status").textContent = st;
+  $("ev_power").textContent = Math.round(ev.power_w || 0) + " W";
+  const cur = (ev.current_a || [0, 0, 0]).map((x) => Number(x || 0).toFixed(1));
+  $("ev_current").textContent = cur.join(" / ") + " A";
+  $("ev_target").textContent = (ev.target_ampere || 0) + " / " + (ev.max_ampere || 0) + " A";
+  $("ev_temp").textContent = ev.online
+    ? (Number(ev.relay_temp_c || 0).toFixed(1) + " / " + Number(ev.pcb_temp_c || 0).toFixed(1) + " °C")
+    : "–";
+  $("ev_reason").textContent = (ev.reason || "–") + (ev.sw_version ? " · " + ev.sw_version : "");
+}
+
+function renderEvSchedule(ev) {
+  const host = $("ev_slots");
+  if (!host) return;
+  const src = (ev && Array.isArray(ev.schedule_slots) && ev.schedule_slots.length === 96)
+    ? ev.schedule_slots.map(Boolean)
+    : new Array(96).fill(false);
+  EV_SLOTS = src;
+  if ($("ev_sched_repeat")) $("ev_sched_repeat").checked = !(ev && ev.repeat_daily === false);
+  host.innerHTML = "";
+  for (let i = 0; i < 96; i++) {
+    const h = String(Math.floor(i / 4)).padStart(2, "0");
+    const m = String((i % 4) * 15).padStart(2, "0");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = EV_SLOTS[i] ? "primary" : "ghost";
+    btn.style.padding = "4px 6px";
+    btn.style.fontSize = "11px";
+    btn.textContent = h + ":" + m + (EV_SLOTS[i] ? " ON" : "");
+    btn.addEventListener("click", () => {
+      EV_SLOTS[i] = !EV_SLOTS[i];
+      btn.className = EV_SLOTS[i] ? "primary" : "ghost";
+      btn.textContent = h + ":" + m + (EV_SLOTS[i] ? " ON" : "");
+    });
+    host.appendChild(btn);
+  }
+}
+
+function wireEvUi() {
+  if ($("ev_quick_apply")) {
+    $("ev_quick_apply").addEventListener("click", async () => {
+      if (!CFG) await loadConfig();
+      const c = JSON.parse(JSON.stringify(CFG || {}));
+      const mode = $("ev_quick_mode").value;
+      const maxA = Math.max(6, Math.min(16, Math.round(Number($("ev_quick_max").value) || 8)));
+      c.ev = Object.assign(c.ev || {}, { enabled: true, mode, max_current_a: maxA });
+      const r = await call("/api/v1/config", { config: c });
+      const j = r.j || {};
+      msg("ev_quick_msg", r.ok ? ("saved: " + mode + " @ " + maxA + " A") : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+      if (r.ok) { CFG = j; fillSettingsFields(j); }
+    });
+  }
+  if ($("ev_sched_night")) {
+    $("ev_sched_night").addEventListener("click", () => {
+      EV_SLOTS = EV_SLOTS.map((_, i) => i < 24);
+      renderEvSchedule({ schedule_slots: EV_SLOTS, repeat_daily: $("ev_sched_repeat").checked });
+    });
+  }
+  if ($("ev_sched_all")) {
+    $("ev_sched_all").addEventListener("click", () => {
+      EV_SLOTS = new Array(96).fill(true);
+      renderEvSchedule({ schedule_slots: EV_SLOTS, repeat_daily: $("ev_sched_repeat").checked });
+    });
+  }
+  if ($("ev_sched_clear")) {
+    $("ev_sched_clear").addEventListener("click", () => {
+      EV_SLOTS = new Array(96).fill(false);
+      renderEvSchedule({ schedule_slots: EV_SLOTS, repeat_daily: $("ev_sched_repeat").checked });
+    });
+  }
+  if ($("save-ev-schedule")) {
+    $("save-ev-schedule").addEventListener("click", async () => {
+      if (!CFG) await loadConfig();
+      const c = JSON.parse(JSON.stringify(CFG || {}));
+      c.ev = Object.assign(c.ev || {}, {
+        schedule_slots: EV_SLOTS.slice(0, 96),
+        repeat_daily: $("ev_sched_repeat").checked,
+      });
+      const r = await call("/api/v1/config", { config: c });
+      const j = r.j || {};
+      msg("ev-sched-msg", r.ok ? "EV schedule saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+      if (r.ok) { CFG = j; }
+    });
+  }
+}
+
 wireBridgeSettings();
 wireDriverSettings();
+wireEvUi();
 try { setAdv(localStorage.getItem("emaldo_adv") === "1"); } catch (e) {}
 boot();

@@ -234,6 +234,39 @@ pub struct MeterState {
     pub export_kwh: f64,
 }
 
+/// Built-in EV charger ("EV-gun") live telemetry & controller state.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EvState {
+    pub enabled: bool,
+    pub online: bool,
+    pub hw_version: String,
+    pub sw_version: String,
+    /// Raw EV-gun state (`0` = idle, `2` = charging).
+    pub raw_state: u8,
+    /// Raw IEC 61851 CP status (`3` = connected/ready, `5` = connected/paused, `6` = charging).
+    pub cp_status: u8,
+    /// Human-readable status: `"offline"` | `"disconnected"` | `"connected"` | `"paused"` | `"charging"`.
+    pub status: String,
+    pub plugged_in: bool,
+    pub charging: bool,
+    /// Currently configured max current reported by the EV-gun (`6..=16` A).
+    pub max_ampere: u8,
+    /// Target current computed by the load balancer (`0` = paused/blocked, `6..=16` = active).
+    pub target_ampere: u8,
+    /// Per-phase voltage (V) and current (A) reported by the EV-gun.
+    pub voltage_v: [f64; 3],
+    pub current_a: [f64; 3],
+    /// Total EV charging power (W).
+    pub power_w: f64,
+    pub relay_temp_c: f64,
+    pub pcb_temp_c: f64,
+    /// Active EV mode (`"off"` | `"now"` | `"schedule"` | `"solar"`).
+    pub mode: String,
+    /// Human-readable reason for the current EV control decision.
+    pub reason: String,
+    pub updated_at: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct State {
     pub updated_at: u64,
@@ -248,13 +281,11 @@ pub struct State {
     /// (docs/REGISTERS.md).
     #[serde(default)]
     pub keepon_w: f64,
-    /// EV charging load. This unit has a built-in EV charger that has never
-    /// been used while we have been connected: its serial port answers
-    /// nothing (vendor logs report "ev gun is not connected"), so this
-    /// stays 0 until it is used and observed with the vendor stack
-    /// (docs/ISSUES.md #1).
+    /// EV charging load (W) from the built-in EV-gun driver (`ev.power_w`).
     #[serde(default)]
     pub vehicle_w: f64,
+    #[serde(default)]
+    pub ev: EvState,
     pub mcu: McuState,
     pub can: CanState,
     pub prices: PricesState,

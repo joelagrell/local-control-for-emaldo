@@ -292,6 +292,32 @@ impl Bus {
         self.with_port_at(idx, |p| modbus::read_registers_quiet(p, modbus::FC_READ_HOLDING, slave, addr, count, timeout))
     }
 
+    /// Write FC16 `0x0FD3 = 1` (`ToggleAlternatingCurrent`) to every attached
+    /// inverter so the built-in EV-gun board receives AC power.
+    /// Returns `(ok_count, per_port_errors)`.
+    pub fn enable_ac_output_all(
+        &self,
+        slave: u8,
+        timeout: Duration,
+    ) -> (usize, Vec<(usize, String)>) {
+        const REG_TOGGLE_AC: u16 = 0x0FD3;
+        let mut guard = self.ports.lock().unwrap();
+        let mut ok = 0usize;
+        let mut errs = Vec::new();
+        for (i, slot) in guard.iter_mut().enumerate() {
+            let Some(port) = slot.as_mut() else {
+                continue;
+            };
+            match retry_stale_port(port, |p| {
+                modbus::write_multiple_registers(p, slave, REG_TOGGLE_AC, &[1u16], timeout)
+            }) {
+                Ok(()) => ok += 1,
+                Err(e) => errs.push((i, e.to_string())),
+            }
+        }
+        (ok, errs)
+    }
+
     /// Write an FC16 block to the setpoint on EVERY attached inverter,
     /// one port at a time: quiet line -> FC03 block read -> FC16 write ->
     /// quiet line -> FC03 read-back, with the RTU inter-frame gap between

@@ -51,7 +51,13 @@ fn publish_mode_retained(c: &Client, base: &str, st: &State) {
     }
 }
 
-pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config::PolicyConfig) {
+pub fn publish_state(
+    c: &Client,
+    base: &str,
+    st: &State,
+    policy: &crate::config::PolicyConfig,
+    ev_cfg: &crate::config::EvConfig,
+) {
     let base = base.trim_end_matches('/');
     publish_mode_retained(c, base, st);
     let base = base.trim_end_matches('/');
@@ -161,6 +167,28 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             );
         }
     }
+    // Built-in EV charger telemetry & settings (Fas 3–5).
+    c.publish(
+        &format!("{base}/ev/enabled"),
+        if ev_cfg.enabled { b"ON" } else { b"OFF" },
+        0,
+    );
+    let ev_mode = if ev_cfg.mode.is_empty() { "off" } else { ev_cfg.mode.as_str() };
+    c.publish(&format!("{base}/ev/mode"), ev_mode.as_bytes(), 0);
+    p("ev/max_current_a", ev_cfg.max_current_a.into());
+    p("ev/power_w", st.ev.power_w.into());
+    let ev_status = if st.ev.status.is_empty() { "offline" } else { st.ev.status.as_str() };
+    c.publish(&format!("{base}/ev/status"), ev_status.as_bytes(), 0);
+    let ev_max_i = st
+        .ev
+        .current_a
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    p("ev/current_a", ((ev_max_i * 100.0).round() / 100.0).into());
+    p("ev/relay_temp_c", st.ev.relay_temp_c.into());
+    p("ev/target_ampere", st.ev.target_ampere.into());
+    p("ev/cp_status", st.ev.cp_status.into());
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
         for (i, v) in st.mcu.inverter.iter().enumerate() {
@@ -331,6 +359,36 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/policy/mode"),
         "options": ["auto", "quick", "optimal", "idle", "charge", "discharge"],
         "entity_category": "config"}));
+    // ---- Built-in EV charger (Fas 5) --------------------------------------
+    add("switch", "ev_enabled", "EV charger enabled", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_ev_enabled"),
+        "stat_t": format!("{base}/ev/enabled"),
+        "pl_on": "ON",
+        "pl_off": "OFF",
+        "icon": "mdi:ev-station"}));
+    add("select", "ev_mode", "EV mode", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_ev_mode"),
+        "stat_t": format!("{base}/ev/mode"),
+        "options": ["off", "now", "schedule", "solar"],
+        "icon": "mdi:car-electric"}));
+    add("number", "ev_max_current", "EV max current", serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_ev_max_current"),
+        "stat_t": format!("{base}/ev/max_current_a"),
+        "unit_of_meas": "A", "min": 6, "max": 16, "step": 1,
+        "mode": "box", "icon": "mdi:current-ac"}));
+    add("sensor", "ev_power", "EV power", serde_json::json!({
+        "stat_t": format!("{base}/ev/power_w"),
+        "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement",
+        "icon": "mdi:ev-station"}));
+    add("sensor", "ev_state", "EV state", serde_json::json!({
+        "stat_t": format!("{base}/ev/status"),
+        "icon": "mdi:ev-plug-type2"}));
+    add("sensor", "ev_current", "EV current", serde_json::json!({
+        "stat_t": format!("{base}/ev/current_a"),
+        "unit_of_meas": "A", "dev_cla": "current", "stat_cla": "measurement"}));
+    add("sensor", "ev_relay_temp", "EV relay temperature", serde_json::json!({
+        "stat_t": format!("{base}/ev/relay_temp_c"),
+        "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
     add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
         "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));
     add("sensor", "battery_power", "Battery power", serde_json::json!({

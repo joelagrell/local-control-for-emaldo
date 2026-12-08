@@ -261,6 +261,30 @@ body:not(.adv) [data-adv] { display:none !important; }
     <h2>Device tree</h2>
     <div class="tree" id="s_tree">–</div>
   </div>
+  <div class="card" data-pane="driver" id="ev_card">
+    <h2>EV Charger <span class="pill" id="ev_status">offline</span></h2>
+    <div class="row">
+      <div><div class="muted small">Power</div><div class="big" id="ev_power">0 W</div></div>
+      <div><div class="muted small">Current (L1/L2/L3)</div><div class="big" id="ev_current">0.0 A</div></div>
+      <div><div class="muted small">Target / Max</div><div class="big" id="ev_target">0 / 8 A</div></div>
+      <div><div class="muted small">Relay / PCB</div><div class="big" id="ev_temp">–</div></div>
+    </div>
+    <p class="small muted" id="ev_reason">–</p>
+    <div class="row">
+      <label>Mode
+        <select id="ev_quick_mode">
+          <option value="off">Off (blocked)</option>
+          <option value="now">Charge now</option>
+          <option value="schedule">Schedule</option>
+          <option value="solar">Solar surplus</option>
+        </select>
+      </label>
+      <label>Max current (6–16 A)
+        <input id="ev_quick_max" type="number" min="6" max="16" step="1" value="8">
+      </label>
+      <div style="align-self:end"><button id="ev_quick_apply" class="primary">Apply EV</button> <span id="ev_quick_msg" class="muted small"></span></div>
+    </div>
+  </div>
   <div class="card" data-pane="driver" data-adv>
     <h2>Battery registers</h2>
     <div id="d_sources" class="small"></div>
@@ -393,6 +417,22 @@ body:not(.adv) [data-adv] { display:none !important; }
     <p><button id="save-schedule" class="primary">Save schedule</button>
       <button id="reload-schedule">Re-read</button>
       <span id="sched-msg" class="muted small"></span></p>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>EV Charging Schedule (96 quarter-hour slots)</h2>
+    <p class="muted small">Used when EV mode is <b>schedule</b>. Outside active slots, charging is actively blocked even when a car is plugged in.</p>
+    <div class="row">
+      <label>Repeat daily <input id="ev_sched_repeat" type="checkbox" checked></label>
+      <div>
+        <button id="ev_sched_night" type="button">Night 00–06</button>
+        <button id="ev_sched_all" type="button">All ON</button>
+        <button id="ev_sched_clear" type="button">Clear all</button>
+      </div>
+    </div>
+    <div id="ev_slots" class="slots"></div>
+    <p><button id="save-ev-schedule" class="primary">Save EV schedule</button>
+      <span id="ev-sched-msg" class="muted small"></span></p>
   </div>
 </section>
 
@@ -528,6 +568,15 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div data-adv><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
       <div data-adv><label>Display brightness (%)</label><input id="cfg_brightness" type="number" min="0" max="100" step="1" value="50"></div>
       <div data-adv><label>Backlight off after (s, 0 = always on)</label><input id="cfg_bl_timeout" type="number" min="0" step="10" value="60"></div>
+    </div>
+    <h3>EV Charger (built-in EV-gun)</h3>
+    <div class="row">
+      <div><label><input id="cfg_ev_enabled" type="checkbox"> Enable EV charger</label></div>
+      <div><label>EV mode</label><select id="cfg_ev_mode"><option value="off">off (blocked)</option><option value="now">now</option><option value="schedule">schedule</option><option value="solar">solar</option></select></div>
+      <div><label>EV max current (6–16 A)</label><input id="cfg_ev_max_a" type="number" min="6" max="16" step="1" value="8"></div>
+      <div data-adv><label>EV serial port</label><input id="cfg_ev_port" value="/dev/ttyCH9344USB4"></div>
+      <div data-adv><label>Ramp-up hysteresis (s)</label><input id="cfg_ev_ramp_up" type="number" min="5" max="300" step="5" value="30"></div>
+      <div data-adv><label>Thermal fuse window (s)</label><input id="cfg_ev_thermal_win" type="number" min="10" max="600" step="10" value="120"></div>
     </div>
     <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
       for a different model.</p>

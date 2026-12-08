@@ -44,8 +44,9 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
     let key = match cmd {
         "set_reserve" => "percent",
         "set_charge_limit" | "set_discharge_limit" | "set_grid_limit" => "watts",
-        "set_fuse_limit" => "amps",
-        "set_mode" => "mode",
+        "set_fuse_limit" | "set_ev_max_current" => "amps",
+        "set_mode" | "set_ev_mode" => "mode",
+        "set_ev_enabled" => "enabled",
         _ => return args.clone(),
     };
     serde_json::json!({ key: args })
@@ -166,6 +167,41 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             }
             update_config(ctx, |c| c.policy.fuse_limit_a = a)?;
             Ok(format!("main fuse limit set to {a:.1} A"))
+        }
+        "set_ev_enabled" => {
+            let on = match &args["enabled"] {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0) != 0,
+                serde_json::Value::String(s) => {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+                }
+                _ => return Err("missing enabled (ON/OFF or bool)".into()),
+            };
+            update_config(ctx, |c| c.ev.enabled = on)?;
+            Ok(format!("EV charger enabled = {on}"))
+        }
+        "set_ev_mode" => {
+            let m = args["mode"]
+                .as_str()
+                .ok_or("missing mode")?
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(m.as_str(), "off" | "now" | "schedule" | "solar") {
+                return Err(format!("invalid EV mode {m:?} (off|now|schedule|solar)"));
+            }
+            update_config(ctx, |c| c.ev.mode = m.clone())?;
+            Ok(format!("EV mode set to {m}"))
+        }
+        "set_ev_max_current" => {
+            let a = args["amps"]
+                .as_f64()
+                .ok_or("missing amps")?
+                .round() as i64;
+            if !(6..=16).contains(&a) {
+                return Err("EV amps out of range 6..=16".into());
+            }
+            update_config(ctx, |c| c.ev.max_current_a = a as u8)?;
+            Ok(format!("EV max current set to {a} A"))
         }
         "set_override" => {
             let slots: Vec<u8> = match args["slots"].as_array() {

@@ -745,6 +745,52 @@ impl Default for PathsConfig {
     }
 }
 
+/// Built-in EV charger ("EV-gun") configuration (Fas 3B–5).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvConfig {
+    /// Master enable for the built-in EV-gun driver & poller.
+    pub enabled: bool,
+    /// Serial port (default `/dev/ttyCH9344USB4`).
+    pub port: String,
+    /// Baud rate (default `9600`).
+    pub baud: u32,
+    /// Poll interval in seconds (default `2`).
+    pub poll_interval_secs: u64,
+    /// Charging mode: `"off"` | `"now"` | `"schedule"` | `"solar"`.
+    pub mode: String,
+    /// User max current limit in amps (clamped `6..=16`, default `8`).
+    pub max_current_a: u8,
+    /// 96 quarter-hour slots (00:00..23:45 local time): `true` = EV charging allowed.
+    pub schedule_slots: Vec<bool>,
+    /// Repeat `schedule_slots` daily (default `true`).
+    pub repeat_daily: bool,
+    /// Minimum interval between downward current steps (seconds, default `2`).
+    pub ramp_down_secs: u64,
+    /// Slow ramp-up hysteresis interval (seconds, default `30`) to protect the car OBC.
+    pub ramp_up_secs: u64,
+    /// Thermal fuse overload window (seconds, default `120`) before pausing EV below 6 A on moderate overload (`100..133%`).
+    pub thermal_window_secs: u64,
+}
+
+impl Default for EvConfig {
+    fn default() -> Self {
+        EvConfig {
+            enabled: false,
+            port: "/dev/ttyCH9344USB4".into(),
+            baud: 9600,
+            poll_interval_secs: 2,
+            mode: "off".into(),
+            max_current_a: 8,
+            schedule_slots: vec![false; 96],
+            repeat_daily: true,
+            ramp_down_secs: 2,
+            ramp_up_secs: 30,
+            thermal_window_secs: 120,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -766,6 +812,8 @@ pub struct Config {
     pub prices: PricesConfig,
     #[serde(default)]
     pub solar: SolarConfig,
+    #[serde(default)]
+    pub ev: EvConfig,
     #[serde(default)]
     pub paths: PathsConfig,
 }
@@ -1398,6 +1446,9 @@ impl crate::policy::PolicySource for Store {
     }
     fn phase_map(&self) -> [usize; 3] {
         self.inner.read().unwrap().hardware.phase_map
+    }
+    fn ev(&self) -> EvConfig {
+        self.inner.read().unwrap().ev.clone()
     }
     fn history_dir(&self) -> Option<std::path::PathBuf> {
         Some(self.dir())

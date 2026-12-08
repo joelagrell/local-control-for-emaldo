@@ -1121,7 +1121,14 @@ fn main() {
                 Arc::new(move |m: mqtt::Message| {
                     if let Some(cmd) = m.topic.strip_prefix(&cmd_prefix) {
                         let args: serde_json::Value =
-                            serde_json::from_slice(&m.payload).unwrap_or(serde_json::Value::Null);
+                            serde_json::from_slice(&m.payload).unwrap_or_else(|_| {
+                                let s = String::from_utf8_lossy(&m.payload).trim().to_string();
+                                if s.is_empty() {
+                                    serde_json::Value::Null
+                                } else {
+                                    serde_json::Value::String(s)
+                                }
+                            });
                         let ctx = commands::CmdCtx {
                             cfg: store.clone(),
                             telem: telem.clone(),
@@ -1267,6 +1274,7 @@ fn main() {
                                     &cfg.mqtt.topic_prefix,
                                     &st,
                                     &cfg.policy,
+                                    &cfg.ev,
                                 );
                             }
                         }
@@ -1374,6 +1382,7 @@ fn main() {
     // ---- Policy engine (Phase 2; computes always, writes only when
     // control.writes_enabled) ----
     let sleep = sleep::SleepController::new(store.clone(), telem.clone());
+    evgun::start(store.clone(), telem.clone(), bus.clone(), sleep.clone());
     let engine = policy::Engine::new(
         store.clone(),
         telem.clone(),

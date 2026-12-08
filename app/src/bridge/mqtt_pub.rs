@@ -244,7 +244,14 @@ fn run(bridge: Arc<Bridge>) {
         let age = crate::telemetry::now_unix().saturating_sub(st.updated_at);
         match if age > FRESH_S { None } else { Some(st) } {
             Some(st) => {
-                discovery::publish_state(c, &prefix, &st, &bridge.cfg.get().policy);
+                let bcfg = bridge.cfg.get();
+                discovery::publish_state(
+                    c,
+                    &prefix,
+                    &st,
+                    &bcfg.policy,
+                    &crate::config::EvConfig::default(),
+                );
                 // Home Assistant only clears the unavailable flag on an
                 // availability message, so going back to reporting has to say
                 // so - not just push numbers.
