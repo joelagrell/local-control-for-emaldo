@@ -318,14 +318,12 @@ impl Bus {
         (ok, errs)
     }
 
-    /// Write an FC16 block to the setpoint on EVERY attached inverter,
-    /// one port at a time: quiet line -> FC03 block read -> FC16 write ->
-    /// quiet line -> FC03 read-back, with the RTU inter-frame gap between
-    /// frames. The whole fan-out runs under the single bus lock, so the
-    /// poller can never interleave its own frames with an in-flight write
-    /// on the same port. The per-port verify read doubles as the next
-    /// port's "line is quiet" settle. Returns per-port results
-    /// (index, ok|error).
+    /// Write an FC16 block to the setpoint on EVERY attached inverter in
+    /// parallel (one scoped thread per independent UART port): FC03 block
+    /// read -> FC16 write. The whole fan-out runs under the single bus lock,
+    /// so the poller can never interleave its own frames with an in-flight
+    /// write on any port. Returns per-port results `(index, ok|error)` in
+    /// port order.
     #[allow(clippy::too_many_arguments)]
     pub fn write_setpoint_all(
         &self,
@@ -342,7 +340,8 @@ impl Bus {
         self.write_setpoint_per_phase(slave, blk_start, blk_len, reg, &vals, timeout, skip_noop)
     }
 
-    /// Write an FC16 setpoint block with per-port values (`values[i]` for port `i`).
+    /// Write an FC16 setpoint block with per-port values (`values[i]` for port `i`)
+    /// concurrently across all connected inverter UARTs via `std::thread::scope`.
     #[allow(clippy::too_many_arguments)]
     pub fn write_setpoint_per_phase(
         &self,
@@ -355,62 +354,83 @@ impl Bus {
         skip_noop: bool,
     ) -> Vec<(usize, Result<(), String>)> {
         let mut guard = self.ports.lock().unwrap();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(guard.len());
         let idx = (reg - blk_start) as usize;
-        let _ = idx;
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            let value = values.get(i).copied().unwrap_or(0);
-            let res = (|| -> Result<(), String> {
-                let b = retry_stale_port(port, |p| {
-                    modbus::read_registers_fast(p, modbus::FC_READ_HOLDING, slave, blk_start, blk_len, timeout)
-                })
-                .map_err(|e| format!("read block: {e}"))?;
-                if (b.len() as u16) < blk_len * 2 {
-                    return Err(format!("short block {}B", b.len()));
-                }
-                let mut vals: Vec<u16> =
-                    b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-                if idx >= vals.len() {
-                    return Err("reg outside block".into());
-                }
-                // 0x0FDD (idx 5, SetBatteryMaximumPower) is a SIGNED hard
-                // cap on battery power: the inverter clamps flow to the
-                // cap's direction and magnitude. Live-verified 2026-12-01:
-                // 0x0FD8=-3000 with 0x0FDD=+3000 produced NO discharge at
-                // all; the same setpoint with 0x0FDD=-3000 exported 2.66 kW
-                // on the written phase (and 0x0FDD=0 blocks charging, live
-                // 2026-11-29). So the cap must mirror the setpoint's sign:
-                // write it equal to the setpoint on every setpoint write.
-                let cap_idx = 5usize; // 0x0FDD
-                let want_cap = reg == 0x0FD8
-                    && blk_start == 0x0FD8
-                    && vals.len() > cap_idx
-                    && vals[cap_idx] != value;
-                if skip_noop && vals[idx] == value && !want_cap {
-                    // Already set: skipping the FC16 avoids a no-op write
-                    // the inverter may not acknowledge. The block read just
-                    // proved the value, so report it as verified.
-                    return Ok(());
-                }
-                vals[idx] = value;
-                if want_cap {
-                    vals[cap_idx] = value;
-                }
-                retry_stale_port(port, |p| modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout))
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(guard.len());
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                let value = values.get(i).copied().unwrap_or(0);
+                let handle = s.spawn(move || -> Result<(), String> {
+                    let b = retry_stale_port(port, |p| {
+                        modbus::read_registers_fast(
+                            p,
+                            modbus::FC_READ_HOLDING,
+                            slave,
+                            blk_start,
+                            blk_len,
+                            timeout,
+                        )
+                    })
+                    .map_err(|e| format!("read block: {e}"))?;
+                    if (b.len() as u16) < blk_len * 2 {
+                        return Err(format!("short block {}B", b.len()));
+                    }
+                    let mut vals: Vec<u16> = b
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    if idx >= vals.len() {
+                        return Err("reg outside block".into());
+                    }
+                    // 0x0FDD (idx 5, SetBatteryMaximumPower) is a SIGNED hard
+                    // cap on battery power: the inverter clamps flow to the
+                    // cap's direction and magnitude. Live-verified 2026-12-01:
+                    // 0x0FD8=-3000 with 0x0FDD=+3000 produced NO discharge at
+                    // all; the same setpoint with 0x0FDD=-3000 exported 2.66 kW
+                    // on the written phase (and 0x0FDD=0 blocks charging, live
+                    // 2026-11-29). So the cap must mirror the setpoint's sign:
+                    // write it equal to the setpoint on every setpoint write.
+                    let cap_idx = 5usize; // 0x0FDD
+                    let want_cap = reg == 0x0FD8
+                        && blk_start == 0x0FD8
+                        && vals.len() > cap_idx
+                        && vals[cap_idx] != value;
+                    if skip_noop && vals[idx] == value && !want_cap {
+                        // Already set: skipping the FC16 avoids a no-op write
+                        // the inverter may not acknowledge. The block read just
+                        // proved the value, so report it as verified.
+                        return Ok(());
+                    }
+                    vals[idx] = value;
+                    if want_cap {
+                        vals[cap_idx] = value;
+                    }
+                    retry_stale_port(port, |p| {
+                        modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout)
+                    })
                     .map_err(|e| format!("write: {e}"))?;
-                // The 8-byte FC16 echo (validated in write_multiple_registers)
-                // carries the exact block address and count that was written,
-                // so it IS the inverter's acknowledgement of this block. No
-                // second single-register read is issued: a one-register FC03
-                // request is 7 bytes and the device frames it as 8, which
-                // desynchronises the answer (the previous stale-SOC symptom).
-                Ok(())
-            })();
-            out.push((i, res));
-        }
+                    // The 8-byte FC16 echo (validated in write_multiple_registers)
+                    // carries the exact block address and count that was written,
+                    // so it IS the inverter's acknowledgement of this block. No
+                    // second single-register read is issued: a one-register FC03
+                    // request is 7 bytes and the device frames it as 8, which
+                    // desynchronises the answer (the previous stale-SOC symptom).
+                    Ok(())
+                });
+                handles.push((i, handle));
+            }
+            for (i, h) in handles {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err("writer thread panicked".into()));
+                out.push((i, res));
+            }
+        });
         out
     }
 }

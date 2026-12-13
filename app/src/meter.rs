@@ -23,7 +23,7 @@ use crate::modbus;
 use crate::rs485::open_raw;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const REG_POWER_BLOCK: u16 = 0x0061;
 #[allow(dead_code)]
@@ -156,6 +156,11 @@ impl Counters {
     }
 }
 
+/// Minimum interval between persisting `meter-counters.json` to eMMC flash
+/// (except immediately on local day rollover), so 1 s polling does not wear
+/// flash with 86 400 writes/day.
+const COUNTER_STORE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Background sampler: reads the meter every `interval_secs` (windowed),
 /// integrates energy, and publishes grid/load + counters into telemetry.
 pub fn start(
@@ -174,7 +179,11 @@ pub fn start(
             let mut misses = 0u32;
             let mut avg_win: std::collections::VecDeque<f64> =
                 std::collections::VecDeque::with_capacity(3);
+            let mut last_store: Option<Instant> = None;
+            let mut last_day = counters.day.clone();
+            let period = Duration::from_secs(interval_secs.max(1));
             loop {
+                let tick = Instant::now();
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
                         if misses >= 3 {
@@ -182,7 +191,14 @@ pub fn start(
                         }
                         misses = 0;
                         counters.integrate(&r, tz_offset);
-                        counters.store(&dir);
+                        let day_changed = counters.day != last_day;
+                        if day_changed
+                            || last_store.is_none_or(|t| t.elapsed() >= COUNTER_STORE_INTERVAL)
+                        {
+                            counters.store(&dir);
+                            last_store = Some(Instant::now());
+                            last_day = counters.day.clone();
+                        }
                         let raw_net = if r.total_reg_w != 0 {
                             r.total_reg_w as f64
                         } else {
@@ -202,13 +218,16 @@ pub fn start(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
+                let sleep_for = period
+                    .saturating_sub(tick.elapsed())
+                    .max(Duration::from_millis(200));
+                std::thread::sleep(sleep_for);
             }
         })
         .expect("spawn meter sampler");
 }
 
-/// Rolling 3-sample moving average (~6 s at 2 s B-sensor polling) of net grid
+/// Rolling 3-sample moving average (~3 s at 1 s B-sensor polling) of net grid
 /// power. Resets immediately on a >300 W step so large appliances (heat pump,
 /// kettle) still get 1-tick response while small measurement jitter is smoothed.
 fn push_grid_avg(win: &mut std::collections::VecDeque<f64>, sample: f64) -> f64 {

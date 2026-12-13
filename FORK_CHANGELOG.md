@@ -17,16 +17,16 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
 - **Smart EV-aware inverter sleep (`policy.rs::ev_needs_inverters`):**
   - Allows the car to stay plugged in 24/7 without preventing inverter sleep; inverters wake automatically only for `now`, active/pre-wake EV schedule slots, solar surplus, or active charging.
 
-## Per-Phase Battery Load Balancing & Fast 2 s B-Sensor (Fas 2)
-- **2 s B-sensor polling (`meter.rs`):** Lowered `meter_interval_secs` from `15 s` to `2 s` with signed per-phase power (`power_w[0..2]`) and a 3-sample (`~6 s`) rolling average `net_w_avg` with fast `>300 W` step reset.
-- **Asymmetric per-phase inverter writes (`bus.rs`, `control.rs`, `policy.rs`):** Added `write_setpoint_per_phase` with configurable `hardware.phase_map` (`[0, 1, 2]` live-verified), `policy.fuse_limit_a` (e.g. `20.5 A`), `policy.fuse_margin_a` (`1.0 A`), `1.20×` hard spike cutoff with 6 s post-spike hold, emergency `0 W` rate-limit bypass (`control.rs`), ramp-lag `bat_scale` guard + `+600 W/phase` smooth upward ramp-up, and `15 s / 30 s` stale meter fail-safe.
+## Per-Phase Battery Load Balancing & Fast 1 s B-Sensor (Fas 2 + 5.5)
+- **1 s B-sensor polling (`meter.rs`):** Lowered `meter_interval_secs` from `15 s` → `2 s` → **`1 s`** (exact 1 s loop cadence with `>=200 ms` quiet guard) with signed per-phase power (`power_w[0..2]`), 3-sample (`~3 s`) rolling average `net_w_avg` with fast `>300 W` step reset, and 30 s eMMC flash-wear throttling on `meter-counters.json` (plus immediate write on day rollover).
+- **Parallel asymmetric per-phase inverter writes (`bus.rs`, `control.rs`, `policy.rs`):** Added `write_setpoint_per_phase` executing FC03 read + FC16 write concurrently across all 3 inverter UARTs (`USB3`/`USB0`/`USB2`) via `std::thread::scope` (~0.6 s total instead of ~1.8–2.5 s sequential), configurable `hardware.phase_map` (`[0, 1, 2]` live-verified), `policy.fuse_limit_a` (e.g. `20.5 A`), `policy.fuse_margin_a` (`1.0 A`), `1.20×` hard spike cutoff with 6 s post-spike hold, emergency `0 W` rate-limit bypass (`control.rs`), ramp-lag `bat_scale` guard + `+600 W/phase` smooth upward ramp-up, and `15 s / 30 s` stale meter fail-safe.
 
 ## Inverter Sleep, Adaptive House-Load Following & Signal Filtering (Fas 1 + 5.5)
 - **Inverter sleep on all idle/min-SoC/charge-target slots (`policy.rs`, `poll.rs`):**
   - Sleeps on all quiet 15-min slots (`min_slots = 1`, including `mode=idle`, scheduled `idle`, discharge at min-SoC floor, and charge at target SoC), with smart `prewake_secs` and silenced Modbus polling during sleep + faster 5 s reconnect on wake.
 - **Adaptive closed-loop house-load following (`policy.rs`):**
   - Real-time house-load following in all `discharge` slots (both optimizer and Day Schedule when `sell_from_battery=false`), preferring B-sensor over invalid MCU readings.
-  - Excludes active `vehicle_w` when *"Don't discharge into the car"* is enabled, waits `>= 2` policy ticks (`~4 s`) to settle writes without rate-limit churn, and uses adaptive damping (`α = 0.85` fast export back-off, `α = 0.80` large `>400 W` steps, `α = 0.65` fine trim) with a `±15 W` inner deadband.
+  - Excludes active `vehicle_w` when *"Don't discharge into the car"* is enabled, runs a **2 s** policy loop with `|grid| > 350 W` 1-tick fast-step bypass (`min_write_interval_ms = 1500`), waits `>= 2` ticks (`~4 s`) on small trims to settle writes without rate-limit churn, and uses adaptive damping (`α = 0.90` on `>400 W` steps, `α = 0.85` fast export back-off, `α = 0.65` fine trim) with a `±15 W` inner deadband.
 - **Signal filtering & pure house load (`telemetry.rs::SignalFilter`, `derive_load`):**
   - **Median-of-3 + 3-sample moving average** (with 2-sample `>400 W` step-confirm bypass) on `battery.power_w`, `grid.net_w`, and `pv.power_w`, plus **Median-of-3 only** on derived `load.net_w` (eliminating 1-tick `0 W` dropouts without double-filtering lag). `derive_load` subtracts `vehicle_w` (and `evgun.rs` triggers recompute on EV updates) so EV charging is never mixed into house load (Web UI, HA, history). Raw per-phase `meter.current_a` stays unfiltered for `>120 %` spike protection.
 
@@ -36,7 +36,7 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
   - Hero SVG updated with animated **EV** node & power flow; new Overview info cards for **Solar / MPPT** and **EV Charger (L1/L2/L3)**; quick EV control card with synced *"Don't discharge into the car"* toggle; 96-slot **EV Charging Schedule**; and inline explanations in Settings.
   - Fixed Day Schedule dropdown prefix matching (`slot_label`) so custom slot codes are preserved.
 - **Home Assistant MQTT Discovery (`discovery.rs`, `commands.rs`, `main.rs`):**
-  - Dynamic discovery refresh after boot; bare non-JSON MQTT command payload fallback (`ON`/`OFF`/mode strings).
+  - Dynamic discovery refresh after boot; `mqtt-pub` throttled to max `0.5 Hz` (`2 s`, immediate on discovery/mode/sleep/EV transitions) to protect HA recorder DB size; bare non-JSON MQTT command payload fallback (`ON`/`OFF`/mode strings).
   - Added EV controls & sensors (`ev_enabled`, `ev_mode`, `ev_max_current`, `ev_power`, `ev_state`, `ev_current`, `ev_relay_temp`), per-phase grid currents (`grid_current_l1/l2/l3`), `main_fuse_limit`, and individual battery pack temperatures.
   - Raised `charge_limit` / `discharge_limit` max to `10800 W` (fixing `Unknown` feedback in HA); fixed `inverter_sleep` to publish unquoted `ON`/`OFF`; dynamic currency unit on `optimizer_est_saving`.
 - **Reliability fixes:** Default `power_scale = 1`, cleared stale `verified` cache on `partial:`/`error:` inverter writes for automatic retry, coalesced policy writes, and converted Open-Meteo azimuth `0..360°` → `-180..180°` (fixing HTTP 400 solar forecast errors).
