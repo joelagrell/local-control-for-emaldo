@@ -224,9 +224,13 @@ pub struct MeterState {
     pub export_w: f64,
     /// Signed net (+ = import).
     pub net_w: f64,
-    /// Smoothed net grid power over the last ~6 s (3 B-sensor samples), W (+ = import).
+    /// Smoothed net grid power over the last ~3 s (3 B-sensor samples), W (+ = import).
     #[serde(default)]
     pub net_w_avg: f64,
+    /// Smoothed per-phase active power [L1, L2, L3] over the last ~3 s (3 B-sensor samples), W.
+    /// Single filter layer (untouched by `SignalFilter`), resets on >300 W step.
+    #[serde(default)]
+    pub power_w_avg: [f64; 3],
     pub freq_hz: f64,
     /// Local day the counters cover.
     pub day: String,

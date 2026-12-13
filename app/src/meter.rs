@@ -266,6 +266,8 @@ pub fn start(
             let mut misses = 0u32;
             let mut avg_win: std::collections::VecDeque<f64> =
                 std::collections::VecDeque::with_capacity(3);
+            let mut phase_avg_win: [std::collections::VecDeque<f64>; 3] =
+                std::array::from_fn(|_| std::collections::VecDeque::with_capacity(3));
             let mut last_store: Option<Instant> = None;
             let mut last_day = counters.day.clone();
             let period = Duration::from_secs(interval_secs.max(1));
@@ -284,7 +286,10 @@ pub fn start(
                             r.total_w as f64
                         };
                         let net_w_avg = push_grid_avg(&mut avg_win, raw_net);
-                        publish(&telem, &mut counters, &r, net_w_avg, tz_offset);
+                        let power_w_avg: [f64; 3] = std::array::from_fn(|i| {
+                            push_grid_avg(&mut phase_avg_win[i], r.power_w[i] as f64)
+                        });
+                        publish(&telem, &mut counters, &r, net_w_avg, power_w_avg, tz_offset);
                         let day_changed = counters.day != last_day;
                         if day_changed
                             || last_store.is_none_or(|t| t.elapsed() >= COUNTER_STORE_INTERVAL)
@@ -336,6 +341,7 @@ fn publish(
     c: &mut Counters,
     r: &MeterReading,
     net_w_avg: f64,
+    power_w_avg: [f64; 3],
     tz_offset: i64,
 ) {
     telem.update(|st| {
@@ -350,6 +356,7 @@ fn publish(
             export_w: r.export_w as f64,
             net_w,
             net_w_avg,
+            power_w_avg,
             freq_hz: r.freq_hz,
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
@@ -480,7 +487,7 @@ mod tests {
             ..Default::default()
         };
         let mut c = Counters::default();
-        publish(&telem, &mut c, &r, 900.0, 0);
+        publish(&telem, &mut c, &r, 900.0, [300.0, 300.0, 300.0], 0);
         let st = telem.current();
         assert_eq!(st.grid.source, "meter");
         assert_eq!(st.grid.net_w, 900.0);

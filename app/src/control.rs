@@ -146,6 +146,9 @@ pub struct WorkerStatus {
     /// Last verified value per register (what the hardware confirmed).
     #[serde(skip)]
     pub verified: HashMap<u16, i32>,
+    /// Last verified per-phase `0x0FD8` setpoints `[inv0, inv1, inv2]` in register units.
+    #[serde(skip)]
+    pub verified_per_phase: Option<[i32; 3]>,
 }
 
 impl Controller {
@@ -252,6 +255,12 @@ impl Controller {
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
                 st.verified.insert(req.register, req.value);
+                if req.register == crate::regs::hs_control::MAX_POWER {
+                    st.verified_per_phase = req.per_phase.or_else(|| {
+                        let p = req.value / 3;
+                        Some([p, p, p])
+                    });
+                }
             } else if rec.result.starts_with("partial:")
                 || rec.result.starts_with("error:")
                 || rec.result.starts_with("waiting:")
@@ -260,6 +269,9 @@ impl Controller {
                 // after waking from sleep) so the policy loop retries every 10 s
                 // until all inverters confirm.
                 st.verified.remove(&req.register);
+                if req.register == crate::regs::hs_control::MAX_POWER {
+                    st.verified_per_phase = None;
+                }
             }
             let snap = st.clone();
             drop(st);
@@ -773,6 +785,8 @@ pub struct Applied {
     pub snapshot_taken: bool,
     /// Setpoint the actuator has confirmed, in watts (+ = charging).
     pub confirmed_w: Option<i32>,
+    /// Confirmed per-phase inverter setpoints `[inv0, inv1, inv2]` in watts.
+    pub confirmed_per_phase: Option<[i32; 3]>,
 }
 
 /// The driver's actuator: one register in the inverter's setpoint block.
@@ -829,6 +843,9 @@ impl Actuator for RegisterActuator {
                 .verified
                 .get(&crate::regs::hs_control::MAX_POWER)
                 .map(|v| v * scale),
+            confirmed_per_phase: st
+                .verified_per_phase
+                .map(|pp| [pp[0] * scale, pp[1] * scale, pp[2] * scale]),
         }
     }
 }

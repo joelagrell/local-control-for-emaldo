@@ -482,14 +482,54 @@ impl Engine {
                     ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3)
                 };
                 if hold_settle {
+                    if last_sent_phases.is_some() {
+                        per_phase_target = last_sent_phases;
+                    }
                     last_sent.unwrap_or(0)
                 } else {
-                    discharge_follow_guarded(
+                    let sp_w = discharge_follow_guarded(
                         base_sp,
                         grid_signal,
                         st.battery.power_w,
                         cfg.discharge_limit_w.max(0),
-                    )
+                    );
+                    if sp_w < 0 {
+                        let has_phase_avg = st.meter.power_w_avg.iter().any(|&v| v != 0.0);
+                        let mut phase_grid_w = if has_phase_avg {
+                            st.meter.power_w_avg
+                        } else {
+                            [
+                                st.meter.power_w[0] as f64,
+                                st.meter.power_w[1] as f64,
+                                st.meter.power_w[2] as f64,
+                            ]
+                        };
+                        if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                            for p in 0..3 {
+                                let ev_p = (st.ev.voltage_v[p] * st.ev.current_a[p]).max(0.0);
+                                phase_grid_w[p] -= ev_p;
+                            }
+                        }
+                        // During post-sleep grid-sync warm-up (battery_w ≈ 0 W),
+                        // no AC power is flowing yet: pass [0, 0, 0] so phase
+                        // demand reconstruction stays anchored on live grid.
+                        let prev_inv_sp = if st.battery.power_w > -50.0 {
+                            [0, 0, 0]
+                        } else {
+                            cs.confirmed_per_phase.unwrap_or([0, 0, 0])
+                        };
+                        let inv_w = allocate_per_phase_discharge(
+                            sp_w,
+                            phase_grid_w,
+                            prev_inv_sp,
+                            self.src.phase_map(),
+                            crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
+                        );
+                        per_phase_target = Some(inv_w);
+                    } else {
+                        per_phase_target = Some([0, 0, 0]);
+                    }
+                    sp_w
                 }
             } else {
                 setpoint_w
@@ -528,33 +568,55 @@ impl Engine {
             // and retry every ~10 s while writes are enabled but the last
             // sent attempt has not been verified (rate-limited, bus reconnect,
             // or externally changed hardware).
-            let verified = match last_sent {
-                Some(sent) => cs.confirmed_w == Some(sent),
-                None => cs.confirmed_w == Some(reg),
+            let verified = if let Some(sent_pp) = last_sent_phases {
+                cs.confirmed_per_phase == Some(sent_pp)
+            } else {
+                match last_sent {
+                    Some(sent) => cs.confirmed_w == Some(sent),
+                    None => cs.confirmed_w == Some(reg),
+                }
             };
             let retry = control.writes_enabled && !verified && ticks_since_send >= 5;
             let keepalive_ticks = (control.keepalive_secs / 2).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
-                let (urgent_drop, minor_change) = match last_sent_phases {
-                    None => (true, false),
-                    Some(prev) => {
-                        // Emergency 0 W (hard spike / stale) or any >= 150 W
-                        // downward throttle fires immediately; smaller or upward
-                        // trims wait 4 policy ticks (~8 s) to avoid hitting
-                        // min_write_interval_ms while 3-inverter FC16 writes settle.
-                        let urgent = (inv_w == [0, 0, 0] && prev != [0, 0, 0])
-                            || (0..3).any(|i| prev[i] - inv_w[i] >= 150);
-                        let minor = (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50);
-                        (urgent, minor)
+                if active_discharge_follow {
+                    let changed = match last_sent_phases {
+                        None => true,
+                        Some(prev) => {
+                            (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                                || (inv_w != [0, 0, 0] && prev == [0, 0, 0])
+                                || (reg - last_sent.unwrap_or(0)).abs() >= 20
+                                || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 40)
+                        }
+                    };
+                    if changed || ticks_since_send >= keepalive_ticks || retry {
+                        last_sent = Some(reg);
+                        last_sent_phases = Some(inv_w);
+                        ticks_since_send = 0;
+                        self.act.apply_per_phase(inv_w, &reason);
                     }
-                };
-                let ready_for_minor = minor_change && ticks_since_send >= 4;
-                if urgent_drop || ready_for_minor || ticks_since_send >= keepalive_ticks || retry {
-                    last_sent = Some(reg);
-                    last_sent_phases = Some(inv_w);
-                    prev_meter_w = pending_meter_w;
-                    ticks_since_send = 0;
-                    self.act.apply_per_phase(inv_w, &reason);
+                } else {
+                    let (urgent_drop, minor_change) = match last_sent_phases {
+                        None => (true, false),
+                        Some(prev) => {
+                            // Emergency 0 W (hard spike / stale) or any >= 150 W
+                            // downward throttle fires immediately; smaller or upward
+                            // trims wait 4 policy ticks (~8 s) to avoid hitting
+                            // min_write_interval_ms while 3-inverter FC16 writes settle.
+                            let urgent = (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                                || (0..3).any(|i| prev[i] - inv_w[i] >= 150);
+                            let minor = (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50);
+                            (urgent, minor)
+                        }
+                    };
+                    let ready_for_minor = minor_change && ticks_since_send >= 4;
+                    if urgent_drop || ready_for_minor || ticks_since_send >= keepalive_ticks || retry {
+                        last_sent = Some(reg);
+                        last_sent_phases = Some(inv_w);
+                        prev_meter_w = pending_meter_w;
+                        ticks_since_send = 0;
+                        self.act.apply_per_phase(inv_w, &reason);
+                    }
                 }
             } else {
                 let deadband = if active_discharge_follow { 20 } else { 50 };
@@ -879,6 +941,109 @@ fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: 
     let demand_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
     let eff_limit = limit_w.max(0).min(demand_cap);
     discharge_follow_target(effective_prev, grid_w, eff_limit)
+}
+
+/// Distribute a 3-phase net discharge budget `total_sp_w` (`<= 0`) asymmetrically
+/// across the 3 single-phase inverters `[inv0, inv1, inv2]` to match each phase's
+/// underlying house load without oscillation:
+/// - Reconstructs invariant per-phase demand `est_demand[p] = max(0, grid[p] + |prev_sp[p]|)`
+///   so compensated phases (`grid[p] ≈ 0`) keep their allocation cleanly instead of
+///   bouncing back to 0 W.
+/// - Enforces consistent sign (`<= 0`) across all 3 phases (required by HiSolar
+///   firmware) and respects `per_phase_cap_w` (3600 W/inverter) with automatic
+///   spillover to remaining phases when a single heavy phase exceeds 3600 W.
+/// - Because `total_sp_w` comes from the 3-phase net controller, 2-MPPT solar
+///   surplus on L1+L2 that covers L3 yields `total_sp_w == 0` -> `[0, 0, 0]`.
+fn allocate_per_phase_discharge(
+    total_sp_w: i32,
+    phase_grid_w: [f64; 3],
+    prev_inv_sp: [i32; 3],
+    phase_map: [usize; 3],
+    per_phase_cap_w: i32,
+) -> [i32; 3] {
+    let cap_i = per_phase_cap_w.max(0);
+    if total_sp_w >= 0 || cap_i == 0 {
+        return [0, 0, 0];
+    }
+    let target_total = (-total_sp_w).min(cap_i * 3);
+    let total_need = target_total as f64;
+    let cap = cap_i as f64;
+
+    // Map confirmed inverter setpoints back to grid phases [L1, L2, L3].
+    let mut prev_grid_sp = [0i32; 3];
+    for p in 0..3 {
+        prev_grid_sp[p] = prev_inv_sp[phase_map[p].min(2)];
+    }
+    let mut est_demand = [0.0f64; 3];
+    for p in 0..3 {
+        let prev_supply = (-prev_grid_sp[p]).max(0) as f64;
+        est_demand[p] = (phase_grid_w[p] + prev_supply).max(0.0);
+    }
+
+    let sum_dem: f64 = est_demand.iter().sum();
+    let mut alloc = [0.0f64; 3];
+    if sum_dem > 1.0 {
+        for p in 0..3 {
+            alloc[p] = (total_need * (est_demand[p] / sum_dem)).min(cap);
+        }
+    } else {
+        let each = (total_need / 3.0).min(cap);
+        alloc = [each, each, each];
+    }
+
+    // Spillover if any phase hit per_phase_cap_w (e.g. >3600 W on L3).
+    for _ in 0..2 {
+        let rem = total_need - alloc.iter().sum::<f64>();
+        if rem <= 0.5 {
+            break;
+        }
+        let headroom: [f64; 3] = std::array::from_fn(|p| (cap - alloc[p]).max(0.0));
+        let open = headroom.iter().filter(|&&h| h > 0.5).count();
+        if open == 0 {
+            break;
+        }
+        let share = rem / open as f64;
+        for p in 0..3 {
+            if headroom[p] > 0.5 {
+                alloc[p] += share.min(headroom[p]);
+            }
+        }
+    }
+
+    let mut grid_w = [0i32; 3];
+    for p in 0..3 {
+        grid_w[p] = (alloc[p].round() as i32).clamp(0, cap_i);
+    }
+    // Absorb ±1..2 W integer rounding residual on a phase with room so sum == target_total.
+    let mut diff = target_total - grid_w.iter().sum::<i32>();
+    while diff != 0 {
+        let mut moved = false;
+        // Prefer adjusting the largest active phase.
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|&a, &b| grid_w[b].cmp(&grid_w[a]));
+        for p in order {
+            if diff > 0 && grid_w[p] < cap_i {
+                grid_w[p] += 1;
+                diff -= 1;
+                moved = true;
+                break;
+            } else if diff < 0 && grid_w[p] > 0 {
+                grid_w[p] -= 1;
+                diff += 1;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    let mut inv_w = [0i32; 3];
+    for p in 0..3 {
+        inv_w[phase_map[p].min(2)] = -grid_w[p];
+    }
+    inv_w
 }
 
 /// True when the current slot is an active discharge slot whose SoC is still
@@ -2710,5 +2875,66 @@ Connection: close
             trimmed < -1408 && trimmed > -1600,
             "must fine-trim cleanly after relays close, got {trimmed}"
         );
+    }
+
+    #[test]
+    fn per_phase_discharge_matches_asymmetric_load_without_oscillation() {
+        // House load: L1=100 W, L2=100 W, L3=1500 W (total 1700 W).
+        // Simulate 6 ticks with 5% inverter conversion loss (AC out = 0.95 * |sp|).
+        let house = [100.0, 100.0, 1500.0];
+        let mut inv_sp = [0i32; 3];
+        let mut prev_l3 = 0i32;
+        for tick in 0..6 {
+            let phase_grid: [f64; 3] =
+                std::array::from_fn(|p| house[p] - (-inv_sp[p]) as f64 * 0.95);
+            let total_grid: f64 = phase_grid.iter().sum();
+            let bat_w: f64 = inv_sp.iter().sum::<i32>() as f64;
+            let total_sp = discharge_follow_guarded(inv_sp.iter().sum(), total_grid, bat_w, 10800);
+            inv_sp = allocate_per_phase_discharge(total_sp, phase_grid, inv_sp, [0, 1, 2], 3600);
+            // Consistent sign: all phases <= 0
+            assert!(inv_sp.iter().all(|&w| w <= 0), "all phases must be <= 0: {inv_sp:?}");
+            // Monotonic convergence on L3 without oscillation
+            if tick > 0 {
+                assert!(
+                    inv_sp[2] <= prev_l3 + 25,
+                    "L3 must not oscillate back toward 0: prev={prev_l3}, cur={}",
+                    inv_sp[2]
+                );
+            }
+            prev_l3 = inv_sp[2];
+        }
+        // Final phase grid errors should be tiny across all 3 phases!
+        for p in 0..3 {
+            let err = (house[p] - (-inv_sp[p]) as f64 * 0.95).abs();
+            assert!(err < 40.0, "phase {p} error too large: err={err}, inv_sp={inv_sp:?}");
+        }
+        assert!(inv_sp[2] < -1450 && inv_sp[0] > -200 && inv_sp[1] > -200, "got {inv_sp:?}");
+    }
+
+    #[test]
+    fn per_phase_discharge_respects_2mppt_solar_surplus_and_3600w_cap() {
+        // Case 1: 2-MPPT solar exporting -1500 W on L1 and -1500 W on L2 while
+        // L3 imports +2500 W -> 3-phase net is -500 W (surplus). Net controller
+        // outputs 0 W -> allocator MUST return [0, 0, 0] (no wasted discharge).
+        let sp_surplus = discharge_follow_guarded(0, -500.0, 0.0, 10800);
+        assert_eq!(sp_surplus, 0);
+        assert_eq!(
+            allocate_per_phase_discharge(sp_surplus, [-1500.0, -1500.0, 2500.0], [0, 0, 0], [0, 1, 2], 3600),
+            [0, 0, 0]
+        );
+
+        // Case 2: Partial cloud -> L1=-500 W, L2=-500 W, L3=+2500 W (net +1500 W).
+        // Total net budget = -1320 W -> all -1320 W goes to L3, L1/L2 stay 0 W!
+        assert_eq!(
+            allocate_per_phase_discharge(-1320, [-500.0, -500.0, 2500.0], [0, 0, 0], [0, 1, 2], 3600),
+            [0, 0, -1320]
+        );
+
+        // Case 3: Heavy single-phase load L3=4500 W, L1/L2=0 W -> L3 caps at
+        // -3600 W and remaining -900 W spills evenly to L1/L2 ([-450, -450, -3600]).
+        let capped =
+            allocate_per_phase_discharge(-4500, [0.0, 0.0, 4500.0], [0, 0, 0], [0, 1, 2], 3600);
+        assert_eq!(capped, [-450, -450, -3600]);
+        assert_eq!(capped.iter().sum::<i32>(), -4500);
     }
 }
