@@ -45,11 +45,32 @@ pub struct SleepController {
 
 impl SleepController {
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>) -> Arc<SleepController> {
+        let initial_sleeping = {
+            let sc = &cfg.get().policy.sleep;
+            let off = Self::any_off(&sc.mcu_dir);
+            if off {
+                telem.update(|s| {
+                    s.sleep.enabled = sc.enabled;
+                    s.sleep.sleeping = true;
+                    s.sleep.since = crate::telemetry::now_unix();
+                    s.sleep.reason = "inverters already off on startup".into();
+                });
+            }
+            off
+        };
         let c = Arc::new(SleepController {
             cfg,
             telem,
-            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now() }),
-            sleeping: Mutex::new(false),
+            desired: Mutex::new(Desired {
+                sleep: initial_sleeping,
+                reason: if initial_sleeping {
+                    "initial hardware state".into()
+                } else {
+                    String::new()
+                },
+                at: Instant::now(),
+            }),
+            sleeping: Mutex::new(initial_sleeping),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         });
@@ -95,6 +116,15 @@ impl SleepController {
             .unwrap_or_default();
         v.sort();
         v
+    }
+
+    /// True if any existing `inverter_*` sysfs switch currently reads `"0"`.
+    fn any_off(mcu_dir: &str) -> bool {
+        Self::nodes(mcu_dir).iter().any(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim() == "0")
+                .unwrap_or(false)
+        })
     }
 
     /// Drive all switches to `on`/`off`; true when every write succeeded.
@@ -158,12 +188,12 @@ impl SleepController {
             }
             (true, true) => {
                 let due = self.last_write.lock().unwrap().elapsed().as_secs() >= sc.reassert_secs.max(1);
-                if due {
+                if writes && due {
                     self.drive(&sc.mcu_dir, false);
                 }
             }
             (false, true) => {
-                if self.drive(&sc.mcu_dir, true) {
+                if writes && self.drive(&sc.mcu_dir, true) {
                     *sleeping = false;
                     self.telem.update(|s| {
                         s.sleep.sleeping = false;
@@ -175,6 +205,9 @@ impl SleepController {
             }
             (false, false) => {
                 *self.dryrun_noted.lock().unwrap() = false;
+                if writes && Self::any_off(&sc.mcu_dir) && self.drive(&sc.mcu_dir, true) {
+                    self.telem.add_event("info", "sleep", "inverters on (hardware was off)");
+                }
             }
         }
         let sleeping_now = *sleeping;
@@ -293,6 +326,42 @@ mod tests {
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wakes_inverters_left_off_from_before_restart() {
+        let (dir, cfg, telem) = fixture("restart_off");
+        let mcu = dir.join("mcu");
+        // Simulate driver restarting mid-sleep while inverters are already off.
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu.join(n), "0").unwrap();
+        }
+        assert!(SleepController::any_off(mcu.to_str().unwrap()));
+        let initial = SleepController::any_off(mcu.to_str().unwrap());
+        let c = SleepController {
+            cfg,
+            telem: telem.clone(),
+            desired: Mutex::new(Desired {
+                sleep: initial,
+                reason: "initial hardware state".into(),
+                at: Instant::now(),
+            }),
+            sleeping: Mutex::new(initial),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            dryrun_noted: Mutex::new(false),
+        };
+        // Holding initial state before policy decides keeps them off.
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+
+        // Once policy asks for an active slot (want_sleep = false), inverters wake.
+        c.set_desired(false, "discharge slot");
+        c.tick();
+        assert!(!c.sleeping());
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        assert!(!telem.current().sleep.sleeping);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
