@@ -1228,14 +1228,22 @@ fn main() {
             .spawn(move || {
                 let mut last_disc_sig: Option<(String, bool, String, bool, bool, usize, usize)> =
                     None;
+                let mut last_pub =
+                    std::time::Instant::now() - std::time::Duration::from_secs(10);
+                let mut last_mode_sig: Option<(String, bool, String, bool)> = None;
                 loop {
                     match rx.recv() {
-                        Ok(st) => {
+                        Ok(mut st) => {
+                            // Coalesce bursty CAN/telemetry updates to the freshest snapshot.
+                            while let Ok(newer) = rx.try_recv() {
+                                st = newer;
+                            }
                             let cfg = store.get();
                             if cfg.mqtt.broker_url.is_empty() {
                                 continue;
                             }
                             if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
+                                let mut disc_refreshed = false;
                                 if cfg.mqtt.ha_discovery {
                                     let sig = (
                                         st.policy.mode.clone(),
@@ -1267,15 +1275,32 @@ fn main() {
                                             format!("published {n} discovery configs"),
                                         );
                                         last_disc_sig = Some(sig);
+                                        disc_refreshed = true;
                                     }
                                 }
-                                discovery::publish_state(
-                                    mc,
-                                    &cfg.mqtt.topic_prefix,
-                                    &st,
-                                    &cfg.policy,
-                                    &cfg.ev,
+                                let mode_sig = (
+                                    st.policy.mode.clone(),
+                                    st.sleep.sleeping,
+                                    st.ev.status.clone(),
+                                    st.ev.charging,
                                 );
+                                // Throttle steady-state MQTT publishes to <= 0.5 Hz (2 s,
+                                // matching B-sensor cadence) while still pushing mode/sleep/EV
+                                // transitions immediately; keeps Home Assistant recorder slim.
+                                if disc_refreshed
+                                    || last_mode_sig.as_ref() != Some(&mode_sig)
+                                    || last_pub.elapsed() >= std::time::Duration::from_secs(2)
+                                {
+                                    discovery::publish_state(
+                                        mc,
+                                        &cfg.mqtt.topic_prefix,
+                                        &st,
+                                        &cfg.policy,
+                                        &cfg.ev,
+                                    );
+                                    last_pub = std::time::Instant::now();
+                                    last_mode_sig = Some(mode_sig);
+                                }
                             }
                         }
                         Err(_) => return,

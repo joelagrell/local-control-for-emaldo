@@ -166,7 +166,7 @@ impl Engine {
         // Last tick's balancing-window state, for the open/close events.
         let mut bal_prev = false;
         loop {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(2));
             ticks_since_send = ticks_since_send.saturating_add(1);
             let cfg = self.src.policy();
             let control = self.src.control();
@@ -385,9 +385,9 @@ impl Engine {
             // 1.20x melting-fuse hard spike guard + 6 s post-spike hold, and
             // smooth +600 W/phase upward ramp-up (instant downward throttle).
             let mut per_phase_target: Option<[i32; 3]> = None;
-            let mut pending_meter_w: [i32; 3] = prev_meter_w;
+            let pending_meter_w: [i32; 3];
             let (setpoint_w, reason) = if !want_sleep && setpoint_w > 0 && cfg.fuse_limit_a > 0.0 {
-                let (mut inv_w, mut meter_w, note) = balance_charge_per_phase(
+                let (_, mut meter_w, note) = balance_charge_per_phase(
                     &cfg,
                     self.src.phase_map(),
                     &st,
@@ -418,7 +418,7 @@ impl Engine {
                             meter_w[p] = cap_up;
                         }
                     }
-                    inv_w = [0i32; 3];
+                    let mut inv_w = [0i32; 3];
                     for p in 0..3 {
                         inv_w[hw_map[p].min(2)] = meter_w[p];
                     }
@@ -457,27 +457,33 @@ impl Engine {
                 && is_active_discharge_slot(&cfg, &st, now as i64, active_plan.as_ref())
             {
                 active_discharge_follow = true;
-                // Wait at least 2 policy ticks (~4 s) after a write so the
-                // inverter ramp + 2 s B-sensor settle cleanly before the next
-                // adaptive adjustment (avoids rate-limit warnings & overshoot).
-                if ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3) {
+                let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
+                let raw_grid = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                    st.meter.net_w_avg
+                } else {
+                    st.grid.net_w
+                };
+                // Respect "Don't discharge into the car" in real-time load
+                // following: exclude active EV charging power so the battery
+                // covers only the house load and never drains into the car.
+                let ev_exclude_w = if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                    st.vehicle_w
+                } else {
+                    0.0
+                };
+                let grid_signal = raw_grid - ev_exclude_w;
+                // Wait 2 policy ticks (4 s) for small trims so the inverter
+                // ramp + 2 s B-sensor settle cleanly, but react after 1 tick
+                // (2 s) on sudden >350 W appliance steps so spikes collapse fast.
+                let big_step = grid_signal.abs() > 350.0;
+                let hold_settle = if big_step {
+                    ticks_since_send < 1
+                } else {
+                    ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3)
+                };
+                if hold_settle {
                     last_sent.unwrap_or(0)
                 } else {
-                    let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
-                    let raw_grid = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
-                        st.meter.net_w_avg
-                    } else {
-                        st.grid.net_w
-                    };
-                    // Respect "Don't discharge into the car" in real-time load
-                    // following: exclude active EV charging power so the battery
-                    // covers only the house load and never drains into the car.
-                    let ev_exclude_w = if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
-                        st.vehicle_w
-                    } else {
-                        0.0
-                    };
-                    let grid_signal = raw_grid - ev_exclude_w;
                     discharge_follow_target(base_sp, grid_signal, cfg.discharge_limit_w.max(0))
                 }
             } else {
@@ -521,15 +527,15 @@ impl Engine {
                 Some(sent) => cs.confirmed_w == Some(sent),
                 None => cs.confirmed_w == Some(reg),
             };
-            let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
-            let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
+            let retry = control.writes_enabled && !verified && ticks_since_send >= 5;
+            let keepalive_ticks = (control.keepalive_secs / 2).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
                 let (urgent_drop, minor_change) = match last_sent_phases {
                     None => (true, false),
                     Some(prev) => {
                         // Emergency 0 W (hard spike / stale) or any >= 150 W
                         // downward throttle fires immediately; smaller or upward
-                        // trims wait 2 policy ticks (~10 s) to avoid hitting
+                        // trims wait 4 policy ticks (~8 s) to avoid hitting
                         // min_write_interval_ms while 3-inverter FC16 writes settle.
                         let urgent = (inv_w == [0, 0, 0] && prev != [0, 0, 0])
                             || (0..3).any(|i| prev[i] - inv_w[i] >= 150);
@@ -537,7 +543,7 @@ impl Engine {
                         (urgent, minor)
                     }
                 };
-                let ready_for_minor = minor_change && ticks_since_send >= 2;
+                let ready_for_minor = minor_change && ticks_since_send >= 4;
                 if urgent_drop || ready_for_minor || ticks_since_send >= keepalive_ticks || retry {
                     last_sent = Some(reg);
                     last_sent_phases = Some(inv_w);
@@ -837,10 +843,10 @@ fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
         if grid_w.abs() <= 15.0 {
             return prev_sp.clamp(-limit, 0);
         }
-        let alpha = if grid_w < -15.0 {
+        let alpha = if grid_w.abs() > 400.0 {
+            0.90
+        } else if grid_w < -15.0 {
             0.85
-        } else if grid_w > 400.0 {
-            0.80
         } else {
             0.65
         };
