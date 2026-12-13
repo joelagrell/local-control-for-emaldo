@@ -484,7 +484,12 @@ impl Engine {
                 if hold_settle {
                     last_sent.unwrap_or(0)
                 } else {
-                    discharge_follow_target(base_sp, grid_signal, cfg.discharge_limit_w.max(0))
+                    discharge_follow_guarded(
+                        base_sp,
+                        grid_signal,
+                        st.battery.power_w,
+                        cfg.discharge_limit_w.max(0),
+                    )
                 }
             } else {
                 setpoint_w
@@ -853,6 +858,27 @@ fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
         let delta = (grid_w * alpha).round() as i32;
         (prev_sp - delta).clamp(-limit, 0)
     }
+}
+
+/// Anti-windup wrapper around `discharge_follow_target`:
+/// 1. After waking from sleep, HiSolar Modbus responds ~12-15 s before the AC
+///    grid-sync relays close (`battery_w ≈ 0 W`). Stacking `grid_w` onto
+///    `prev_sp` during warm-up winds `0x0FD8` up to `-10 kW` and dumps massive
+///    export the instant the relays close. When `prev_sp < -150` while
+///    `battery_w > -50.0`, compute from `0` (cold-start) so the setpoint holds
+///    steady at ~88 % of current house import with zero windup or extra writes.
+/// 2. Caps discharge magnitude to `grid_w + (-battery_w).max(0) + 300 W`
+///    (physical demand ceiling + margin) so partial ramp lag or BMS throttling
+///    cannot wind up the integrator either.
+fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: i32) -> i32 {
+    let effective_prev = if prev_sp < -150 && battery_w > -50.0 {
+        0
+    } else {
+        prev_sp
+    };
+    let demand_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
+    let eff_limit = limit_w.max(0).min(demand_cap);
+    discharge_follow_target(effective_prev, grid_w, eff_limit)
 }
 
 /// True when the current slot is an active discharge slot whose SoC is still
@@ -2655,5 +2681,34 @@ Connection: close
 
         // Clamps to discharge limit
         assert_eq!(discharge_follow_target(0, 12000.0, 5000), -5000);
+    }
+
+    #[test]
+    fn discharge_follow_anti_windup_during_inverter_warmup() {
+        // After wake from sleep, inverters take ~15 s to close AC relays
+        // (battery_w = 0 W) while Modbus already accepts setpoints. Repeated
+        // ticks against a 1600 W house load must hold steady at -1408 W instead
+        // of winding up toward -10 kW.
+        let mut sp = 0i32;
+        for _ in 0..8 {
+            sp = discharge_follow_guarded(sp, 1600.0, 0.0, 10800);
+            assert_eq!(sp, -1408, "must hold cold-start setpoint during warm-up");
+        }
+
+        // Partial ramp / BMS cap (only -500 W flowing while 1100 W still
+        // imported): ceiling prevents integrator windup past demand + 300 W.
+        let capped = discharge_follow_guarded(-1800, 1100.0, -500.0, 10800);
+        assert!(
+            capped >= -1900 && capped < 0,
+            "must cap discharge magnitude to physical demand + margin, got {capped}"
+        );
+
+        // Once AC relays close (-1650 W flowing, +180 W grid remaining), normal
+        // closed-loop fine trim resumes smoothly.
+        let trimmed = discharge_follow_guarded(-1408, 180.0, -1650.0, 10800);
+        assert!(
+            trimmed < -1408 && trimmed > -1600,
+            "must fine-trim cleanly after relays close, got {trimmed}"
+        );
     }
 }
