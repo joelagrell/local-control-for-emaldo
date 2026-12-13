@@ -64,9 +64,13 @@ pub fn decode_block(at: u64, regs: &[u16]) -> Option<MeterReading> {
         r.current_a[i] = regs[3 + i] as f64 / 100.0;
         r.power_w[i] = s16(regs[6 + i]);
     }
+    // 3-phase net metering (vector sum L1+L2+L3), matching Swedish/European
+    // utility smart meters & Tibber Pulse so symmetric battery discharge
+    // against asymmetric single-phase house loads does not accumulate
+    // phantom simultaneous import + export.
     r.total_w = r.power_w.iter().sum();
-    r.import_w = r.power_w.iter().map(|p| (*p).max(0)).sum();
-    r.export_w = r.power_w.iter().map(|p| (-*p).max(0)).sum();
+    r.import_w = r.total_w.max(0);
+    r.export_w = (-r.total_w).max(0);
     Some(r)
 }
 
@@ -92,6 +96,10 @@ pub fn read_once(port: &str, baud: u32, slave: u8, timeout_ms: u64) -> Option<Me
     // TotalPower at 0x6A -> index 9; GridFrequency at 0x77 -> index 22.
     if words.len() >= 10 {
         r.total_reg_w = s16(words[9]);
+        if r.total_reg_w != 0 {
+            r.import_w = r.total_reg_w.max(0);
+            r.export_w = (-r.total_reg_w).max(0);
+        }
     }
     if words.len() >= 23 {
         r.freq_hz = words[22] as f64 / 100.0;
@@ -393,9 +401,9 @@ mod tests {
         assert!((r.voltage_v[0] - 232.7).abs() < 0.01);
         assert!((r.current_a[2] - 3.08).abs() < 0.01);
         assert_eq!(r.power_w, [-35, -43, 586]);
-        assert_eq!(r.import_w, 586);
-        assert_eq!(r.export_w, 78);
         assert_eq!(r.total_w, 508);
+        assert_eq!(r.import_w, 508);
+        assert_eq!(r.export_w, 0);
     }
 
     #[test]
