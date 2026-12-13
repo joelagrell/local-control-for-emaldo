@@ -109,6 +109,24 @@ pub struct Counters {
     pub last_at: u64,
     /// Most recent reading (also shown in the UI / MQTT).
     pub reading: MeterReading,
+    /// Daily house consumption (Wh, excluding EV charging).
+    #[serde(default)]
+    pub house_wh: f64,
+    /// Daily EV charger consumption (Wh).
+    #[serde(default)]
+    pub ev_wh: f64,
+    /// Daily battery energy charged (Wh).
+    #[serde(default)]
+    pub bat_charge_wh: f64,
+    /// Daily battery energy discharged (Wh).
+    #[serde(default)]
+    pub bat_discharge_wh: f64,
+    /// Daily solar PV production (Wh).
+    #[serde(default)]
+    pub pv_wh: f64,
+    /// Last UNIX timestamp used for flow integration.
+    #[serde(default)]
+    pub flow_last_at: u64,
 }
 
 impl Counters {
@@ -118,6 +136,12 @@ impl Counters {
             self.day = d;
             self.import_wh = 0.0;
             self.export_wh = 0.0;
+            self.house_wh = 0.0;
+            self.ev_wh = 0.0;
+            self.bat_charge_wh = 0.0;
+            self.bat_discharge_wh = 0.0;
+            self.pv_wh = 0.0;
+            self.flow_last_at = 0;
         }
     }
 
@@ -136,6 +160,60 @@ impl Counters {
         }
         self.last_at = r.at;
         self.reading = r.clone();
+    }
+
+    /// Integrate house, EV, battery charge/discharge, and solar PV flows (Wh)
+    /// over `dt` since the previous sample, rolling over at local midnight.
+    pub fn integrate_flows(
+        &mut self,
+        now: u64,
+        offset: i64,
+        load_w: f64,
+        ev_w: f64,
+        bat_w: f64,
+        pv_w: f64,
+    ) {
+        self.roll_if_needed(now, offset);
+        if self.flow_last_at > 0 && now > self.flow_last_at {
+            let dt_h = ((now - self.flow_last_at) as f64 / 3600.0).min(0.25);
+            self.house_wh += load_w.max(0.0) * dt_h;
+            self.ev_wh += ev_w.max(0.0) * dt_h;
+            self.bat_charge_wh += bat_w.max(0.0) * dt_h;
+            self.bat_discharge_wh += (-bat_w).max(0.0) * dt_h;
+            self.pv_wh += pv_w.max(0.0) * dt_h;
+        }
+        self.flow_last_at = now;
+    }
+
+    /// On first boot after upgrading from an older `meter-counters.json` that
+    /// only tracked grid import/export, seed today's house/EV/battery/PV Wh
+    /// from today's 5-minute `history.jsonl` samples so the Overview "Today"
+    /// card is immediately populated.
+    pub fn seed_flows_from_history(&mut self, dir: &Path, now: u64, offset: i64) {
+        let today = crate::timectl::date_string(now as i64, offset);
+        if self.day != today {
+            self.roll_if_needed(now, offset);
+        }
+        if self.house_wh > 0.0
+            || self.ev_wh > 0.0
+            || self.bat_charge_wh > 0.0
+            || self.bat_discharge_wh > 0.0
+            || self.pv_wh > 0.0
+        {
+            return;
+        }
+        let dt_h = crate::history::SAMPLE_SECS as f64 / 3600.0;
+        for s in crate::history::load(dir) {
+            if crate::timectl::date_string(s.t, offset) != today {
+                continue;
+            }
+            self.house_wh += s.load.max(0.0) * dt_h;
+            self.ev_wh += s.veh.max(0.0) * dt_h;
+            self.bat_charge_wh += s.bat.max(0.0) * dt_h;
+            self.bat_discharge_wh += (-s.bat).max(0.0) * dt_h;
+            self.pv_wh += s.pv.max(0.0) * dt_h;
+        }
+        self.flow_last_at = now;
     }
 
     fn path(dir: &Path) -> std::path::PathBuf {
@@ -176,6 +254,7 @@ pub fn start(
         .name("meter".into())
         .spawn(move || {
             let mut counters = Counters::load(&dir);
+            counters.seed_flows_from_history(&dir, crate::telemetry::now_unix(), tz_offset);
             let mut misses = 0u32;
             let mut avg_win: std::collections::VecDeque<f64> =
                 std::collections::VecDeque::with_capacity(3);
@@ -191,6 +270,13 @@ pub fn start(
                         }
                         misses = 0;
                         counters.integrate(&r, tz_offset);
+                        let raw_net = if r.total_reg_w != 0 {
+                            r.total_reg_w as f64
+                        } else {
+                            r.total_w as f64
+                        };
+                        let net_w_avg = push_grid_avg(&mut avg_win, raw_net);
+                        publish(&telem, &mut counters, &r, net_w_avg, tz_offset);
                         let day_changed = counters.day != last_day;
                         if day_changed
                             || last_store.is_none_or(|t| t.elapsed() >= COUNTER_STORE_INTERVAL)
@@ -199,13 +285,6 @@ pub fn start(
                             last_store = Some(Instant::now());
                             last_day = counters.day.clone();
                         }
-                        let raw_net = if r.total_reg_w != 0 {
-                            r.total_reg_w as f64
-                        } else {
-                            r.total_w as f64
-                        };
-                        let net_w_avg = push_grid_avg(&mut avg_win, raw_net);
-                        publish(&telem, &counters, &r, net_w_avg);
                     }
                     None => {
                         misses += 1;
@@ -244,7 +323,13 @@ fn push_grid_avg(win: &mut std::collections::VecDeque<f64>, sample: f64) -> f64 
     win.iter().sum::<f64>() / win.len() as f64
 }
 
-fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_w_avg: f64) {
+fn publish(
+    telem: &crate::telemetry::Store,
+    c: &mut Counters,
+    r: &MeterReading,
+    net_w_avg: f64,
+    tz_offset: i64,
+) {
     telem.update(|st| {
         let net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
         st.meter = crate::telemetry::MeterState {
@@ -273,6 +358,26 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_
         st.grid.updated_at = r.at;
         st.load.derived = true;
         crate::telemetry::derive_load(st);
+        c.integrate_flows(
+            r.at,
+            tz_offset,
+            st.load.net_w,
+            st.vehicle_w,
+            st.battery.power_w,
+            st.pv.power_w,
+        );
+        st.today = crate::telemetry::TodayEnergy {
+            day: c.day.clone(),
+            house_kwh: c.house_wh / 1000.0,
+            ev_kwh: c.ev_wh / 1000.0,
+            grid_import_kwh: c.import_wh / 1000.0,
+            grid_export_kwh: c.export_wh / 1000.0,
+            grid_net_kwh: (c.import_wh - c.export_wh) / 1000.0,
+            bat_charge_kwh: c.bat_charge_wh / 1000.0,
+            bat_discharge_kwh: c.bat_discharge_wh / 1000.0,
+            bat_net_kwh: (c.bat_charge_wh - c.bat_discharge_wh) / 1000.0,
+            pv_kwh: c.pv_wh / 1000.0,
+        };
     });
 }
 
@@ -366,7 +471,8 @@ mod tests {
             total_reg_w: 900,
             ..Default::default()
         };
-        publish(&telem, &Counters::default(), &r, 900.0);
+        let mut c = Counters::default();
+        publish(&telem, &mut c, &r, 900.0, 0);
         let st = telem.current();
         assert_eq!(st.grid.source, "meter");
         assert_eq!(st.grid.net_w, 900.0);
@@ -374,6 +480,34 @@ mod tests {
         // house load = pv(0) + grid(900) - battery(-800) = 1700 W
         assert_eq!(st.load.net_w, 1700.0);
         assert!(st.load.derived);
+    }
+
+    #[test]
+    fn today_flows_integrate_and_roll_at_midnight() {
+        let mut c = Counters::default();
+        // 2026-12-13 12:00:00 UTC (midday, well away from midnight)
+        let t0 = 1797163200u64;
+        c.integrate_flows(t0, 0, 1500.0, 0.0, 3000.0, 600.0);
+        c.integrate_flows(t0 + 360, 0, 1500.0, 4500.0, 3000.0, 600.0); // 0.1 h
+        assert!((c.house_wh - 150.0).abs() < 1e-6);
+        assert!((c.ev_wh - 450.0).abs() < 1e-6);
+        assert!((c.bat_charge_wh - 300.0).abs() < 1e-6);
+        assert!((c.bat_discharge_wh - 0.0).abs() < 1e-6);
+        assert!((c.pv_wh - 60.0).abs() < 1e-6);
+
+        // Next 360 s (0.1 h) discharging -2000 W
+        c.integrate_flows(t0 + 720, 0, 1000.0, 0.0, -2000.0, 0.0);
+        assert!((c.bat_charge_wh - 300.0).abs() < 1e-6);
+        assert!((c.bat_discharge_wh - 200.0).abs() < 1e-6);
+        assert!(((c.bat_charge_wh - c.bat_discharge_wh) - 100.0).abs() < 1e-6);
+
+        // Next day (rollover resets all daily counters cleanly)
+        c.integrate_flows(t0 + 86400, 0, 500.0, 0.0, 0.0, 0.0);
+        assert_eq!(c.house_wh, 0.0);
+        assert_eq!(c.ev_wh, 0.0);
+        assert_eq!(c.bat_charge_wh, 0.0);
+        assert_eq!(c.bat_discharge_wh, 0.0);
+        assert_eq!(c.pv_wh, 0.0);
     }
 
     #[test]

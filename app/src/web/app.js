@@ -525,11 +525,23 @@ function renderDriverState(st) {
     ]);
   }
   const pol = st.policy || {};
+  const td = st.today || {};
+  const fmtSigned = (v) => (v >= 0 ? "+" : "") + (v || 0).toFixed(2);
+  const gridIn = td.grid_import_kwh ?? (st.meter ? st.meter.import_kwh : 0) ?? 0;
+  const gridOut = td.grid_export_kwh ?? (st.meter ? st.meter.export_kwh : 0) ?? 0;
+  const gridNet = td.grid_net_kwh ?? (gridIn - gridOut);
+  const batChg = td.bat_charge_kwh || 0;
+  const batDis = td.bat_discharge_kwh || 0;
+  const batNet = td.bat_net_kwh ?? (batChg - batDis);
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
       ? st.prices.next_slots[0].eur_kwh.toFixed(3) + " " + (st.prices.currency || "") + "/kWh" : "–"],
-    ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
+    ["house", (td.house_kwh || 0).toFixed(2) + " kWh"],
+    ["EV charger", (td.ev_kwh || 0).toFixed(2) + " kWh"],
+    ["grid (in / out / diff)", gridIn.toFixed(2) + " / " + gridOut.toFixed(2) + " (" + fmtSigned(gridNet) + ") kWh"],
+    ["battery (chg / dis / diff)", batChg.toFixed(2) + " / " + batDis.toFixed(2) + " (" + fmtSigned(batNet) + ") kWh"],
+    ["solar", (td.pv_kwh || 0).toFixed(2) + " kWh" + (st.solar && st.solar.kwp ? " (forecast " + (st.solar.today_kwh || 0).toFixed(1) + " kWh)" : "")],
   ]);
   $("conn").innerHTML = kv([
     ["MCU", (st.mcu && st.mcu.present) ? "present" : "absent"],

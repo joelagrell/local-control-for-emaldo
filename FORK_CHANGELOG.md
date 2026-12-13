@@ -33,7 +33,7 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
 ## Web UI, Home Assistant MQTT & Bugfixes
 - **Web UI (`web/index.html`, `web/app.js`):**
   - Dynamic currency (`SEK/kWh`, `SEK/MWh`, `SEK`) across charts, settings, backtest, logs, and MQTT.
-  - Hero SVG updated with animated **EV** node & power flow; new Overview info cards for **Solar / MPPT** and **EV Charger (L1/L2/L3)**; quick EV control card with synced *"Don't discharge into the car"* toggle; 96-slot **EV Charging Schedule**; and inline explanations in Settings.
+  - Hero SVG updated with animated **EV** node & power flow; new Overview info cards for **Solar / MPPT** and **EV Charger (L1/L2/L3)**; expanded **Today** card with daily kWh counters for house, EV charger, grid (in/out/diff), battery (charge/discharge/diff), and solar PV (1 s integration in `meter.rs` + one-time `history.jsonl` seed + local-midnight rollover); quick EV control card with synced *"Don't discharge into the car"* toggle; 96-slot **EV Charging Schedule**; and inline explanations in Settings.
   - Fixed Day Schedule dropdown prefix matching (`slot_label`) so custom slot codes are preserved.
 - **Home Assistant MQTT Discovery (`discovery.rs`, `commands.rs`, `main.rs`):**
   - Dynamic discovery refresh after boot; `mqtt-pub` throttled to max `0.5 Hz` (`2 s`, immediate on discovery/mode/sleep/EV transitions) to protect HA recorder DB size; bare non-JSON MQTT command payload fallback (`ON`/`OFF`/mode strings).

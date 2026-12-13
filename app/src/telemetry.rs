@@ -234,6 +234,24 @@ pub struct MeterState {
     pub export_kwh: f64,
 }
 
+/// Integrated daily energy counters (kWh, local midnight rollover) shown on the
+/// Overview "Today" card.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TodayEnergy {
+    pub day: String,
+    pub house_kwh: f64,
+    pub ev_kwh: f64,
+    pub grid_import_kwh: f64,
+    pub grid_export_kwh: f64,
+    /// `grid_import_kwh - grid_export_kwh` (+ = net imported).
+    pub grid_net_kwh: f64,
+    pub bat_charge_kwh: f64,
+    pub bat_discharge_kwh: f64,
+    /// `bat_charge_kwh - bat_discharge_kwh` (+ = net charged).
+    pub bat_net_kwh: f64,
+    pub pv_kwh: f64,
+}
+
 /// Built-in EV charger ("EV-gun") live telemetry & controller state.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct EvState {
@@ -291,6 +309,8 @@ pub struct State {
     pub prices: PricesState,
     pub solar: SolarState,
     pub meter: MeterState,
+    #[serde(default)]
+    pub today: TodayEnergy,
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,
