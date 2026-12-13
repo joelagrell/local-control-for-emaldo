@@ -14,6 +14,7 @@
 
 use crate::modbus::{self, ModbusError};
 use crate::serial::SerialPort;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,23 +23,30 @@ pub type SweepResult = (Vec<(String, String)>, Vec<(usize, String)>);
 
 pub struct Bus {
     ports: Mutex<Vec<Option<SerialPort>>>,
+    /// Latched `true` after a full poll sweep succeeds on the slow block
+    /// (`0x0FA0`) while every responding inverter fails the optional fast
+    /// block (`0x0FAF`), avoiding repeated 2 s timeouts holding the bus lock.
+    skip_fast_block: AtomicBool,
 }
 
 impl Bus {
     pub fn new() -> Arc<Bus> {
         Arc::new(Bus {
             ports: Mutex::new(Vec::new()),
+            skip_fast_block: AtomicBool::new(false),
         })
     }
 
     /// Attach the single (primary) port, replacing everything.
     pub fn attach(&self, port: SerialPort) {
+        self.skip_fast_block.store(false, Ordering::Relaxed);
         *self.ports.lock().unwrap() = vec![Some(port)];
     }
 
     /// Attach a set of ports (index 0 = primary). Missing ones are skipped
     /// by the caller (pass only successfully opened ports in order).
     pub fn attach_all(&self, ports: Vec<SerialPort>) {
+        self.skip_fast_block.store(false, Ordering::Relaxed);
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
     }
 
@@ -127,9 +135,13 @@ impl Bus {
         self.with_port(|p| modbus::write_multiple_registers(p, slave, addr, values, timeout))
     }
 
-    /// Read the slow + fast input blocks on EVERY attached inverter.
-    /// Returns one `(slow, fast)` hex pair per port index, and a list of
-    /// per-port errors (port index, message).
+    /// Read the slow (+ optional fast) input blocks on EVERY attached inverter
+    /// concurrently via `std::thread::scope`. Returns one `(slow, fast)` hex
+    /// pair per port index (in port order), and a list of per-port errors.
+    ///
+    /// If the optional `fast` block (`0x0FAF`) fails on every port that answered
+    /// `slow` (`0x0FA0`), `skip_fast_block` is latched so subsequent sweeps do
+    /// not hold the bus lock for a 2 s timeout on unsupported firmware.
     pub fn read_all_inverters(
         &self,
         slave: u8,
@@ -137,58 +149,94 @@ impl Bus {
         fast: (u16, u16),
         timeout: Duration,
     ) -> SweepResult {
+        let skip_fast = self.skip_fast_block.load(Ordering::Relaxed);
         let mut guard = self.ports.lock().unwrap();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(guard.len());
         let mut errs = Vec::new();
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            // Per port: one quiet-wait, then both blocks back to back with
-            // just the inter-frame gap (the gap is absorbed by the time the
-            // previous reply takes to arrive), so the poller's frames never
-            // straddle a controller write.
-            //
-            // FC03, not FC04: the HiSolar inverter is read by the vendor
-            // firmware through an RTU client that only implements FC03/06/16
-            // (docs/REGISTERS.md, binary-verified), so the 0x0FA0/0x0FAF
-            // blocks are expected to answer holding reads. FC04 is probed
-            // as a fallback (see docs/REGISTERS.md: only FC03/06/16 are
-            // spoken by this firmware).
-            let pair = retry_stale_port(port, |port| {
-                let a = modbus::read_registers_quiet(
-                    port, modbus::FC_READ_HOLDING, slave, slow.0, slow.1, timeout,
-                );
-                match a {
-                    Err(e) => Err(e),
-                    Ok(sb) => {
-                        let f = modbus::read_registers(
-                            port, modbus::FC_READ_HOLDING, slave, fast.0, fast.1, timeout,
+        let mut slow_ok = 0usize;
+        let mut fast_ok = 0usize;
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(guard.len());
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                let handle = s.spawn(move || {
+                    // Per port: one quiet-wait, then slow (and optional fast)
+                    // block back to back on this independent UART.
+                    //
+                    // FC03, not FC04: the HiSolar inverter is read by the vendor
+                    // firmware through an RTU client that only implements
+                    // FC03/06/16 (docs/REGISTERS.md, binary-verified).
+                    retry_stale_port(port, |port| {
+                        let a = modbus::read_registers_quiet(
+                            port,
+                            modbus::FC_READ_HOLDING,
+                            slave,
+                            slow.0,
+                            slow.1,
+                            timeout,
                         );
-                        Ok((sb, f))
+                        match a {
+                            Err(e) => Err(e),
+                            Ok(sb) => {
+                                let f = if skip_fast {
+                                    None
+                                } else {
+                                    Some(modbus::read_registers(
+                                        port,
+                                        modbus::FC_READ_HOLDING,
+                                        slave,
+                                        fast.0,
+                                        fast.1,
+                                        timeout,
+                                    ))
+                                };
+                                Ok((sb, f))
+                            }
+                        }
+                    })
+                });
+                handles.push((i, handle));
+            }
+
+            for (i, h) in handles {
+                let pair = match h.join() {
+                    Ok(r) => r,
+                    Err(_) => {
+                        errs.push((i, "reader thread panicked".into()));
+                        continue;
+                    }
+                };
+                match pair {
+                    Ok((sb, Some(Ok(fb)))) => {
+                        slow_ok += 1;
+                        fast_ok += 1;
+                        out.push((hex(&sb), hex(&fb)));
+                    }
+                    Ok((sb, Some(Err(fe)))) => {
+                        slow_ok += 1;
+                        // Slow block in, fast block not: report the port as read
+                        // with an empty fast window. Live 2026-11-29: the
+                        // 0x0FAF x18 tier answers neither FC03 nor FC04 on this
+                        // unit - auto-skipped on subsequent sweeps.
+                        errs.push((i, format!("fast block: {fe}")));
+                        out.push((hex(&sb), String::new()));
+                    }
+                    Ok((sb, None)) => {
+                        slow_ok += 1;
+                        out.push((hex(&sb), String::new()));
+                    }
+                    Err(e) => {
+                        errs.push((i, e.to_string()));
                     }
                 }
-            });
-            let (s, f) = match pair {
-                Ok((sb, fb)) => (Ok(sb), fb),
-                Err(e) => (Err(e), Err(modbus::ModbusError::Timeout)),
-            };
-            match (s, f) {
-                (Ok(sb), Ok(fb)) => out.push((hex(&sb), hex(&fb))),
-                (Ok(sb), Err(fe)) => {
-                    // Slow block in, fast block not: report the port as read
-                    // with an empty fast window. Live 2026-11-29: the
-                    // 0x0FAF x18 tier answers neither FC03 nor FC04 on this
-                    // unit - failing the whole cycle over it would leave the
-                    // controller's view (and the raw window) empty.
-                    errs.push((i, format!("fast block: {fe}")));
-                    out.push((hex(&sb), String::new()));
-                }
-                (s, f) => {
-                    let e = s.err().map(|e| e.to_string()).or_else(|| f.err().map(|e| e.to_string()));
-                    errs.push((i, e.unwrap_or_default()));
-                }
             }
+        });
+
+        if !skip_fast && slow_ok > 0 && fast_ok == 0 {
+            self.skip_fast_block.store(true, Ordering::Relaxed);
         }
         (out, errs)
     }
@@ -293,7 +341,7 @@ impl Bus {
     }
 
     /// Write FC16 `0x0FD3 = 1` (`ToggleAlternatingCurrent`) to every attached
-    /// inverter so the built-in EV-gun board receives AC power.
+    /// inverter concurrently so the built-in EV-gun board receives AC power.
     /// Returns `(ok_count, per_port_errors)`.
     pub fn enable_ac_output_all(
         &self,
@@ -304,17 +352,27 @@ impl Bus {
         let mut guard = self.ports.lock().unwrap();
         let mut ok = 0usize;
         let mut errs = Vec::new();
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            match retry_stale_port(port, |p| {
-                modbus::write_multiple_registers(p, slave, REG_TOGGLE_AC, &[1u16], timeout)
-            }) {
-                Ok(()) => ok += 1,
-                Err(e) => errs.push((i, e.to_string())),
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(guard.len());
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                let handle = s.spawn(move || {
+                    retry_stale_port(port, |p| {
+                        modbus::write_multiple_registers(p, slave, REG_TOGGLE_AC, &[1u16], timeout)
+                    })
+                });
+                handles.push((i, handle));
             }
-        }
+            for (i, h) in handles {
+                match h.join() {
+                    Ok(Ok(())) => ok += 1,
+                    Ok(Err(e)) => errs.push((i, e.to_string())),
+                    Err(_) => errs.push((i, "ac-enable thread panicked".into())),
+                }
+            }
+        });
         (ok, errs)
     }
 
