@@ -539,7 +539,7 @@ impl EvRegulator {
         }
 
         // 4. Compute clean house load per phase (subtracting EV + battery charge).
-        let hard_spike_a = pol_cfg.fuse_limit_a * 1.33;
+        let hard_spike_a = pol_cfg.fuse_limit_a * 1.20;
         let target_fuse_a = (pol_cfg.fuse_limit_a - pol_cfg.fuse_margin_a.max(0.0)).max(1.0);
         let bat_charge_total_w = st.battery.power_w.max(0.0);
         let bat_charge_per_phase_w = bat_charge_total_w / 3.0;
@@ -568,7 +568,7 @@ impl EvRegulator {
             }
         }
 
-        // Stage 1 hard spike (>133% of fuse_limit_a): pause immediately.
+        // Stage 1 hard spike (>120% of fuse_limit_a): pause immediately.
         if max_grid_a > hard_spike_a {
             self.current_target_a = 0;
             self.last_change_unix = now_unix;
@@ -600,7 +600,7 @@ impl EvRegulator {
                     ),
                 };
             }
-            // Already charging and below hard spike (133%): hold 6 A for the thermal window
+            // Already charging and below hard spike (120%): hold 6 A for the thermal window
             // before pausing, so brief house spikes don't nuisance-trip the car contactor.
             let since = *self.thermal_overload_since.get_or_insert(now_unix);
             let elapsed = now_unix.saturating_sub(since);
@@ -708,6 +708,7 @@ fn run_loop(
                 s.ev.mode = ev_cfg.mode.clone();
                 s.ev.reason = "disabled".into();
                 s.vehicle_w = 0.0;
+                crate::telemetry::derive_load(s);
             });
             std::thread::sleep(Duration::from_secs(2));
             continue;
@@ -780,6 +781,7 @@ fn run_loop(
                 s.ev.mode = ev_cfg.mode.clone();
                 s.ev.reason = "waiting for EV-gun power (0x0FD3)".into();
                 s.vehicle_w = 0.0;
+                crate::telemetry::derive_load(s);
             });
             std::thread::sleep(interval);
             continue;
@@ -928,6 +930,7 @@ fn run_loop(
         telem.update(|s| {
             s.ev = ev_state;
             s.vehicle_w = s.ev.power_w;
+            crate::telemetry::derive_load(s);
         });
 
         std::thread::sleep(interval);
@@ -1096,7 +1099,7 @@ mod tests {
         let st0 = test_state([5.0, 5.0, 5.0], 2000, 1);
         assert_eq!(reg.step(&ev_cfg, &pol, &st0, false, true, [0.0; 3], 2000).target_a, 10);
 
-        // Moderate overload while charging: house L3 = 16 A, EV = 6 A -> grid = 22 A (< 27.3 A hard spike)
+        // Moderate overload while charging: house L3 = 16 A, EV = 6 A -> grid = 22 A (< 24.6 A hard spike)
         // avail = 19.5 - 16 = 3.5 A (< 6 A), so holds 6 A during thermal window
         let st_mod = test_state([11.0, 11.0, 22.0], 2010, 1);
         assert_eq!(reg.step(&ev_cfg, &pol, &st_mod, true, true, [6.0, 6.0, 6.0], 2010).target_a, 6);
@@ -1106,8 +1109,8 @@ mod tests {
         let st_mod_end = test_state([11.0, 11.0, 22.0], 2131, 1);
         assert_eq!(reg.step(&ev_cfg, &pol, &st_mod_end, true, true, [6.0, 6.0, 6.0], 2131).target_a, 0);
 
-        // Hard spike > 133% (20.5 * 1.33 = 27.265 A) -> immediate pause
-        let st_spike = test_state([10.0, 10.0, 28.0], 2200, 1);
+        // Hard spike > 120% (20.5 * 1.20 = 24.6 A) -> immediate pause
+        let st_spike = test_state([10.0, 10.0, 25.0], 2200, 1);
         assert_eq!(reg.step(&ev_cfg, &pol, &st_spike, true, true, [6.0, 6.0, 6.0], 2200).target_a, 0);
 
         // Stale meter > 30s -> immediate pause

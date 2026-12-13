@@ -10,7 +10,7 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
   - Automatic inverter AC output enable (`bus.rs::enable_ac_output_all`, Modbus FC16 `0x0FD3 = 1` / `ToggleAlternatingCurrent`) on startup and wake so the EV-gun board receives AC power.
   - Reads HW/SW versions, state, IEC 61851 CP status, max ampere, relay/PCB temperatures, and per-phase L1/L2/L3 voltage & current; actuates start/stop and dynamic current (`6..=16 A`).
 - **IEC 61851 regulator & thermal melting-fuse protection (`evgun.rs`):**
-  - Enforces 6 A minimum, fast ramp-down (`2 s`), slow ramp-up hysteresis (`30 s`), 2-stage stale B-sensor fail-safe (`>15 s` → 50 %, `>30 s` → pause), immediate pause on `>133 %` hard spike, and a configurable thermal gG melting-fuse hold window (`120 s` at `6 A`) on moderate `100–133 %` overloads.
+  - Enforces 6 A minimum, fast ramp-down (`2 s`), slow ramp-up hysteresis (`30 s`), 2-stage stale B-sensor fail-safe (`>15 s` → 50 %, `>30 s` → pause), immediate pause on `>120 %` hard spike, and a configurable thermal gG melting-fuse hold window (`120 s` at `6 A`) on moderate `100–120 %` overloads.
   - Supports modes `off` (actively blocks charging), `now`, `schedule` (96 quarter-hour slots + `repeat_daily`), and `solar` (PV surplus).
 - **Joint 3-phase EV + battery load balancing (`evgun.rs`, `policy.rs`):**
   - EV charger scales symmetrically across all 3 phases against `fuse_limit_a - fuse_margin_a`; battery charging asymmetrically water-fills the remaining per-phase headroom and proactively reserves pending EV ramp-up current.
@@ -19,7 +19,7 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
 
 ## Per-Phase Battery Load Balancing & Fast 2 s B-Sensor (Fas 2)
 - **2 s B-sensor polling (`meter.rs`):** Lowered `meter_interval_secs` from `15 s` to `2 s` with signed per-phase power (`power_w[0..2]`) and a 3-sample (`~6 s`) rolling average `net_w_avg` with fast `>300 W` step reset.
-- **Asymmetric per-phase inverter writes (`bus.rs`, `control.rs`, `policy.rs`):** Added `write_setpoint_per_phase` with configurable `hardware.phase_map` (`[0, 1, 2]` live-verified), `policy.fuse_limit_a` (e.g. `20.5 A`), `policy.fuse_margin_a` (`1.0 A`), `1.33×` hard spike cutoff, and `15 s / 30 s` stale meter fail-safe.
+- **Asymmetric per-phase inverter writes (`bus.rs`, `control.rs`, `policy.rs`):** Added `write_setpoint_per_phase` with configurable `hardware.phase_map` (`[0, 1, 2]` live-verified), `policy.fuse_limit_a` (e.g. `20.5 A`), `policy.fuse_margin_a` (`1.0 A`), `1.20×` hard spike cutoff with 6 s post-spike hold, emergency `0 W` rate-limit bypass (`control.rs`), ramp-lag `bat_scale` guard + `+600 W/phase` smooth upward ramp-up, and `15 s / 30 s` stale meter fail-safe.
 
 ## Inverter Sleep, Adaptive House-Load Following & Signal Filtering (Fas 1 + 5.5)
 - **Inverter sleep on all idle/min-SoC/charge-target slots (`policy.rs`, `poll.rs`):**
@@ -27,8 +27,8 @@ Summary of all custom changes built on top of upstream `v0.11.0` (`42c4838`, upg
 - **Adaptive closed-loop house-load following (`policy.rs`):**
   - Real-time house-load following in all `discharge` slots (both optimizer and Day Schedule when `sell_from_battery=false`), preferring B-sensor over invalid MCU readings.
   - Excludes active `vehicle_w` when *"Don't discharge into the car"* is enabled, waits `>= 2` policy ticks (`~4 s`) to settle writes without rate-limit churn, and uses adaptive damping (`α = 0.85` fast export back-off, `α = 0.80` large `>400 W` steps, `α = 0.65` fine trim) with a `±15 W` inner deadband.
-- **Signal filtering (`telemetry.rs::SignalFilter`):**
-  - **Median-of-3 + 3-sample moving average** (with 2-sample `>400 W` step-confirm bypass) on `battery.power_w`, `grid.net_w`, and `pv.power_w`, plus **Median-of-3 only** on derived `load.net_w` (eliminating 1-tick `0 W` dropouts without double-filtering lag). Raw per-phase `meter.current_a` stays unfiltered for `>133 %` spike protection.
+- **Signal filtering & pure house load (`telemetry.rs::SignalFilter`, `derive_load`):**
+  - **Median-of-3 + 3-sample moving average** (with 2-sample `>400 W` step-confirm bypass) on `battery.power_w`, `grid.net_w`, and `pv.power_w`, plus **Median-of-3 only** on derived `load.net_w` (eliminating 1-tick `0 W` dropouts without double-filtering lag). `derive_load` subtracts `vehicle_w` (and `evgun.rs` triggers recompute on EV updates) so EV charging is never mixed into house load (Web UI, HA, history). Raw per-phase `meter.current_a` stays unfiltered for `>120 %` spike protection.
 
 ## Web UI, Home Assistant MQTT & Bugfixes
 - **Web UI (`web/index.html`, `web/app.js`):**

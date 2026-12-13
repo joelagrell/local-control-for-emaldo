@@ -316,16 +316,16 @@ pub struct Event {
 }
 
 /// Fill `state.load` from the energy balance when there is no direct inverter
-/// load reading (0): household consumption = PV + grid(net,+import) − battery
-/// (+charge ⇒ subtract, discharging ⇒ add). Call after battery or grid
-/// updates so both are current.
+/// load reading (0): pure household consumption = PV + grid(net,+import)
+/// − battery (+charge ⇒ subtract, discharging ⇒ add) − vehicle (EV charging).
+/// Call after battery, grid, or EV updates so all terms are current.
 pub fn derive_load(st: &mut State) {
     // Recompute whenever load is not a direct inverter reading. A real
     // reading (derived=false and non-zero) is kept.
     if !st.load.derived && st.load.net_w != 0.0 {
         return;
     }
-    let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w;
     // Sanity: the balance can only go this wrong when one input is stale or
     // misdecoded (a frozen grid value plus an 8 kW charge spike produced
     // -7.6 kW "load" live). Keep the previous value instead of publishing
@@ -593,6 +593,17 @@ mod derive_load_tests {
         st.battery.power_w = 400.0; // charging from grid
         derive_load(&mut st);
         assert!((st.load.net_w - 600.0).abs() < 0.01, "{}", st.load.net_w);
+    }
+
+    #[test]
+    fn ev_charging_is_subtracted() {
+        let mut st = State::default();
+        st.grid.net_w = 7084.0;
+        st.battery.power_w = 0.0;
+        st.pv.power_w = 0.0;
+        st.vehicle_w = 5447.0;
+        derive_load(&mut st);
+        assert!((st.load.net_w - 1637.0).abs() < 0.01, "{}", st.load.net_w);
     }
 
     #[test]

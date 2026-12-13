@@ -324,8 +324,18 @@ impl Controller {
                 spec.name, req.value, req.source));
             return rec;
         }
-        // Gate 3: rate limits.
-        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback") {
+        // Gate 3: rate limits. Emergency fuse/stale/watchdog zero cutoffs bypass
+        // rate limiting so an overload cutoff is never delayed behind a prior write.
+        let emergency_zero = req.value == 0
+            && (req.reason.contains("hard spike")
+                || req.reason.contains("stale")
+                || req.reason.contains("watchdog"));
+        if let Err(why) = self.rate_check(
+            req.register,
+            cfg.control.min_write_interval_ms,
+            cfg.control.max_writes_per_minute,
+            req.source == "rollback" || emergency_zero,
+        ) {
             rec.result = format!("rejected: {why}");
             self.telem.add_event("warn", "control", format!(
                 "rate-limited write {}={} ({}): {why}", spec.name, req.value, req.source));
@@ -894,5 +904,53 @@ mod tests {
         assert!(p.contains("refused"), "{p}");
         let p = plain_write_result(&rec("ac_on_off", 1, "written+verified"));
         assert!(p.contains("inverter switch"), "{p}");
+    }
+
+    #[test]
+    fn emergency_hard_spike_zero_bypasses_rate_limit() {
+        let dir = std::env::temp_dir().join(format!("emaldo-ctrl-emg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver": {"control": {"min_write_interval_ms": 60000, "writes_enabled": false}}}"#,
+        )
+        .unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let ctrl = Controller::new(cfg, TelemStore::new(), Bus::new(), dir.clone());
+
+        // First write consumes the 60 s min_write_interval window.
+        let r1 = ctrl.process(&WriteRequest {
+            register: 0x0FD8,
+            value: 6000,
+            source: "policy".into(),
+            reason: "charge".into(),
+            system_watts: true,
+            per_phase: Some([2000, 2000, 2000]),
+        });
+        assert_eq!(r1.result, "would-write");
+
+        // Normal follow-up write is rate-limited.
+        let r2 = ctrl.process(&WriteRequest {
+            register: 0x0FD8,
+            value: 5000,
+            source: "policy".into(),
+            reason: "charge".into(),
+            system_watts: true,
+            per_phase: Some([1666, 1667, 1667]),
+        });
+        assert!(r2.result.starts_with("rejected: min interval"), "{}", r2.result);
+
+        // Emergency hard-spike 0 W cutoff MUST bypass rate-limiting.
+        let r3 = ctrl.process(&WriteRequest {
+            register: 0x0FD8,
+            value: 0,
+            source: "policy".into(),
+            reason: "charge; fuse: hard spike >120% -> 0 W".into(),
+            system_watts: true,
+            per_phase: Some([0, 0, 0]),
+        });
+        assert_eq!(r3.result, "would-write", "emergency 0W must bypass rate limit: {}", r3.result);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

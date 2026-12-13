@@ -153,6 +153,7 @@ impl Engine {
         let mut last_sent: Option<i32> = None;
         let mut last_sent_phases: Option<[i32; 3]> = None;
         let mut prev_meter_w: [i32; 3] = [0, 0, 0];
+        let mut spike_hold_until: u64 = 0;
         let mut ticks_since_send: u32 = u32::MAX;
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
@@ -380,11 +381,13 @@ impl Engine {
             };
             // Per-phase fuse load balancing for charging (when fuse_limit_a > 0):
             // distributes battery charge asymmetrically across the 3 phases up to
-            // (fuse_limit_a - fuse_margin_a), with 15 s / 30 s stale fail-safe and
-            // 1.33x melting-fuse hard spike guard.
+            // (fuse_limit_a - fuse_margin_a), with 15 s / 30 s stale fail-safe,
+            // 1.20x melting-fuse hard spike guard + 6 s post-spike hold, and
+            // smooth +600 W/phase upward ramp-up (instant downward throttle).
             let mut per_phase_target: Option<[i32; 3]> = None;
+            let mut pending_meter_w: [i32; 3] = prev_meter_w;
             let (setpoint_w, reason) = if !want_sleep && setpoint_w > 0 && cfg.fuse_limit_a > 0.0 {
-                let (inv_w, meter_w, note) = balance_charge_per_phase(
+                let (mut inv_w, mut meter_w, note) = balance_charge_per_phase(
                     &cfg,
                     self.src.phase_map(),
                     &st,
@@ -392,16 +395,45 @@ impl Engine {
                     setpoint_w,
                     prev_meter_w,
                 );
-                let total_w: i32 = inv_w.iter().sum();
-                prev_meter_w = meter_w;
-                per_phase_target = Some(inv_w);
-                let r = match note {
-                    Some(n) => format!("{reason}; {n}"),
-                    None => reason,
-                };
-                (total_w, r)
+                if note == Some("fuse: hard spike >120% -> 0 W") {
+                    spike_hold_until = now.saturating_add(6);
+                    prev_meter_w = [0, 0, 0];
+                    pending_meter_w = [0, 0, 0];
+                    per_phase_target = Some([0, 0, 0]);
+                    (0, format!("{reason}; fuse: hard spike >120% -> 0 W"))
+                } else if now < spike_hold_until {
+                    prev_meter_w = [0, 0, 0];
+                    pending_meter_w = [0, 0, 0];
+                    per_phase_target = Some([0, 0, 0]);
+                    (0, format!("{reason}; fuse: post-spike hold 0 W"))
+                } else {
+                    // Asymmetric ramp-up cap: downward throttle is instant, while
+                    // upward increases are capped at +600 W/phase per write so
+                    // charging ramps back smoothly without overshooting appliances.
+                    const MAX_UP_STEP_W: i32 = 600;
+                    let hw_map = self.src.phase_map();
+                    for p in 0..3 {
+                        let cap_up = prev_meter_w[p].max(0).saturating_add(MAX_UP_STEP_W);
+                        if meter_w[p] > cap_up {
+                            meter_w[p] = cap_up;
+                        }
+                    }
+                    inv_w = [0i32; 3];
+                    for p in 0..3 {
+                        inv_w[hw_map[p].min(2)] = meter_w[p];
+                    }
+                    let total_w: i32 = inv_w.iter().sum();
+                    pending_meter_w = meter_w;
+                    per_phase_target = Some(inv_w);
+                    let r = match note {
+                        Some(n) => format!("{reason}; {n}"),
+                        None => reason,
+                    };
+                    (total_w, r)
+                }
             } else {
                 prev_meter_w = [0, 0, 0];
+                pending_meter_w = [0, 0, 0];
                 (setpoint_w, reason)
             };
             if let Some(sc) = &self.sleep {
@@ -492,18 +524,24 @@ impl Engine {
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
-                let changed = match last_sent_phases {
-                    None => true,
+                let (urgent_drop, minor_change) = match last_sent_phases {
+                    None => (true, false),
                     Some(prev) => {
-                        // Always apply immediately when dropping to 0 (hard spike / stale)
-                        // or when any phase shifts by >= 50 W (avoids Modbus jitter).
-                        (inv_w == [0, 0, 0] && prev != [0, 0, 0])
-                            || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50)
+                        // Emergency 0 W (hard spike / stale) or any >= 150 W
+                        // downward throttle fires immediately; smaller or upward
+                        // trims wait 2 policy ticks (~10 s) to avoid hitting
+                        // min_write_interval_ms while 3-inverter FC16 writes settle.
+                        let urgent = (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                            || (0..3).any(|i| prev[i] - inv_w[i] >= 150);
+                        let minor = (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50);
+                        (urgent, minor)
                     }
                 };
-                if changed || ticks_since_send >= keepalive_ticks || retry {
+                let ready_for_minor = minor_change && ticks_since_send >= 2;
+                if urgent_drop || ready_for_minor || ticks_since_send >= keepalive_ticks || retry {
                     last_sent = Some(reg);
                     last_sent_phases = Some(inv_w);
+                    prev_meter_w = pending_meter_w;
                     ticks_since_send = 0;
                     self.act.apply_per_phase(inv_w, &reason);
                 }
@@ -645,7 +683,7 @@ fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
 /// Safety rules (adapted for thermal gG/Diazed melting fuses):
 /// - Meter stale > 30 s (or unavailable): `[0, 0, 0]`.
 /// - Meter stale > 15 s: halve allowed charge (`50 %`).
-/// - Hard spike (`max(grid_a) > 1.33 * fuse_limit_a`): immediately `[0, 0, 0]`.
+/// - Hard spike (`max(grid_a) > 1.20 * fuse_limit_a`): immediately `[0, 0, 0]`.
 /// - Normal / moderate load: asymmetric water-filling up to
 ///   `target_a = fuse_limit_a - fuse_margin_a` per phase (max `3600 W` / inverter),
 ///   routing meter phases L1..L3 to inverter ports via `hw_phase_map`.
@@ -680,11 +718,24 @@ fn balance_charge_per_phase(
 
     let mut voltages = [230.0f64; 3];
     let mut house_a = [0.0f64; 3];
-    let hard_spike_a = cfg.fuse_limit_a * 1.33;
+    let hard_spike_a = cfg.fuse_limit_a * 1.20;
     let ev_reserved_a = if st.ev.enabled && st.ev.target_ampere >= crate::evgun::MIN_AMPS {
         st.ev.target_ampere as f64
     } else {
         0.0
+    };
+    let prev_sum = prev_meter_w.iter().map(|&w| w.max(0)).sum::<i32>() as f64;
+    // Ramp-lag protection: when fresh live battery telemetry is available, never
+    // subtract assumed `prev_meter_w` that is not actually flowing yet (prevents
+    // underestimating house load and rebounding back to 10 kW mid-ramp).
+    let bat_scale = if prev_sum > 0.0
+        && st.battery.modules > 0
+        && st.updated_at > 0
+        && now.saturating_sub(st.updated_at) <= 15
+    {
+        (st.battery.power_w.max(0.0) / prev_sum).clamp(0.0, 1.0)
+    } else {
+        1.0
     };
     for p in 0..3 {
         let v = if st.meter.voltage_v[p] > 180.0 {
@@ -699,9 +750,9 @@ fn balance_charge_per_phase(
             st.meter.power_w[p] as f64 / v
         };
         if grid_a > hard_spike_a {
-            return ([0, 0, 0], [0, 0, 0], Some("fuse: hard spike >133% -> 0 W"));
+            return ([0, 0, 0], [0, 0, 0], Some("fuse: hard spike >120% -> 0 W"));
         }
-        let bat_a = (prev_meter_w[p].max(0) as f64) / v;
+        let bat_a = (prev_meter_w[p].max(0) as f64 * bat_scale) / v;
         // Proactively reserve any pending EV ramp-up current above what the meter
         // already sees so battery charging yields immediately to the EV charger.
         let ev_actual_a = if st.ev.charging {
@@ -2423,20 +2474,45 @@ Connection: close
     #[test]
     fn balance_charge_hard_spike_zeros_immediately() {
         let mut c = cfg_opt();
-        c.fuse_limit_a = 20.0; // hard spike > 26.6 A
+        c.fuse_limit_a = 20.0; // hard spike > 24.0 A (120%)
         c.fuse_margin_a = 1.0;
 
         let mut s = st_with(40.0);
         s.meter.available = true;
         s.meter.updated_at = 1_000;
         s.meter.voltage_v = [230.0, 230.0, 230.0];
-        s.meter.current_a = [27.0, 2.0, 2.0];
-        s.meter.power_w = [6210, 460, 460];
+        s.meter.current_a = [24.5, 2.0, 2.0];
+        s.meter.power_w = [5635, 460, 460];
 
         let (inv_w, meter_w, note) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_002, 6000, [2000, 2000, 2000]);
         assert_eq!(inv_w, [0, 0, 0]);
         assert_eq!(meter_w, [0, 0, 0]);
-        assert_eq!(note, Some("fuse: hard spike >133% -> 0 W"));
+        assert_eq!(note, Some("fuse: hard spike >120% -> 0 W"));
+    }
+
+    #[test]
+    fn balance_charge_ramp_lag_does_not_overestimate_headroom() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.5;
+        c.fuse_margin_a = 1.0; // target 19.5 A
+
+        let mut s = st_with(40.0);
+        s.updated_at = 1_001;
+        s.battery.modules = 3;
+        // Prev setpoint asked for 6000 W (2000 W/phase), but inverter has not
+        // ramped up yet (actual battery charge = 0 W) while house pulls 15 A/phase.
+        s.battery.power_w = 0.0;
+        s.meter.available = true;
+        s.meter.updated_at = 1_001;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        s.meter.current_a = [15.0, 15.0, 15.0];
+        s.meter.power_w = [3450, 3450, 3450];
+
+        let (inv_w, _, _) = balance_charge_per_phase(&c, [0, 1, 2], &s, 1_002, 10800, [2000, 2000, 2000]);
+        // True headroom per phase is (19.5 - 15.0) * 230 = 1035 W, NOT (19.5 - 6.3) * 230 = 3036 W!
+        for p in 0..3 {
+            assert!(inv_w[p] <= 1050, "phase {p} overshot headroom: {}", inv_w[p]);
+        }
     }
 
     #[test]
