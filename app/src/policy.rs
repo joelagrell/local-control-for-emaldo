@@ -465,7 +465,13 @@ impl Engine {
             {
                 active_discharge_follow = true;
                 let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
-                let raw_grid = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                // Post-write freshness: 1 policy tick (~2 s) after a write, older
+                // samples in `net_w_avg` / `power_w_avg` pre-date the new setpoint.
+                // Read the freshest 1 s B-sensor snapshot directly at tick 1, and
+                // use the smoothed 3-sample average in steady state (>= 4 s).
+                let raw_grid = if ticks_since_send <= 1 {
+                    st.meter.net_w
+                } else if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
                     st.meter.net_w_avg
                 } else {
                     st.grid.net_w
@@ -480,10 +486,11 @@ impl Engine {
                 };
                 let grid_signal = raw_grid - ev_exclude_w;
                 // Wait 2 policy ticks (4 s) for small trims so the inverter
-                // ramp + 2 s B-sensor settle cleanly, but react after 1 tick
-                // (2 s) on sudden >350 W appliance steps so spikes collapse fast.
-                let big_step = grid_signal.abs() > 350.0;
-                let hold_settle = if big_step {
+                // ramp + B-sensor settle cleanly, but react after 1 tick (2 s)
+                // on large import jumps (> +300 W) and medium export (< -120 W)
+                // so appliance ramp-downs shed excess discharge twice as fast.
+                let fast_step = grid_signal > 300.0 || grid_signal < -120.0;
+                let hold_settle = if fast_step {
                     ticks_since_send < 1
                 } else {
                     ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3)
@@ -501,8 +508,9 @@ impl Engine {
                         eff_discharge_limit_w(&cfg),
                     );
                     if sp_w < 0 {
-                        let has_phase_avg = st.meter.power_w_avg_ready
-                            || st.meter.power_w_avg.iter().any(|&v| v != 0.0);
+                        let has_phase_avg = ticks_since_send >= 2
+                            && (st.meter.power_w_avg_ready
+                                || st.meter.power_w_avg.iter().any(|&v| v != 0.0));
                         let mut phase_grid_w = if has_phase_avg {
                             st.meter.power_w_avg
                         } else {
@@ -962,7 +970,7 @@ fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
         if grid_w.abs() <= 15.0 {
             return prev_sp.clamp(-limit, 0);
         }
-        let alpha = if grid_w.abs() > 400.0 {
+        let alpha = if grid_w.abs() > 400.0 || grid_w < -120.0 {
             0.90
         } else if grid_w < -15.0 {
             0.85
@@ -990,7 +998,12 @@ fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: 
     } else {
         prev_sp
     };
-    let demand_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
+    let raw_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
+    // Never chop an already-confirmed setpoint downward when slow CAN
+    // `battery_w` (~5 s lag) hasn't caught up to a fresh step yet; instead
+    // freeze further upward windup at `|effective_prev|` until CAN confirms,
+    // while export back-off (`grid_w < -15 W`) moves freely toward 0 W.
+    let demand_cap = raw_cap.max((-effective_prev).max(0));
     let eff_limit = limit_w.max(0).min(demand_cap);
     discharge_follow_target(effective_prev, grid_w, eff_limit)
 }
@@ -2926,6 +2939,21 @@ Connection: close
             trimmed < -1408 && trimmed > -1600,
             "must fine-trim cleanly after relays close, got {trimmed}"
         );
+    }
+
+    #[test]
+    fn discharge_follow_guarded_never_chops_confirmed_setpoint_on_can_lag() {
+        // Reproduces live 2026-12-14 14:51:41 heat-pump start: setpoint jumped
+        // to -2057 W, fast 1 s B-sensor already dropped to +291 W, while 5 s
+        // lagged CAN `battery_w` still read -758.5 W (raw_cap = 1350 W).
+        // Must HOLD -2057 W (neither chopping down to -1352 W nor winding up
+        // further until CAN catches up).
+        let held = discharge_follow_guarded(-2057, 291.0, -758.5, 10800);
+        assert_eq!(held, -2057, "must not chop confirmed setpoint on CAN lag");
+
+        // Export back-off must still fire immediately at alpha=0.90 when load drops.
+        let backed = discharge_follow_guarded(-2057, -390.0, -758.5, 10800);
+        assert_eq!(backed, -1706, "must back off export cleanly without over-chopping");
     }
 
     #[test]

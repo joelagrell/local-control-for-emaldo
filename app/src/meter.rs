@@ -321,12 +321,12 @@ pub fn start(
 }
 
 /// Rolling 3-sample moving average (~3 s at 1 s B-sensor polling) of net grid
-/// power. Resets immediately on a >300 W step so large appliances (heat pump,
-/// kettle) still get 1-tick response while small measurement jitter is smoothed.
+/// power. Resets immediately on a >180 W step so medium and large appliance
+/// steps/ramp-downs get 1-tick response while small measurement jitter is smoothed.
 fn push_grid_avg(win: &mut std::collections::VecDeque<f64>, sample: f64) -> f64 {
     if !win.is_empty() {
         let cur_avg = win.iter().sum::<f64>() / win.len() as f64;
-        if (sample - cur_avg).abs() > 300.0 {
+        if (sample - cur_avg).abs() > 180.0 {
             win.clear();
         }
     }
@@ -539,7 +539,10 @@ mod tests {
         assert!((push_grid_avg(&mut win, 100.0) - 110.0).abs() < 1e-6);
         // Window caps at 3 samples
         assert!((push_grid_avg(&mut win, 130.0) - 120.0).abs() < 1e-6);
-        // Large step (>300 W) resets window immediately
+        // Medium step (>180 W) resets window immediately
+        assert!((push_grid_avg(&mut win, 340.0) - 340.0).abs() < 1e-6);
+        assert_eq!(win.len(), 1);
+        // Large step (>180 W) resets window immediately
         assert!((push_grid_avg(&mut win, 1800.0) - 1800.0).abs() < 1e-6);
         assert_eq!(win.len(), 1);
     }

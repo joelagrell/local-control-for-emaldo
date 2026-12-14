@@ -99,9 +99,14 @@ pub fn publish_state(
             }
         }
     }
-    p("grid/net_w", st.grid.net_w.into());
-    p("grid/import_w", st.grid.import_w.into());
-    p("grid/export_w", st.grid.export_w.into());
+    let (grid_net, grid_imp, grid_exp) = if st.meter.available && st.grid.source != "meter" {
+        (st.meter.net_w, st.meter.import_w, st.meter.export_w)
+    } else {
+        (st.grid.net_w, st.grid.import_w, st.grid.export_w)
+    };
+    p("grid/net_w", grid_net.into());
+    p("grid/import_w", grid_imp.into());
+    p("grid/export_w", grid_exp.into());
     p("battery/soc_percent", st.battery.soc_percent.into());
     p("battery/power_w", st.battery.power_w.into());
     p("battery/voltage_v", st.battery.voltage_v.into());
@@ -134,9 +139,6 @@ pub fn publish_state(
         p("plan/reason", st.policy.reason.clone().into());
     }
     if st.meter.available {
-        p("grid/import_w", st.meter.import_w.into());
-        p("grid/export_w", st.meter.export_w.into());
-        p("grid/net_w", st.meter.net_w.into());
         p("grid/import_today_kwh", st.meter.import_kwh.into());
         p("grid/export_today_kwh", st.meter.export_kwh.into());
         p("meter/current_l1_a", st.meter.current_a[0].into());
