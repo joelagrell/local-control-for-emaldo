@@ -66,6 +66,11 @@ pub trait PolicySource: Send + Sync {
     fn site(&self) -> Option<lce_planner_api::Site> {
         None
     }
+    /// Meter phase (`0=L1, 1=L2, 2=L3`) fed by each configured inverter port
+    /// in `hardware.inverter_ports` order.
+    fn inverter_phases(&self) -> [u8; 3] {
+        [0, 1, 2]
+    }
 }
 
 /// What external planners get beyond the policy and telemetry: the history
@@ -161,41 +166,33 @@ impl Engine {
 
     fn run(&self) {
         let mut last_sent: Option<i32> = None;
+        let mut last_sent_phases: Option<[i32; 3]> = None;
+        let mut prev_meter_w: [i32; 3] = [0, 0, 0];
+        let mut spike_hold_until: u64 = 0;
         let mut ticks_since_send: u32 = u32::MAX;
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
         let mut bleed_ema: f64 = 0.0;
-        // Main fuse guard: last word on any positive setpoint (fuse.rs;
-        // ported from Hannes Westman's fork).
+        // Main fuse guard: fallback for non-3-phase / symmetric setups.
         let mut fuse_guard = crate::fuse::FuseGuard::default();
         // Recent fuse headroom the planner counts on (fuse.rs).
         let mut charge_room = crate::fuse::ChargeRoom::default();
         // Replan cache: the plan is recomputed only when its inputs move
-        // (slot boundary, new prices/forecast, SOC drift, config change),
-        // not on every 5 s tick — the per-tick recompute used to rewrite a
-        // slightly different setpoint every 30 s.
+        // (slot boundary, new prices/forecast, SOC drift, config change).
         let mut plan_cache: Option<(PlanKey, crate::optimizer::Plan)> = None;
         // Last tick's balancing-window state, for the open/close events.
         let mut bal_prev = false;
         // Daylight gate: the single PV-vs-overhead thermostat for the
-        // inverter switches (wakes a planned sleep onto strong PV, dozes an
-        // idle unit when PV sinks under the inverters' own overhead).
+        // inverter switches.
         let mut pv_gate = DaylightGate::default();
-        // Latched so a recharge runs to its target instead of stopping as
-        // soon as the SoC is back above the minimum.
         let mut recharging = false;
-        // Latched so the end of a manual charge writes a final 0 even when
-        // the normal path would not write at all (auto mode, policy off).
         let mut boosting = false;
-        // (Ported from Hannes Westman's fork.) Hysteresis around the reserve:
-        // let the pack sink a little, then bring it back at higher power.
         let mut reserve_recharge = crate::reserve::ReserveRecharge::default();
-        // Per-phase split of the setpoint (phasebal.rs) and the split last
-        // written.
+        // Per-phase split of the setpoint (phasebal.rs) for fallback modes.
         let mut phases = crate::phasebal::PhaseBalancer::default();
         let mut last_split: Option<[i32; 3]> = None;
         loop {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(2));
             ticks_since_send = ticks_since_send.saturating_add(1);
             let mut cfg = self.src.policy();
             let control = self.src.control();
@@ -347,6 +344,7 @@ impl Engine {
             // For the plain-language summary in optimize mode: the current
             // slot's intent and price (the reason string alone doesn't say).
             let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
+            let mut active_plan: Option<crate::optimizer::Plan> = None;
             // Sleep mode: the plan's sleep slots switch the inverters off.
             let mut want_sleep = false;
             // Reason shown while a sleep (planned or doze) replaces the
@@ -479,6 +477,7 @@ impl Engine {
                 });
                 setpoint_w = w;
                 reason = r;
+                active_plan = Some(plan.clone());
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
                 plan_cache = None;
@@ -535,6 +534,25 @@ impl Engine {
             } else {
                 (setpoint_w, reason)
             };
+            // Extended smart sleep: also allow sleeping on idle mode, scheduled
+            // idle overrides, min-SoC halted discharge, and reached-target
+            // charge slots (never mid-slot during an active discharge while
+            // above the SoC floor). Respects smart pre-wake before active slots.
+            if self.sleep.is_some()
+                && cfg.sleep.enabled
+                && !want_sleep
+                && !recharging
+                && !boosting
+                && !reserving
+                && should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w)
+            {
+                want_sleep = true;
+                sleep_why = if st.battery.soc_percent <= discharge_floor(&cfg) {
+                    "min SoC reached, inverters off".to_string()
+                } else {
+                    "idle slot, inverters off".to_string()
+                };
+            }
             // Both kinds of forced charge need the inverters, so they beat sleep.
             let mut want_sleep = want_sleep && !recharging && !boosting && !reserving;
             // Daylight gate: the single PV-vs-overhead thermostat for the
@@ -579,25 +597,131 @@ impl Engine {
             } else {
                 (setpoint_w, reason)
             };
-            // Last word on the setpoint: the main fuses. Only ever lowers
-            // charging; non-charging setpoints pass through unchanged.
-            let wanted_w = setpoint_w;
-            let (setpoint_w, mut fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
-            fuse.planning_charge_w = charge_room.planning_w();
-            let reason = if setpoint_w < wanted_w {
-                format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
+            // Resolved inverter-port -> meter-phase mapping (re-keyed onto live
+            // bus attach order so a late-reattached port always maps right).
+            let inv_phases = self.act.resolve_phase_map(&self.src.inverter_phases());
+
+            // Asymmetric per-phase fuse balancing + 1.20x melting-fuse hard
+            // spike cutoff (preferred whenever fuse_limit_a > 0 or fuse_guard
+            // is enabled with a meter; falls back to upstream FuseGuard if off).
+            let mut per_phase_target: Option<[i32; 3]> = None;
+            let mut emergency_spike = false;
+            let pending_meter_w: [i32; 3];
+            let (fuse_active, fuse_target_a, fuse_hard_spike_a) = if cfg.fuse_limit_a > 0.0 {
+                (
+                    true,
+                    (cfg.fuse_limit_a - cfg.fuse_margin_a.max(0.0)).max(1.0),
+                    cfg.fuse_limit_a * 1.20,
+                )
+            } else if cfg.fuse_guard.enabled {
+                (
+                    true,
+                    cfg.fuse_guard.limit_a().max(1.0),
+                    f64::from(cfg.fuse_guard.main_fuse_a) * 1.20,
+                )
             } else {
-                reason
+                (false, 0.0, 0.0)
             };
+            let wanted_w = setpoint_w;
+            let (setpoint_w, reason, mut fuse) = if !want_sleep && setpoint_w > 0 && fuse_active {
+                let (_, mut meter_w, note) = balance_charge_per_phase(
+                    fuse_target_a,
+                    fuse_hard_spike_a,
+                    inv_phases,
+                    &st,
+                    now,
+                    setpoint_w,
+                    prev_meter_w,
+                );
+                let meter_ok = st.meter.available
+                    && now.saturating_sub(st.meter.updated_at) <= 30
+                    && st.meter.voltage_v.iter().all(|v| *v >= 150.0);
+                if note == Some("fuse: hard spike >120% -> 0 W") {
+                    spike_hold_until = now.saturating_add(6);
+                    prev_meter_w = [0, 0, 0];
+                    pending_meter_w = [0, 0, 0];
+                    per_phase_target = Some([0, 0, 0]);
+                    emergency_spike = true;
+                    let fs = crate::telemetry::FuseStatus {
+                        enabled: true,
+                        limit_a: fuse_target_a,
+                        meter_ok,
+                        phase_a: st.meter.current_a,
+                        limiting: true,
+                        planning_charge_w: charge_room.planning_w(),
+                    };
+                    (0, format!("{reason}; fuse: hard spike >120% -> 0 W"), fs)
+                } else if now < spike_hold_until {
+                    prev_meter_w = [0, 0, 0];
+                    pending_meter_w = [0, 0, 0];
+                    per_phase_target = Some([0, 0, 0]);
+                    let fs = crate::telemetry::FuseStatus {
+                        enabled: true,
+                        limit_a: fuse_target_a,
+                        meter_ok,
+                        phase_a: st.meter.current_a,
+                        limiting: true,
+                        planning_charge_w: charge_room.planning_w(),
+                    };
+                    (0, format!("{reason}; fuse: post-spike hold 0 W"), fs)
+                } else {
+                    const MAX_UP_STEP_W: i32 = 600;
+                    for p in 0..3 {
+                        let cap_up = prev_meter_w[p].max(0).saturating_add(MAX_UP_STEP_W);
+                        if meter_w[p] > cap_up {
+                            meter_w[p] = cap_up;
+                        }
+                    }
+                    let inv_w: [i32; 3] =
+                        std::array::from_fn(|port| meter_w[(inv_phases[port] as usize).min(2)]);
+                    let total_w: i32 = inv_w.iter().sum();
+                    pending_meter_w = meter_w;
+                    per_phase_target = Some(inv_w);
+                    let r = match note {
+                        Some(n) => format!("{reason}; {n}"),
+                        None => reason,
+                    };
+                    let fs = crate::telemetry::FuseStatus {
+                        enabled: true,
+                        limit_a: fuse_target_a,
+                        meter_ok,
+                        phase_a: st.meter.current_a,
+                        limiting: total_w < wanted_w,
+                        planning_charge_w: charge_room.planning_w(),
+                    };
+                    (total_w, r, fs)
+                }
+            } else {
+                prev_meter_w = [0, 0, 0];
+                pending_meter_w = [0, 0, 0];
+                let (w, mut f) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+                f.planning_charge_w = charge_room.planning_w();
+                if cfg.fuse_limit_a > 0.0 {
+                    f.enabled = true;
+                    f.limit_a = fuse_target_a;
+                }
+                let r = if w < wanted_w {
+                    format!("fuse guard: {wanted_w} W held to {w} W; {reason}")
+                } else {
+                    reason
+                };
+                (w, r, f)
+            };
+            let _ = &mut fuse;
             // Hard limits, after everything that can ask for power.
             let (setpoint_w, reason) = match limits {
                 Some(limits) => {
                     let soc = crate::hardlimits::usable_soc(&st, now);
                     match limits.gate(setpoint_w, soc) {
-                        (w, Some(why)) => (
-                            w,
-                            format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
-                        ),
+                        (w, Some(why)) => {
+                            if w == 0 {
+                                per_phase_target = per_phase_target.map(|_| [0, 0, 0]);
+                            }
+                            (
+                                w,
+                                format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
+                            )
+                        }
                         (w, None) => (w, reason),
                     }
                 }
@@ -607,14 +731,127 @@ impl Engine {
                 sc.set_desired(want_sleep, &reason);
             }
             let cs = self.act.status();
+            // Closed-loop 2 s damped discharge load-following with anti-windup,
+            // CAN-lag-proof ceiling, 1 s post-write freshness, and asymmetric
+            // per-phase allocation across the 3 inverters.
+            let verified_prev = if let Some(sent_pp) = last_sent_phases {
+                cs.confirmed_per_phase == Some(sent_pp)
+            } else {
+                match last_sent {
+                    Some(sent) => cs.confirmed_w == Some(sent),
+                    None => true,
+                }
+            };
+            let mut active_discharge_follow = false;
+            let setpoint_w = if !want_sleep
+                && !recharging
+                && !boosting
+                && !reserving
+                && !cfg.optimizer.sell_from_battery
+                && st.meter.available
+                && now.saturating_sub(st.meter.updated_at) <= 15
+                && is_active_discharge_slot(&cfg, &st, now as i64, active_plan.as_ref())
+            {
+                active_discharge_follow = true;
+                let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
+                let raw_grid = if ticks_since_send <= 1 {
+                    st.meter.net_w
+                } else if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                    st.meter.net_w_avg
+                } else {
+                    st.grid.net_w
+                };
+                let ev_exclude_w = if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                    st.vehicle_w
+                } else {
+                    0.0
+                };
+                let slot_off = if balance.aim {
+                    balance.offset_w as f64
+                } else {
+                    0.0
+                };
+                let grid_signal = raw_grid - ev_exclude_w - slot_off;
+                let fast_step = grid_signal > 300.0 || grid_signal < -120.0;
+                let hold_settle = if fast_step {
+                    ticks_since_send < 1
+                } else {
+                    ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3)
+                };
+                if hold_settle {
+                    if last_sent_phases.is_some() {
+                        per_phase_target = last_sent_phases;
+                    }
+                    last_sent.unwrap_or(0)
+                } else {
+                    let dis_cap = match limits {
+                        Some(l) => cfg.discharge_limit().min(l.current().max_power_w),
+                        None => cfg.discharge_limit(),
+                    };
+                    let sp_w = discharge_follow_guarded(
+                        base_sp,
+                        grid_signal,
+                        st.battery.power_w,
+                        dis_cap,
+                    );
+                    if sp_w < 0 {
+                        let has_phase_avg = ticks_since_send >= 2
+                            && (st.meter.power_w_avg_ready
+                                || st.meter.power_w_avg.iter().any(|&v| v != 0.0));
+                        let mut phase_grid_w = if has_phase_avg {
+                            st.meter.power_w_avg
+                        } else {
+                            [
+                                st.meter.power_w[0] as f64,
+                                st.meter.power_w[1] as f64,
+                                st.meter.power_w[2] as f64,
+                            ]
+                        };
+                        if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                            let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
+                            for p in 0..3 {
+                                let ev_p = if has_ev_phases {
+                                    (st.ev.voltage_v[p] * st.ev.current_a[p]).max(0.0)
+                                } else {
+                                    st.vehicle_w / 3.0
+                                };
+                                phase_grid_w[p] -= ev_p;
+                            }
+                        }
+                        let prev_inv_sp = if st.battery.power_w > -50.0 {
+                            [0, 0, 0]
+                        } else {
+                            cs.confirmed_per_phase.unwrap_or([0, 0, 0])
+                        };
+                        let inv_w = allocate_per_phase_discharge(
+                            sp_w,
+                            phase_grid_w,
+                            prev_inv_sp,
+                            inv_phases,
+                            crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
+                        );
+                        per_phase_target = Some(inv_w);
+                    } else {
+                        per_phase_target = Some([0, 0, 0]);
+                    }
+                    sp_w
+                }
+            } else {
+                setpoint_w
+            };
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             // Anything that replaced the followed setpoint (forced charge,
             // sleep, fuse or hard limit) ends the zero aim for this tick.
-            if recharging || boosting || reserving || want_sleep || setpoint_w != followed_w {
+            if recharging
+                || boosting
+                || reserving
+                || want_sleep
+                || (!active_discharge_follow && setpoint_w != followed_w)
+            {
                 balance = Balance::default();
             }
             self.telem.update(|s| {
-                s.policy.zero_aim = balance.aim;
+                s.policy.zero_aim = balance.aim || active_discharge_follow;
                 s.policy.slot_balance_w = balance.offset_w;
                 s.policy.mode = cfg.mode.clone();
                 s.policy.planner = cfg.optimizer.planner.clone();
@@ -634,23 +871,17 @@ impl Engine {
                 && cfg.override_slots.is_empty()
                 && cfg.override_default == 0x80
             {
-                last_sent = None; // hands off; next non-auto tick writes fresh
+                last_sent = None;
+                last_sent_phases = None;
                 continue;
             }
             if want_sleep {
-                // No setpoint writes against powered-down inverters; the
-                // cleared last_sent makes the first awake tick re-send.
-                // Sleep is a decision too: beat the dead-man, or it zeroes
-                // the setpoint latched before the sleep against inverters
-                // that are off (a failing write every 2 s, all night).
                 self.act.poke();
                 last_sent = None;
+                last_sent_phases = None;
                 continue;
             }
             let reg = setpoint_w;
-            // Protection derating: temperature/cell-voltage/SOC limits are
-            // applied to every setpoint that would actually be written.
-            // Sleep and auto write nothing and skip this block.
             let verdict = crate::derate::apply(
                 &cfg.derate,
                 reg,
@@ -663,6 +894,19 @@ impl Engine {
             );
             let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
             let applied = verdict.watts;
+            if verdict.clamped {
+                if let Some(ref mut inv_w) = per_phase_target {
+                    let sum: i32 = inv_w.iter().sum();
+                    if applied == 0 || sum == 0 {
+                        *inv_w = [0, 0, 0];
+                    } else {
+                        let scale = applied as f64 / sum as f64;
+                        for w in inv_w.iter_mut() {
+                            *w = (*w as f64 * scale).round() as i32;
+                        }
+                    }
+                }
+            }
             self.telem.update(|s| {
                 s.derate.enabled = cfg.derate.enabled;
                 s.derate.level = verdict.level_percent();
@@ -689,54 +933,120 @@ impl Engine {
                 );
             }
             let reg = applied;
-            // The decision itself is the liveness signal: a steady setpoint
-            // sends no writes, but the caller is alive and the dead-man
-            // must not zero it (keepalive_secs can exceed deadman_secs).
             self.act.poke();
-            // Send on change; refresh every keepalive_secs as a keepalive;
-            // and retry every ~10 s while writes are enabled but the last
-            // attempt has not been verified (rate-limited, bus reconnect,
-            // or externally changed hardware).
-            let verified = cs.confirmed_w == Some(reg);
-            let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
-            let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
-            // How the total is shared over the phases; None = equal thirds.
-            // The map is configured in hardware.inverter_ports order; re-key
-            // it onto the bus's attach order first — a port re-attached by
-            // the re-probe lands last, and an unre-keyed map would drive the
-            // phases apart until a restart.
-            let mut split_cfg = cfg.phase_balance;
-            split_cfg.inverter_phases = self
-                .act
-                .resolve_phase_map(&cfg.phase_balance.inverter_phases);
-            let split = phases.step(&split_cfg, &st.meter, reg, now);
-            let split_moved = match (split, last_split) {
-                (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
-                (None, None) => false,
-                _ => true,
+            let verified = if let Some(sent_pp) = last_sent_phases {
+                cs.confirmed_per_phase == Some(sent_pp)
+            } else {
+                match last_sent {
+                    Some(sent) => cs.confirmed_w == Some(sent),
+                    None => cs.confirmed_w == Some(reg),
+                }
             };
-            self.telem.update(|s| {
-                s.policy.phase_setpoints_w = match split {
-                    Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
-                    None => Vec::new(),
-                };
-            });
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved
-            {
-                last_sent = Some(reg);
-                last_split = split;
+            let retry_ticks = if reg == 0 { 1 } else { 5 };
+            let retry = control.writes_enabled && !verified && ticks_since_send >= retry_ticks;
+            let keepalive_ticks = (control.keepalive_secs / 2).max(1) as u32;
+
+            if emergency_spike {
+                last_sent = Some(0);
+                last_sent_phases = Some([0, 0, 0]);
+                prev_meter_w = [0, 0, 0];
                 ticks_since_send = 0;
-                match split {
-                    Some(offsets) => {
-                        self.act.apply_split(reg, offsets, &reason);
-                        // Only a changed share needs time to show at the
-                        // meter: a new total moves all phases alike, which
-                        // the balancer does not look at.
-                        if split_moved {
-                            phases.wrote(now);
+                self.telem.update(|s| s.policy.phase_setpoints_w = vec![0, 0, 0]);
+                self.act.apply_safety(0, &reason);
+                continue;
+            }
+
+            if let Some(inv_w) = per_phase_target {
+                let mut meter_phase_sp = [0i32; 3];
+                for port in 0..3 {
+                    meter_phase_sp[(inv_phases[port] as usize).min(2)] = inv_w[port];
+                }
+                self.telem
+                    .update(|s| s.policy.phase_setpoints_w = meter_phase_sp.to_vec());
+                if active_discharge_follow {
+                    // Two-stage write deadband: 20 W / 40 W for first 16 s (8
+                    // ticks) to prevent transient chatter, then 8 W / 15 W in
+                    // quiet steady state so slow drift trims cleanly to ±5 W.
+                    let (total_db, phase_db) = if ticks_since_send >= 8 {
+                        (8, 15)
+                    } else {
+                        (20, 40)
+                    };
+                    let changed = match last_sent_phases {
+                        None => true,
+                        Some(prev) => {
+                            (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                                || (inv_w != [0, 0, 0] && prev == [0, 0, 0])
+                                || (reg - last_sent.unwrap_or(0)).abs() >= total_db
+                                || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= phase_db)
+                        }
+                    };
+                    if changed || ticks_since_send >= keepalive_ticks || retry {
+                        last_sent = Some(reg);
+                        last_sent_phases = Some(inv_w);
+                        ticks_since_send = 0;
+                        self.act.apply_per_phase(inv_w, &reason);
+                    }
+                } else {
+                    let (urgent_drop, minor_change) = match last_sent_phases {
+                        None => (true, false),
+                        Some(prev) => {
+                            let urgent = (inv_w == [0, 0, 0] && prev != [0, 0, 0])
+                                || (0..3).any(|i| prev[i] - inv_w[i] >= 150);
+                            let minor = (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 50);
+                            (urgent, minor)
+                        }
+                    };
+                    let ready_for_minor = minor_change && ticks_since_send >= 4;
+                    if urgent_drop
+                        || ready_for_minor
+                        || ticks_since_send >= keepalive_ticks
+                        || retry
+                    {
+                        last_sent = Some(reg);
+                        last_sent_phases = Some(inv_w);
+                        prev_meter_w = pending_meter_w;
+                        ticks_since_send = 0;
+                        if inv_w == [0, 0, 0] && urgent_drop {
+                            self.act.apply_safety(0, &reason);
+                        } else {
+                            self.act.apply_per_phase(inv_w, &reason);
                         }
                     }
-                    None => self.act.apply(reg, &reason),
+                }
+            } else {
+                let mut split_cfg = cfg.phase_balance;
+                split_cfg.inverter_phases = inv_phases;
+                let split = phases.step(&split_cfg, &st.meter, reg, now);
+                let split_moved = match (split, last_split) {
+                    (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
+                    (None, None) => false,
+                    _ => true,
+                };
+                self.telem.update(|s| {
+                    s.policy.phase_setpoints_w = match split {
+                        Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
+                        None => Vec::new(),
+                    };
+                });
+                if last_sent != Some(reg)
+                    || ticks_since_send >= keepalive_ticks
+                    || retry
+                    || split_moved
+                {
+                    last_sent = Some(reg);
+                    last_sent_phases = None;
+                    last_split = split;
+                    ticks_since_send = 0;
+                    match split {
+                        Some(offsets) => {
+                            self.act.apply_split(reg, offsets, &reason);
+                            if split_moved {
+                                phases.wrote(now);
+                            }
+                        }
+                        None => self.act.apply(reg, &reason),
+                    }
                 }
             }
         }
@@ -922,6 +1232,368 @@ fn override_setpoint(
 /// setpoint is therefore raised to +bleed (measured EMA, config override,
 /// or a conservative 200 W while unmeasured). Called for every mode
 /// except "auto" (hands off); the watchdog wins before this is reached.
+/// Asymmetric per-phase battery charge balancer against `target_a` (continuous
+/// limit) and `hard_spike_a` (`1.20x` melting-fuse hard spike cutoff).
+/// `inv_phases[port]` is the meter phase (`0=L1, 1=L2, 2=L3`) fed by `port`.
+/// Returns `(inverter_port_w, meter_phase_w, optional_note)`.
+fn balance_charge_per_phase(
+    target_a: f64,
+    hard_spike_a: f64,
+    inv_phases: [u8; 3],
+    st: &crate::telemetry::State,
+    now: u64,
+    desired_total_w: i32,
+    prev_meter_w: [i32; 3],
+) -> ([i32; 3], [i32; 3], Option<&'static str>) {
+    const MAX_INV_W: i32 = 3600;
+    if desired_total_w <= 0 || target_a <= 0.0 {
+        let per = (desired_total_w / 3).clamp(-MAX_INV_W, MAX_INV_W);
+        return ([per, per, per], [per, per, per], None);
+    }
+
+    let age = now.saturating_sub(st.meter.updated_at);
+    if !st.meter.available || age > 30 {
+        return ([0, 0, 0], [0, 0, 0], Some("fuse: meter stale >30s -> 0 W"));
+    }
+    if age > 15 {
+        let prev_sum = prev_meter_w.iter().sum::<i32>().max(0);
+        let cap = if prev_sum > 0 {
+            prev_sum / 2
+        } else {
+            desired_total_w / 2
+        };
+        let per = (cap / 3).clamp(0, MAX_INV_W);
+        return ([per, per, per], [per, per, per], Some("fuse: meter stale >15s -> 50%"));
+    }
+
+    let mut voltages = [230.0f64; 3];
+    let mut house_a = [0.0f64; 3];
+    let ev_reserved_a = if st.ev.enabled
+        && (st.ev.session == "charging" || st.ev.session == "starting")
+        && st.ev.target_current_a >= crate::ev::MIN_CURRENT_A
+    {
+        st.ev.target_current_a as f64
+    } else {
+        0.0
+    };
+    let prev_sum = prev_meter_w.iter().map(|&w| w.max(0)).sum::<i32>() as f64;
+    // Ramp-lag protection: never subtract assumed `prev_meter_w` that is not
+    // yet flowing in live `st.battery.power_w`.
+    let bat_scale = if prev_sum > 0.0
+        && st.battery.modules > 0
+        && st.updated_at > 0
+        && now.saturating_sub(st.updated_at) <= 15
+    {
+        (st.battery.power_w.max(0.0) / prev_sum).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
+    for p in 0..3 {
+        let v = if st.meter.voltage_v[p] > 180.0 {
+            st.meter.voltage_v[p]
+        } else {
+            230.0
+        };
+        voltages[p] = v;
+        let grid_a = if st.meter.power_w[p] >= 0 {
+            st.meter.current_a[p].max(st.meter.power_w[p] as f64 / v)
+        } else {
+            st.meter.power_w[p] as f64 / v
+        };
+        if hard_spike_a > 0.0 && grid_a > hard_spike_a {
+            return ([0, 0, 0], [0, 0, 0], Some("fuse: hard spike >120% -> 0 W"));
+        }
+        let bat_a = (prev_meter_w[p].max(0) as f64 * bat_scale) / v;
+        let ev_actual_a = if has_ev_phases {
+            st.ev.current_a[p].max(0.0)
+        } else if st.ev.charging_w > 50.0 {
+            st.ev.charging_w / (3.0 * v)
+        } else {
+            0.0
+        };
+        let extra_ev_a = (ev_reserved_a - ev_actual_a).max(0.0);
+        house_a[p] = grid_a - bat_a + extra_ev_a;
+    }
+
+    let mut headroom_w = [0i32; 3];
+    for p in 0..3 {
+        let avail_a = (target_a - house_a[p]).max(0.0);
+        headroom_w[p] = (avail_a * voltages[p]).floor().clamp(0.0, MAX_INV_W as f64) as i32;
+    }
+
+    // Water-filling across phases with spare headroom.
+    let mut meter_w = [0i32; 3];
+    let mut remaining = desired_total_w.min(headroom_w.iter().sum());
+    for _ in 0..4 {
+        if remaining <= 0 {
+            break;
+        }
+        let open: Vec<usize> = (0..3).filter(|&p| meter_w[p] < headroom_w[p]).collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = (remaining / open.len() as i32).max(1);
+        let mut moved = 0i32;
+        for &p in &open {
+            if remaining <= 0 {
+                break;
+            }
+            let add = share.min(headroom_w[p] - meter_w[p]).min(remaining);
+            meter_w[p] += add;
+            remaining -= add;
+            moved += add;
+        }
+        if moved == 0 {
+            break;
+        }
+    }
+
+    let inv_w: [i32; 3] = std::array::from_fn(|port| meter_w[(inv_phases[port] as usize).min(2)]);
+    let throttled =
+        meter_w.iter().sum::<i32>() < desired_total_w || meter_w.iter().any(|&w| w != meter_w[0]);
+    let note = if throttled {
+        Some("fuse: per-phase balanced")
+    } else {
+        None
+    };
+    (inv_w, meter_w, note)
+}
+
+/// Closed-loop adaptive damped discharge controller driven directly by the fast
+/// 1 s B-sensor `grid_w` (+ = importing, - = exporting) and confirmed setpoint
+/// `prev_sp` (<= 0 while discharging).
+fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
+    let limit = limit_w.max(0);
+    if limit == 0 {
+        return 0;
+    }
+    if prev_sp >= 0 {
+        if grid_w <= 7.0 {
+            return 0;
+        }
+        -((grid_w * 0.88).round() as i32).min(limit)
+    } else {
+        if grid_w.abs() <= 7.0 {
+            return prev_sp.clamp(-limit, 0);
+        }
+        let alpha = if grid_w.abs() > 400.0 || grid_w < -120.0 {
+            0.90
+        } else if grid_w < -7.0 {
+            0.85
+        } else {
+            0.75
+        };
+        let delta = (grid_w * alpha).round() as i32;
+        (prev_sp - delta).clamp(-limit, 0)
+    }
+}
+
+/// Anti-windup wrapper around `discharge_follow_target`:
+/// 1. Holds cold-start 88% setpoint during post-sleep inverter grid-sync warm-up
+///    (`prev_sp < -150 && battery_w > -50.0`) so `0x0FD8` never winds up to -10 kW.
+/// 2. Caps magnitude at `max(grid_w + |battery_w| + 300 W, |effective_prev|)` so
+///    slow CAN `battery_w` (~5 s lag) never chops a freshly confirmed step while
+///    still preventing runaway windup.
+fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: i32) -> i32 {
+    let effective_prev = if prev_sp < -150 && battery_w > -50.0 {
+        0
+    } else {
+        prev_sp
+    };
+    let raw_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
+    let demand_cap = raw_cap.max((-effective_prev).max(0));
+    let eff_limit = limit_w.max(0).min(demand_cap);
+    discharge_follow_target(effective_prev, grid_w, eff_limit)
+}
+
+/// Distribute a 3-phase net discharge budget `total_sp_w` (`<= 0`) asymmetrically
+/// across the 3 inverters `[inv0, inv1, inv2]`.
+/// `inv_phases[port]` is the meter phase (`0=L1, 1=L2, 2=L3`) fed by `port`.
+fn allocate_per_phase_discharge(
+    total_sp_w: i32,
+    phase_grid_w: [f64; 3],
+    prev_inv_sp: [i32; 3],
+    inv_phases: [u8; 3],
+    per_phase_cap_w: i32,
+) -> [i32; 3] {
+    let cap_i = per_phase_cap_w.max(0);
+    if total_sp_w >= 0 || cap_i == 0 {
+        return [0, 0, 0];
+    }
+    let target_total = (-total_sp_w).min(cap_i * 3);
+    let total_need = target_total as f64;
+    let cap = cap_i as f64;
+
+    let mut prev_grid_sp = [0i32; 3];
+    for port in 0..3 {
+        prev_grid_sp[(inv_phases[port] as usize).min(2)] = prev_inv_sp[port];
+    }
+    let mut est_demand = [0.0f64; 3];
+    for p in 0..3 {
+        let prev_supply = (-prev_grid_sp[p]).max(0) as f64;
+        est_demand[p] = (phase_grid_w[p] + prev_supply).max(0.0);
+    }
+
+    let sum_dem: f64 = est_demand.iter().sum();
+    let mut alloc = [0.0f64; 3];
+    if sum_dem > 1.0 {
+        for p in 0..3 {
+            alloc[p] = (total_need * (est_demand[p] / sum_dem)).min(cap);
+        }
+    } else {
+        let each = (total_need / 3.0).min(cap);
+        alloc = [each, each, each];
+    }
+
+    for _ in 0..2 {
+        let rem = total_need - alloc.iter().sum::<f64>();
+        if rem <= 0.5 {
+            break;
+        }
+        let headroom: [f64; 3] = std::array::from_fn(|p| (cap - alloc[p]).max(0.0));
+        let open = headroom.iter().filter(|&&h| h > 0.5).count();
+        if open == 0 {
+            break;
+        }
+        let share = rem / open as f64;
+        for p in 0..3 {
+            if headroom[p] > 0.5 {
+                alloc[p] += share.min(headroom[p]);
+            }
+        }
+    }
+
+    let mut grid_w = [0i32; 3];
+    for p in 0..3 {
+        grid_w[p] = (alloc[p].round() as i32).clamp(0, cap_i);
+    }
+    let mut diff = target_total - grid_w.iter().sum::<i32>();
+    while diff != 0 {
+        let mut moved = false;
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|&a, &b| grid_w[b].cmp(&grid_w[a]));
+        for p in order {
+            if diff > 0 && grid_w[p] < cap_i {
+                grid_w[p] += 1;
+                diff -= 1;
+                moved = true;
+                break;
+            } else if diff < 0 && grid_w[p] > 0 {
+                grid_w[p] -= 1;
+                diff += 1;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    std::array::from_fn(|port| -grid_w[(inv_phases[port] as usize).min(2)])
+}
+
+/// True when the current slot is an active discharge slot whose SoC is still
+/// above both the reserve floor and any slot-specific target SoC.
+fn is_active_discharge_slot(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now_i: i64,
+    plan: Option<&crate::optimizer::Plan>,
+) -> bool {
+    use crate::optimizer::Intent;
+    let soc = st.battery.soc_percent;
+    let floor = discharge_floor(cfg);
+    if let Some(slot) = schedule_slot(cfg, now_i) {
+        if slot >= 129 {
+            let target = (256 - slot as u32) as f64;
+            return soc > target && soc > floor;
+        }
+        return false;
+    }
+    if cfg.mode == "discharge" {
+        return soc > floor;
+    }
+    if cfg.mode == "optimize" {
+        if let Some(p) = plan {
+            let cur_intent = p
+                .slots
+                .iter()
+                .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                .map(|s| s.intent)
+                .unwrap_or(p.now_intent);
+            return cur_intent == Intent::Discharge && soc > floor;
+        }
+    }
+    false
+}
+
+/// Extended smart sleep check: allows sleeping on idle mode, scheduled idle
+/// overrides, min-SoC halted discharge, and reached-target charge slots while
+/// never sleeping mid-slot during an active discharge or within `prewake_secs`
+/// of an actually active next slot.
+fn should_sleep_idle(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now_i: i64,
+    plan: Option<&crate::optimizer::Plan>,
+    setpoint_w: i32,
+) -> bool {
+    use crate::optimizer::Intent;
+    if !cfg.sleep.enabled || cfg.mode == "auto" || setpoint_w != 0 {
+        return false;
+    }
+    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+    if !have_battery {
+        return false;
+    }
+    if schedule_slot(cfg, now_i) == Some(101) || is_active_discharge_slot(cfg, st, now_i, plan) {
+        return false;
+    }
+    let slot_end = now_i - now_i.rem_euclid(900) + 900;
+    let mut prewake = false;
+    if slot_end - now_i <= cfg.sleep.prewake_secs as i64 {
+        if let Some(s) = schedule_slot(cfg, slot_end) {
+            prewake = match s {
+                0x00 | 0x80 | 102..=127 => false,
+                1..=100 => st.battery.soc_percent < s as f64,
+                101 => st.battery.soc_percent > discharge_floor(cfg),
+                _ => {
+                    let target = (256 - s as u32) as f64;
+                    st.battery.soc_percent > target
+                        && st.battery.soc_percent > discharge_floor(cfg)
+                }
+            };
+        } else if cfg.mode == "optimize" {
+            if let Some(p) = plan {
+                prewake = p
+                    .slots
+                    .iter()
+                    .find(|s| s.start >= slot_end)
+                    .map(|n| match n.intent {
+                        Intent::Charge => {
+                            let max_soc = if cfg.optimizer.max_soc_percent > 0.0 {
+                                cfg.optimizer.max_soc_percent
+                            } else {
+                                100.0
+                            };
+                            st.battery.soc_percent < max_soc
+                        }
+                        Intent::Hold => true,
+                        Intent::SelfUse => n.power_w > 0.0,
+                        Intent::Discharge => st.battery.soc_percent > discharge_floor(cfg),
+                        Intent::Sleep | Intent::Idle => false,
+                    })
+                    .unwrap_or(false);
+            }
+        } else if cfg.mode == "charge" {
+            prewake = st.battery.soc_percent < cfg.override_high as f64;
+        }
+    }
+    !prewake
+}
+
 fn defend_absolute_min(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
@@ -1033,9 +1705,14 @@ fn plain_summary(
             format!("{} W", w.abs())
         }
     };
+    let cur = if st.prices.currency.is_empty() {
+        "EUR"
+    } else {
+        st.prices.currency.as_str()
+    };
     let price_note = |p: f64| {
         if p > 0.0 {
-            format!(" ({p:.2} EUR/kWh)")
+            format!(" ({p:.2} {cur}/kWh)")
         } else {
             String::new()
         }
@@ -3873,5 +4550,74 @@ Connection: close
             rec.load_now_w, 2400.0,
             "20 % load margin on the plugin's load_now_w"
         );
+    }
+
+    #[test]
+    fn discharge_follow_anti_windup_and_can_lag_cap() {
+        // Post-sleep warm-up: prev_sp=-1500, battery_w=0 -> holds cold-start 88%
+        // instead of winding up toward -10 kW.
+        let sp = discharge_follow_guarded(-1500, 1600.0, 0.0, 10_800);
+        assert_eq!(sp, -1408, "expected 88% cold-start hold, got {sp}");
+
+        // CAN-lag-proof ceiling: fresh step to -2000 while CAN still reports -800 W
+        // and grid already settled to +50 W must NOT chop setpoint back to -1150 W.
+        let sp2 = discharge_follow_guarded(-2000, 50.0, -800.0, 10_800);
+        assert!(sp2 <= -2000, "must not chop confirmed setpoint: {sp2}");
+
+        // Steady-state inner deadband ±7 W holds steady; +15 W trims gently.
+        assert_eq!(discharge_follow_target(-1500, 5.0, 10_800), -1500);
+        assert_eq!(discharge_follow_target(-1500, 15.0, 10_800), -1511);
+    }
+
+    #[test]
+    fn allocate_per_phase_discharge_honours_inv_phases_and_spillover() {
+        // Skewed load [90, 159, 1154] W with non-trivial port->phase map [2, 0, 1]
+        // (port 0 feeds L3, port 1 feeds L1, port 2 feeds L2).
+        let inv = allocate_per_phase_discharge(
+            -1403,
+            [90.0, 159.0, 1154.0],
+            [0, 0, 0],
+            [2, 0, 1],
+            3600,
+        );
+        assert_eq!(inv, [-1154, -90, -159]);
+        assert_eq!(inv.iter().sum::<i32>(), -1403);
+
+        // Single heavy phase > 3600 W spills over onto remaining phases.
+        let sp = allocate_per_phase_discharge(
+            -4500,
+            [200.0, 200.0, 4100.0],
+            [0, 0, 0],
+            [0, 1, 2],
+            3600,
+        );
+        assert_eq!(sp[2], -3600);
+        assert_eq!(sp.iter().sum::<i32>(), -4500);
+    }
+
+    #[test]
+    fn balance_charge_per_phase_water_fills_and_cuts_hard_spike() {
+        let mut st = State::default();
+        st.meter.available = true;
+        st.meter.updated_at = 1000;
+        st.meter.voltage_v = [230.0; 3];
+        // L3 heavily loaded at 15 A; L1/L2 lightly loaded at 2 A.
+        st.meter.current_a = [2.0, 2.0, 15.0];
+        st.meter.power_w = [460, 460, 3450];
+        let (inv_w, meter_w, note) =
+            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1001, 10_800, [0, 0, 0]);
+        assert_eq!(inv_w, meter_w);
+        assert_eq!(inv_w[0], 3600);
+        assert_eq!(inv_w[1], 3600);
+        assert!(inv_w[2] > 900 && inv_w[2] <= 1035, "L3 headroom: {:?}", inv_w);
+        assert_eq!(note, Some("fuse: per-phase balanced"));
+
+        // Hard melting-fuse spike > 120% (> 24.6 A) cuts immediately to 0 W.
+        st.meter.current_a = [2.0, 2.0, 25.0];
+        st.meter.power_w = [460, 460, 5750];
+        let (inv_spike, _, note_spike) =
+            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1002, 10_800, [0, 0, 0]);
+        assert_eq!(inv_spike, [0, 0, 0]);
+        assert_eq!(note_spike, Some("fuse: hard spike >120% -> 0 W"));
     }
 }

@@ -500,6 +500,10 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     spread = Some((min, max));
                 }
                 crate::can::apply_bank(&mut s.battery, &fresh);
+                if !fresh.is_empty() {
+                    s.dirty_signals |= crate::telemetry::SIG_BAT;
+                    crate::telemetry::derive_load(s);
+                }
             });
             // Proactive current limiting: toggle the packs' own cap from the
             // measured bank current with hysteresis (protective, rate-limited,

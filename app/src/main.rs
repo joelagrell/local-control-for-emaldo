@@ -1485,13 +1485,18 @@ fn main() {
             solar::start(dump_dir.clone(), c.solar.clone(), 3600, telem.clone());
         }
         if c.hardware.meter_enabled {
+            let meter_tz = if c.prices.tz_auto {
+                timectl::USE_OS_LOCALTIME
+            } else {
+                c.prices.tz_offset_secs
+            };
             meter::start(
                 dump_dir.clone(),
                 c.hardware.meter_port.clone(),
                 c.hardware.meter_baud,
                 c.hardware.meter_slave,
                 c.hardware.meter_interval_secs,
-                c.prices.tz_offset_now(),
+                meter_tz,
                 telem.clone(),
             );
         }
@@ -1891,10 +1896,19 @@ fn main() {
     }
 
     if cfg0.hardware.meter_enabled {
+        let sample_s = cfg0.hardware.meter_interval_secs.clamp(1, 60);
+        let meter_tz = if cfg0.prices.tz_auto {
+            timectl::USE_OS_LOCALTIME
+        } else {
+            cfg0.prices.tz_offset_secs
+        };
         eprintln!(
-            "meter: {} @{} slave {} — reads every 5 s, counters saved every {}s (vendor app may own it)",
-            cfg0.hardware.meter_port, cfg0.hardware.meter_baud,
-            cfg0.hardware.meter_slave, cfg0.hardware.meter_interval_secs
+            "meter: {} @{} slave {} — reads every {}s, counters saved every {}s",
+            cfg0.hardware.meter_port,
+            cfg0.hardware.meter_baud,
+            cfg0.hardware.meter_slave,
+            sample_s,
+            sample_s.max(30),
         );
         meter::start(
             state_dir.clone(),
@@ -1902,7 +1916,7 @@ fn main() {
             cfg0.hardware.meter_baud,
             cfg0.hardware.meter_slave,
             cfg0.hardware.meter_interval_secs,
-            cfg0.prices.tz_offset_now(),
+            meter_tz,
             telem.clone(),
         );
     }

@@ -197,7 +197,6 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     if st.meter.available {
         p("grid/import_w", st.meter.import_w.into());
         p("grid/export_w", st.meter.export_w.into());
-        p("grid/net_w", st.meter.net_w.into());
         p("grid/import_today_kwh", st.meter.import_kwh.into());
         p("grid/export_today_kwh", st.meter.export_kwh.into());
         p("meter/day", st.meter.day.clone().into());
@@ -416,7 +415,7 @@ pub fn publish_discovery(
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": 10800, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
@@ -426,7 +425,7 @@ pub fn publish_discovery(
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": 10800, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
@@ -581,6 +580,12 @@ pub fn publish_discovery(
         serde_json::json!({
         "stat_t": format!("{base}/load/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
     );
+    let cur = if st.prices.currency.is_empty() {
+        "EUR"
+    } else {
+        st.prices.currency.as_str()
+    };
+    let cur_kwh = format!("{cur}/kWh");
     if st.prices.enabled || !st.prices.today.is_empty() {
         add(
             "sensor",
@@ -588,7 +593,7 @@ pub fn publish_discovery(
             "Price today (mean)",
             serde_json::json!({
             "stat_t": format!("{base}/prices/today_mean_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": cur_kwh, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:currency-eur"}),
         );
         add(
@@ -597,7 +602,7 @@ pub fn publish_discovery(
             "Price tomorrow (mean)",
             serde_json::json!({
             "stat_t": format!("{base}/prices/tomorrow_mean_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": cur_kwh, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:currency-eur"}),
         );
         add(
@@ -606,7 +611,7 @@ pub fn publish_discovery(
             "Spot price (current slot)",
             serde_json::json!({
             "stat_t": format!("{base}/prices/next_eur_kwh"),
-            "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
+            "unit_of_meas": cur_kwh, "dev_cla": "monetary", "stat_cla": "measurement",
             "icon": "mdi:flash"}),
         );
     }
@@ -631,7 +636,7 @@ pub fn publish_discovery(
             "plan_est_saving",
             "Optimizer est. saving",
             serde_json::json!({
-            "stat_t": format!("{base}/plan/est_saving_eur"), "unit_of_meas": "EUR",
+            "stat_t": format!("{base}/plan/est_saving_eur"), "unit_of_meas": cur,
             "dev_cla": "monetary", "stat_cla": "measurement", "icon": "mdi:cash-plus"}),
         );
     }

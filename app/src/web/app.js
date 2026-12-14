@@ -1355,11 +1355,24 @@ function renderDriverState(st) {
   refreshRate();
   refreshSavings();
   renderBoost(pol);
+  const te = st.today_energy || {};
+  const gIn = te.grid_import_kwh ?? (st.meter && st.meter.import_kwh) ?? 0;
+  const gOut = te.grid_export_kwh ?? (st.meter && st.meter.export_kwh) ?? 0;
+  const gDiff = gIn - gOut;
+  const bChg = te.bat_charge_kwh || 0;
+  const bDis = te.bat_discharge_kwh || 0;
+  const bDiff = bChg - bDis;
+  const pvToday = te.pv_kwh || 0;
+  const pvFc = st.solar && st.solar.kwp ? " (forecast " + (st.solar.today_kwh || 0).toFixed(1) + " kWh)" : "";
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
       ? fmtPrice(st.prices.next_slots[0].eur_kwh) : "–"],
-    ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
+    ["house", (te.house_kwh || 0).toFixed(2) + " kWh"],
+    ["EV charger", (te.ev_kwh || 0).toFixed(2) + " kWh"],
+    ["grid (in / out / diff)", gIn.toFixed(2) + " / " + gOut.toFixed(2) + " (" + (gDiff >= 0 ? "+" : "") + gDiff.toFixed(2) + ") kWh"],
+    ["battery (chg / dis / diff)", bChg.toFixed(2) + " / " + bDis.toFixed(2) + " (" + (bDiff >= 0 ? "+" : "") + bDiff.toFixed(2) + ") kWh"],
+    ["solar", pvToday.toFixed(2) + " kWh" + pvFc],
   ]);
   $("conn").innerHTML = kv([
     ["MCU", (st.mcu && st.mcu.present) ? "present" : "absent"],
@@ -1382,8 +1395,8 @@ function renderDriverState(st) {
   if (nEv) nEv.toggleAttribute("hidden", !evOn);
   if ($("v_ev")) $("v_ev").textContent = fiVal(veh, false);
   setArc("a_ev", evOn && Math.abs(veh) > 20);
-  // load counts the car too (see fuse_headroom_amps).
-  HERO_EV = { on: evOn, w: veh, inLoad: true };
+  // st.load.net_w is pure household load (EV subtracted in derive_load).
+  HERO_EV = { on: evOn, w: veh, inLoad: false };
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +

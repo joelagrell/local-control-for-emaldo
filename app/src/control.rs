@@ -120,6 +120,10 @@ pub struct WriteRequest {
     /// Per-phase split of a system-wide setpoint: the offset from the equal
     /// third for each inverter port, W (phasebal.rs). None = equal split.
     pub phase_offsets: Option<[i32; 3]>,
+    /// Exact per-port inverter wattage `[inv0, inv1, inv2]` (W), used by
+    /// asymmetric per-phase charge/discharge balancing without integer-division
+    /// rounding drift.
+    pub per_port_watts: Option<[i32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +249,9 @@ pub struct WorkerStatus {
     /// Last verified value per register (what the hardware confirmed).
     #[serde(skip)]
     pub verified: HashMap<u16, i32>,
+    /// Last verified per-port inverter wattage `[inv0, inv1, inv2]` (W).
+    #[serde(skip)]
+    pub verified_per_phase: Option<[i32; 3]>,
 }
 
 impl Controller {
@@ -356,6 +363,7 @@ impl Controller {
                 reason: "dead-man: setpoint callers silent".into(),
                 system_watts: true,
                 phase_offsets: None,
+                per_port_watts: None,
             });
         }
     }
@@ -369,6 +377,7 @@ impl Controller {
             reason: reason.into(),
             system_watts: false,
             phase_offsets: None,
+            per_port_watts: None,
         });
     }
 
@@ -385,6 +394,7 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
             phase_offsets: None,
+            per_port_watts: None,
         });
     }
 
@@ -406,6 +416,28 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
             phase_offsets: Some(offsets),
+            per_port_watts: None,
+        });
+    }
+
+    /// Enqueue an exact per-port inverter setpoint `[inv0, inv1, inv2]` (W).
+    pub fn request_per_phase(
+        &self,
+        register: u16,
+        inv_watts: [i32; 3],
+        source: &str,
+        reason: &str,
+    ) {
+        self.beat();
+        let total: i32 = inv_watts.iter().sum();
+        let _ = self.tx.send(WriteRequest {
+            register,
+            value: total,
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
+            phase_offsets: None,
+            per_port_watts: Some(inv_watts),
         });
     }
 
@@ -469,6 +501,7 @@ impl Controller {
             },
             system_watts: true,
             phase_offsets: None,
+            per_port_watts: None,
         });
         v
     }
@@ -480,8 +513,31 @@ impl Controller {
     }
 
     fn worker(&self, rx: Receiver<WriteRequest>) {
-        for req in rx {
-            let rec = self.process(&req);
+        let mut pending: Option<WriteRequest> = None;
+        loop {
+            let mut req = match pending.take() {
+                Some(r) => r,
+                None => match rx.recv() {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
+            };
+            // Coalesce queued `"policy"` writes to the same register so a slow
+            // Modbus transaction never causes a burst of stale rate-limited
+            // writes. Never drop safety/deadman/api/mqtt/rollback requests.
+            while req.source == "policy" {
+                match rx.try_recv() {
+                    Ok(next) if next.source == "policy" && next.register == req.register => {
+                        req = next;
+                    }
+                    Ok(other) => {
+                        pending = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let (rec, verified_pp) = self.process(&req);
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
             st.last_result = format!(
@@ -492,7 +548,17 @@ impl Controller {
             st.write_count += 1;
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
-                st.verified.insert(req.register, req.value);
+                st.verified.insert(req.register, rec.value);
+                if req.system_watts {
+                    st.verified_per_phase = verified_pp;
+                }
+            } else if rec.result != "would-write" {
+                // Clear stale verified cache on partial/error/rejected writes so
+                // the policy engine automatically retries unverified inverters.
+                st.verified.remove(&req.register);
+                if req.system_watts {
+                    st.verified_per_phase = None;
+                }
             }
             let snap = st.clone();
             drop(st);
@@ -506,7 +572,13 @@ impl Controller {
         }
     }
 
-    fn process(&self, req: &WriteRequest) -> WriteRecord {
+    fn process(&self, req: &WriteRequest) -> (WriteRecord, Option<[i32; 3]>) {
+        let mut verified_pp: Option<[i32; 3]> = None;
+        let rec = self.process_inner(req, &mut verified_pp);
+        (rec, verified_pp)
+    }
+
+    fn process_inner(&self, req: &WriteRequest, verified_pp: &mut Option<[i32; 3]>) -> WriteRecord {
         let cfg = self.cfg.get();
         let mut rec = WriteRecord {
             ts: crate::telemetry::now_unix(),
@@ -775,15 +847,20 @@ impl Controller {
             // Per-phase split: only for the setpoint itself, with all three
             // phase inverters attached, and when no gate changed the value
             // the split was made for.
-            let split = req
-                .phase_offsets
-                .filter(|_| {
-                    req.system_watts
-                        && req.register == setpoint_reg_fam(&fam)
-                        && phases == 3
-                        && value == req.value
-                })
-                .map(|off| split_setpoints(per, off, spec.min, spec.max));
+            let split = if req.system_watts
+                && req.register == setpoint_reg_fam(&fam)
+                && phases == 3
+                && value == req.value
+            {
+                if let Some(pp) = req.per_port_watts {
+                    Some(pp.map(|w| w.clamp(spec.min, spec.max)))
+                } else {
+                    req.phase_offsets
+                        .map(|off| split_setpoints(per, off, spec.min, spec.max))
+                }
+            } else {
+                None
+            };
             let split_raw = split.map(|sp| sp.map(|w| (w as i64 & 0xFFFF) as u16));
             let results = {
                 crate::modbus::probe(&format!(
@@ -814,6 +891,11 @@ impl Controller {
             }
             if fails.is_empty() {
                 rec.result = "written+verified".into();
+                *verified_pp = match split {
+                    Some(sp) => Some(sp),
+                    None if req.system_watts && phases == 3 => Some([per, per, per]),
+                    None => None,
+                };
                 let split = match split {
                     Some(sp) => format!(" ({} / {} / {} W on the phases)", sp[0], sp[1], sp[2]),
                     None if req.system_watts => format!(" ({} W/phase x {phases})", per),
@@ -1053,11 +1135,12 @@ impl Controller {
         max_per_min: u32,
         bypass: bool,
     ) -> Result<(), String> {
-        if bypass {
-            return Ok(());
-        }
         let mut st = self.rate.lock().unwrap();
         let now = Instant::now();
+        if bypass {
+            st.last_write.insert(register, now);
+            return Ok(());
+        }
         while st
             .window
             .front()
@@ -1407,6 +1490,12 @@ pub trait Actuator: Send + Sync {
         self.apply(watts, reason);
     }
 
+    /// `apply` with exact per-port inverter targets `[inv0, inv1, inv2]` (W).
+    /// Actuators without per-phase support apply the sum.
+    fn apply_per_phase(&self, inv_watts: [i32; 3], reason: &str) {
+        self.apply(inv_watts.iter().sum(), reason);
+    }
+
     /// Re-key the phase map (`policy.phase_balance.inverter_phases`, defined
     /// in the order of `hardware.inverter_ports`) onto the bus's current
     /// attach order — a port re-attached by the re-probe lands at the end of
@@ -1455,6 +1544,8 @@ pub struct Applied {
     pub snapshot_taken: bool,
     /// Setpoint the actuator has confirmed, in watts (+ = charging).
     pub confirmed_w: Option<i32>,
+    /// Per-port inverter setpoints `[inv0, inv1, inv2]` confirmed by hardware (W).
+    pub confirmed_per_phase: Option<[i32; 3]>,
 }
 
 /// The driver's actuator: one register in the inverter's setpoint block.
@@ -1513,6 +1604,17 @@ impl Actuator for RegisterActuator {
         );
     }
 
+    fn apply_per_phase(&self, inv_watts: [i32; 3], reason: &str) {
+        let max = crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+        let clamped = inv_watts.map(|w| w.clamp(-max, max));
+        self.ctrl.request_per_phase(
+            crate::regs::hs_control::MAX_POWER,
+            clamped,
+            "policy",
+            reason,
+        );
+    }
+
     fn apply_safety(&self, watts: i32, reason: &str) {
         // Same register path as `apply`, but through the safety source so the
         // rate limits cannot delay a demanded reduction.
@@ -1538,6 +1640,7 @@ impl Actuator for RegisterActuator {
                 .verified
                 .get(&crate::regs::hs_control::MAX_POWER)
                 .copied(),
+            confirmed_per_phase: st.verified_per_phase,
         }
     }
 }

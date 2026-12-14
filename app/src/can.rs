@@ -591,6 +591,7 @@ fn listen_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
     let mut frames = 0u64;
     let mut messages = 0u64;
     let mut bats: BTreeMap<(u8, u8), CanBattery> = BTreeMap::new();
+    let mut bat_updated = false;
     let mut last_pub = Instant::now();
     loop {
         if let Some((id, data)) = sock.recv(Duration::from_millis(500))? {
@@ -600,18 +601,24 @@ fn listen_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
                     messages += 1;
                     if let Some(b) = parse_battery_cells(&m) {
                         bats.insert((b.cabinet, b.position), b);
+                        bat_updated = true;
                     }
                 }
             }
         }
         if last_pub.elapsed() >= Duration::from_secs(1) {
             let list: Vec<CanBattery> = bats.values().cloned().collect();
+            let do_bat = bat_updated;
+            bat_updated = false;
             telem.update(|s| {
                 s.can.frames = frames;
                 s.can.messages = messages;
                 s.can.batteries = list.clone();
-                apply_bank(&mut s.battery, &list);
-                crate::telemetry::derive_load(s);
+                if do_bat {
+                    apply_bank(&mut s.battery, &list);
+                    s.dirty_signals |= crate::telemetry::SIG_BAT;
+                    crate::telemetry::derive_load(s);
+                }
             });
             last_pub = Instant::now();
         }

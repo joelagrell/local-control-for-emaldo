@@ -188,6 +188,11 @@ pub struct HardwareConfig {
     /// single `serial_port`. On HiSolar live: USB3, USB0, USB2.
     #[serde(default)]
     pub inverter_ports: Vec<String>,
+    /// Legacy fork compatibility: optional inverter->meter phase mapping
+    /// (`[0, 1, 2]` = inv0->L1, inv1->L2, inv2->L3). When set, used as the
+    /// fallback if `policy.phase_balance.inverter_phases` is at default.
+    #[serde(default)]
+    pub phase_map: Option<[u8; 3]>,
     /// Read-only Bmtp polling over the housekeeping MCU
     /// (`/dev/mcu1` on live, `/dev/ttymxc2` on the emulator). Off by
     /// default: the MCU is single-master and the vendor app owns it while
@@ -625,8 +630,9 @@ impl Default for SlotBalanceConfig {
 pub const MAIN_FUSE_A_RANGE: std::ops::RangeInclusive<u32> = 6..=125;
 pub const FUSE_LIMIT_PERCENT_RANGE: std::ops::RangeInclusive<u32> = 50..=100;
 /// Highest battery charge or discharge power the system can handle (whole
-/// bank, all phases together). The hard safety limits never allow more.
-pub const MAX_BATTERY_POWER_W: i32 = 10_000;
+/// bank, all phases together: 3 × 3600 W HiSolar inverters). The hard safety
+/// limits never allow more.
+pub const MAX_BATTERY_POWER_W: i32 = 10_800;
 
 // (The fuse guard, external PV and hard-limit config shapes below are ported
 // from Hannes Westman's fork: github.com/klaparp/local-control-for-emaldo.)
@@ -1115,10 +1121,10 @@ fn default_power_scale() -> i32 {
     1
 }
 fn default_min_write_ms() -> u64 {
-    5000
+    1500
 }
 fn default_max_writes() -> u32 {
-    12
+    20
 }
 fn default_watchdog() -> u64 {
     60
@@ -1606,7 +1612,7 @@ fn default_fuse_margin() -> f64 {
     1.0
 }
 fn default_meter_interval() -> u64 {
-    2
+    1
 }
 fn default_ev_port() -> String {
     "/dev/ttyCH9344USB4".into()
@@ -1810,6 +1816,7 @@ impl Default for HardwareConfig {
             mcu_sysfs: default_mcu_sysfs(),
             inverter_switches: false,
             inverter_ports: Vec::new(),
+            phase_map: None,
             mcu_protocol: false,
             mcu_port: default_mcu_port(),
             mcu_baud: default_mcu_baud(),
@@ -1856,6 +1863,20 @@ impl Default for HardwareConfig {
         };
         hw.resolve();
         hw
+    }
+}
+
+impl Config {
+    /// Effective inverter-port -> meter-phase mapping (`0=L1, 1=L2, 2=L3`).
+    /// Honours `policy.phase_balance.inverter_phases` when customized, falling
+    /// back to legacy `hardware.phase_map` if present.
+    pub fn effective_inverter_phases(&self) -> [u8; 3] {
+        let pb = self.policy.phase_balance.inverter_phases;
+        if pb != [0, 1, 2] {
+            pb
+        } else {
+            self.hardware.phase_map.unwrap_or(pb)
+        }
     }
 }
 
@@ -2340,6 +2361,9 @@ impl crate::policy::PolicySource for Store {
     }
     fn site(&self) -> Option<lce_planner_api::Site> {
         crate::policy::site_of(&self.get().solar)
+    }
+    fn inverter_phases(&self) -> [u8; 3] {
+        self.get().effective_inverter_phases()
     }
     fn expire_override(&self, now: u64) -> bool {
         let mut cfg = self.get();

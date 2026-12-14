@@ -44,16 +44,39 @@ pub struct SleepController {
 }
 
 impl SleepController {
+    /// True if any `inverter_*` sysfs node under `mcu_dir` currently reads `"0"`.
+    fn any_off(mcu_dir: &str) -> bool {
+        let nodes = Self::nodes(mcu_dir);
+        !nodes.is_empty()
+            && nodes.iter().any(|p| {
+                std::fs::read_to_string(p)
+                    .map(|s| s.trim() == "0")
+                    .unwrap_or(false)
+            })
+    }
+
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>) -> Arc<SleepController> {
+        let sc = cfg.get().policy.sleep;
+        let init_off = Self::any_off(&sc.mcu_dir);
+        if init_off {
+            telem.update(|s| {
+                s.sleep.enabled = sc.enabled;
+                s.sleep.sleeping = true;
+            });
+        }
         let c = Arc::new(SleepController {
             cfg,
             telem,
             desired: Mutex::new(Desired {
-                sleep: false,
-                reason: String::new(),
+                sleep: init_off,
+                reason: if init_off {
+                    "startup: inverters already off".into()
+                } else {
+                    String::new()
+                },
                 at: Instant::now(),
             }),
-            sleeping: Mutex::new(false),
+            sleeping: Mutex::new(init_off),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         });
@@ -353,6 +376,39 @@ mod tests {
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_hardware_off_state_on_startup_until_policy_decides() {
+        let (dir, cfg, telem) = fixture("startup-off");
+        let mcu = dir.join("mcu");
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu.join(n), "0").unwrap();
+        }
+        assert!(SleepController::any_off(mcu.to_str().unwrap()));
+        let init_off = SleepController::any_off(mcu.to_str().unwrap());
+        let c = SleepController {
+            cfg,
+            telem: telem.clone(),
+            desired: Mutex::new(Desired {
+                sleep: init_off,
+                reason: "startup".into(),
+                at: Instant::now(),
+            }),
+            sleeping: Mutex::new(init_off),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            dryrun_noted: Mutex::new(false),
+        };
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+        assert!(telem.current().sleep.sleeping);
+        // Policy decides active slot -> wakes cleanly.
+        c.set_desired(false, "active slot");
+        c.tick();
+        assert!(!c.sleeping());
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

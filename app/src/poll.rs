@@ -33,9 +33,9 @@ pub struct Poller {
     pub telem: Arc<TelemStore>,
     pub bus: Arc<Bus>,
     cmd_tx: Sender<Cmd>,
-    /// Persistent read-only MCU/Bmtp client, used only when the bus is
-    /// enabled too (service mode): the MCU is polled once per bus tick
-    /// instead of owning the poll thread.
+    /// Persistent read-only MCU/Bmtp client (retained for compatibility;
+    /// service mode runs the dedicated `mcu` thread via `ensure_mcu_thread`).
+    #[allow(dead_code)]
     mcu: Mutex<Option<crate::mcu_proto::Client>>,
     /// The kernel mcu driver drops every sysfs store with "no user open
     /// driver" unless the device node is held open. In driver mode nothing
@@ -122,6 +122,15 @@ impl Poller {
                 continue;
             }
 
+            // While inverters are powered off (sleep), detach and wait silently
+            // instead of probing powered-down UARTs with timeout warnings.
+            if me.telem.current().sleep.sleeping {
+                Poller::ensure_mcu_thread(me);
+                me.bus.detach();
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+
             // Open all configured inverter ports (A/B/C) when set; else the
             // single serial_port. Index 0 is the primary for telemetry.
             let port_list: Vec<String> = if cfg.hardware.inverter_ports.is_empty() {
@@ -166,17 +175,10 @@ impl Poller {
                 );
             }
             if opened.is_empty() {
-                // No inverter port answered this pass. Wait and retry - the
-                // ports may be busy with the vendor app, or slow to enumerate
-                // after a re-plug.
-                //
-                // The MCU must NOT be run on this thread: run_mcu() loops
-                // until mcu_protocol is cleared, so taking the poll thread
-                // there permanently starved the inverter bus and every write
-                // failed with "bus not connected". It gets its own thread the
-                // first time it is wanted (see `mcu_thread_started`).
                 Poller::ensure_mcu_thread(me);
-                std::thread::sleep(Duration::from_secs(30));
+                // Reconnect promptly (~5 s) after waking from sleep instead of
+                // waiting 30 s.
+                std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
             Poller::ensure_mcu_thread(me);
@@ -186,8 +188,21 @@ impl Poller {
                 format!("serial connected {} port(s)", opened.len()),
             );
             me.bus.attach_all(opened);
-            if cfg.hardware.mcu_protocol {
-                me.poll_mcu_tick(&rx);
+            if cfg.control.writes_enabled
+                && cfg.hardware.ev_enabled
+                && cfg.hardware.inverter_family != "bst"
+            {
+                let ac_to = Duration::from_millis(cfg.control.inverter_timeout_ms.max(600));
+                let (ok, _) = me
+                    .bus
+                    .enable_ac_output_all(cfg.hardware.inverter_slave_id, ac_to);
+                if ok > 0 {
+                    me.telem.add_event(
+                        "info",
+                        "evgun",
+                        format!("enabled inverter AC output (0x0FD3=1) on {ok} inverter(s)"),
+                    );
+                }
             }
             if let Err(e) = me.poll_loop(&rx, dead) {
                 me.telem
@@ -197,9 +212,9 @@ impl Poller {
         }
     }
 
-    /// One MCU/Bmtp snapshot over the persistent client (service mode,
-    /// where the bus is enabled as well). Reconnects when the port or baud
-    /// changes or the device goes away.
+    /// One MCU/Bmtp snapshot over the persistent client (retained unused;
+    /// `ensure_mcu_thread` owns `/dev/mcu1` exclusively to avoid dual-reader races).
+    #[allow(dead_code)]
     fn poll_mcu_tick(&self, rx: &std::sync::mpsc::Receiver<Cmd>) {
         let cfg = self.cfg.get();
         let mut guard = self.mcu.lock().unwrap();
@@ -280,6 +295,7 @@ impl Poller {
     }
 
     /// (Re)open the MCU client, recording one event per failure.
+    #[allow(dead_code)]
     fn open_mcu(&self, guard: &mut std::sync::MutexGuard<'_, Option<crate::mcu_proto::Client>>) {
         let cfg = self.cfg.get();
         let timeout = Duration::from_millis(cfg.hardware.mcu_timeout_ms.max(100));
@@ -483,19 +499,12 @@ impl Poller {
             if let Some(p) = &snap.powers {
                 s.battery.power_w = p.battery_w as f64;
                 s.pv.power_w = p.pv_w as f64;
+                s.dirty_signals |= crate::telemetry::SIG_BAT | crate::telemetry::SIG_PV;
                 s.mcu.extra.insert("ev_power_w".into(), p.ev_w.to_string());
                 s.mcu.extra.insert(
                     "grid_ct_valid".into(),
                     if p.grid_valid { "1" } else { "0" }.into(),
                 );
-                // The grid reading is the meter's authority. The MCU only
-                // answers it (its CT/lin registers) when it actually sees the
-                // meter; when grid_valid is false the MCU's grid_w is a
-                // meaningless zero. Writing it here would pin the grid view
-                // at 0 AND refresh its source/timestamp, so the meter could
-                // never reclaim it (live 2026-12-09: all-zero grid/pv/load
-                // through a night's EV charge). Claim grid only when valid;
-                // otherwise let the B-sensor meter keep publishing it.
                 if p.grid_valid {
                     s.grid.net_w = p.grid_w as f64;
                     s.grid.import_w = p.grid_w.max(0) as f64;
@@ -504,6 +513,7 @@ impl Poller {
                     s.grid.updated_at = crate::telemetry::now_unix();
                     s.load.net_w = p.load_w as f64;
                     s.load.derived = false; // direct inverter reading
+                    s.dirty_signals |= crate::telemetry::SIG_GRID | crate::telemetry::SIG_LOAD;
                 }
             }
             if let Some(b) = &snap.battery {
@@ -727,12 +737,17 @@ impl Poller {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
         let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
         loop {
+            if self.telem.current().sleep.sleeping {
+                return Ok(());
+            }
             if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
                 next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
                 let cfg = self.cfg.get();
+                let mut attached_any = false;
                 silent.retain(|path| match self.probe_port(path, &cfg) {
                     Ok(port) => {
                         let n = self.bus.attach_more(port);
+                        attached_any = true;
                         self.telem.add_event(
                             "info",
                             "hermes",
@@ -742,6 +757,16 @@ impl Poller {
                     }
                     Err(_) => true,
                 });
+                if attached_any
+                    && cfg.control.writes_enabled
+                    && cfg.hardware.ev_enabled
+                    && cfg.hardware.inverter_family != "bst"
+                {
+                    let ac_to = Duration::from_millis(cfg.control.inverter_timeout_ms.max(600));
+                    let _ = self
+                        .bus
+                        .enable_ac_output_all(cfg.hardware.inverter_slave_id, ac_to);
+                }
             }
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
