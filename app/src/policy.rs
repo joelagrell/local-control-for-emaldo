@@ -609,13 +609,22 @@ impl Engine {
             let keepalive_ticks = (control.keepalive_secs / 2).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
                 if active_discharge_follow {
+                    // Two-stage write deadband: keep 20 W / 40 W per-phase for the
+                    // first 16 s (8 ticks) after a write to prevent transient chatter,
+                    // then tighten to 8 W / 15 W in quiet steady state so slow drift
+                    // (e.g. +10..+28 W heat-pump pressure creep) trims cleanly to ±5 W.
+                    let (total_db, phase_db) = if ticks_since_send >= 8 {
+                        (8, 15)
+                    } else {
+                        (20, 40)
+                    };
                     let changed = match last_sent_phases {
                         None => true,
                         Some(prev) => {
                             (inv_w == [0, 0, 0] && prev != [0, 0, 0])
                                 || (inv_w != [0, 0, 0] && prev == [0, 0, 0])
-                                || (reg - last_sent.unwrap_or(0)).abs() >= 20
-                                || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= 40)
+                                || (reg - last_sent.unwrap_or(0)).abs() >= total_db
+                                || (0..3).any(|i| (inv_w[i] - prev[i]).abs() >= phase_db)
                         }
                     };
                     if changed || ticks_since_send >= keepalive_ticks || retry {
@@ -648,7 +657,11 @@ impl Engine {
                     }
                 }
             } else {
-                let deadband = if active_discharge_follow { 20 } else { 50 };
+                let deadband = if active_discharge_follow {
+                    if ticks_since_send >= 8 { 8 } else { 20 }
+                } else {
+                    50
+                };
                 let changed = match last_sent {
                     None => true,
                     Some(prev) => {
@@ -962,20 +975,20 @@ fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
     if prev_sp >= 0 {
         // Cold start from idle/charge: jump to 88% of current import so we
         // lock on within 1-2 ticks without overshooting into export.
-        if grid_w <= 15.0 {
+        if grid_w <= 7.0 {
             return 0;
         }
         -((grid_w * 0.88).round() as i32).min(limit)
     } else {
-        if grid_w.abs() <= 15.0 {
+        if grid_w.abs() <= 7.0 {
             return prev_sp.clamp(-limit, 0);
         }
         let alpha = if grid_w.abs() > 400.0 || grid_w < -120.0 {
             0.90
-        } else if grid_w < -15.0 {
+        } else if grid_w < -7.0 {
             0.85
         } else {
-            0.65
+            0.75
         };
         let delta = (grid_w * alpha).round() as i32;
         (prev_sp - delta).clamp(-limit, 0)
@@ -2907,6 +2920,11 @@ Connection: close
         assert!(grid_export < -1000.0);
         let sp_after_drop = discharge_follow_target(sp, grid_export, 8000);
         assert!(sp_after_drop > sp && sp_after_drop <= 0, "must back off smoothly: {sp} -> {sp_after_drop}");
+
+        // Steady-state fine trim: +18 W import produces a -14 W trim (alpha=0.75),
+        // which crosses the 8 W steady-state write gate after 16 s instead of sitting at +18 W.
+        assert_eq!(discharge_follow_target(-1500, 18.0, 8000), -1514);
+        assert_eq!(discharge_follow_target(-1500, 6.0, 8000), -1500);
 
         // Clamps to discharge limit
         assert_eq!(discharge_follow_target(0, 12000.0, 5000), -5000);
