@@ -371,7 +371,10 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     let max = fresh.iter().map(|b| b.soc_percent).max().unwrap_or(0);
                     spread = Some((min, max));
                 }
-                crate::can::apply_bank(&mut s.battery, &fresh);
+                if !fresh.is_empty() {
+                    crate::can::apply_bank(&mut s.battery, &fresh);
+                    s.dirty_signals |= crate::telemetry::SIG_BAT;
+                }
             });
             // Spread watch: log on state change only.
             if let Some((min, max)) = spread {

@@ -79,8 +79,10 @@ impl Poller {
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
-            // MCU sysfs every cycle, bus or not.
-            me.poll_mcu();
+            // MCU sysfs every cycle when the dedicated MCU thread is not running.
+            if !me.mcu_started.load(std::sync::atomic::Ordering::SeqCst) {
+                me.poll_mcu();
+            }
 
             // Read-only Bmtp polling over the housekeeping MCU. With the
             // bus disabled (live battery next to the vendor app) it owns
@@ -139,7 +141,8 @@ impl Poller {
             // the block whose live reliability control.rs relies on). ANY
             // Modbus answer means a slave is listening - even an exception,
             // which a ghost node never produces - so keep the fd.
-            let mut opened: Vec<SerialPort> = Vec::new();
+            let mut slots: Vec<Option<SerialPort>> = Vec::with_capacity(port_list.len());
+            let mut connected = 0usize;
             let mut dead: Vec<String> = Vec::new();
             for path in &port_list {
                 match SerialPort::open(path, cfg.hardware.serial_baud) {
@@ -165,7 +168,8 @@ impl Poller {
                             _ => false,
                         };
                         if alive {
-                            opened.push(port);
+                            slots.push(Some(port));
+                            connected += 1;
                         } else {
                             // Say why: open failure and a silent read look the
                             // same in the summary line.
@@ -178,13 +182,15 @@ impl Poller {
                                 "hermes",
                                 format!("probe {path}: opened, {why}"),
                             );
+                            slots.push(None);
                             dead.push(path.clone());
                         }
                     }
                     Err(e) => {
                         me.telem.add_event("warn", "hermes", format!("probe {path}: {e}"));
+                        slots.push(None);
                         dead.push(path.clone());
-                        if opened.is_empty() {
+                        if connected == 0 {
                             me.telem.add_event(
                                 "warn",
                                 "hermes",
@@ -201,7 +207,7 @@ impl Poller {
                     format!("silent serial nodes ignored: {}", dead.join(", ")),
                 );
             }
-            if opened.is_empty() {
+            if connected == 0 {
                 // No inverter port answered this pass. Wait and retry - the
                 // ports may be busy with the vendor app, or slow to enumerate
                 // after a re-plug.
@@ -219,13 +225,15 @@ impl Poller {
             me.telem.add_event(
                 "info",
                 "hermes",
-                format!("serial connected {} port(s)", opened.len()),
+                format!("serial connected {connected}/{} port(s)", port_list.len()),
             );
-            me.bus.attach_all(opened);
-            if cfg.hardware.mcu_protocol {
+            me.bus.attach_slots(slots);
+            if cfg.hardware.mcu_protocol
+                && !me.mcu_started.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 me.poll_mcu_tick(&rx);
             }
-            if let Err(e) = me.poll_loop(&rx) {
+            if let Err(e) = me.poll_loop(&rx, &port_list) {
                 me.telem
                     .add_event("warn", "hermes", format!("serial lost: {e} (reconnecting)"));
             }
@@ -464,6 +472,7 @@ impl Poller {
             if let Some(p) = &snap.powers {
                 s.battery.power_w = p.battery_w as f64;
                 s.pv.power_w = p.pv_w as f64;
+                s.dirty_signals |= crate::telemetry::SIG_BAT | crate::telemetry::SIG_PV;
                 let now = crate::telemetry::now_unix();
                 let meter_fresh =
                     s.meter.available && now.saturating_sub(s.meter.updated_at) < 30;
@@ -475,11 +484,9 @@ impl Poller {
                     s.grid.updated_at = now;
                     s.load.net_w = p.load_w as f64;
                     s.load.derived = false; // direct inverter reading
-                } else {
-                    if !p.grid_valid {
-                        s.load.derived = true;
-                    }
-                    crate::telemetry::derive_load(s);
+                    s.dirty_signals |= crate::telemetry::SIG_GRID | crate::telemetry::SIG_LOAD;
+                } else if !p.grid_valid {
+                    s.load.derived = true;
                 }
                 s.mcu
                     .extra
@@ -642,7 +649,7 @@ impl Poller {
         });
     }
 
-    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>) -> Result<(), String> {
+    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>, port_list: &[String]) -> Result<(), String> {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
         loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -650,12 +657,48 @@ impl Poller {
                     Cmd::WalkSlaves(ids) => self.do_walk(&ids),
                 }
             }
-            self.poll_mcu();
+            if !self.mcu_started.load(std::sync::atomic::Ordering::SeqCst) {
+                self.poll_mcu();
+            }
             // A transient read failure must NOT tear down the bus (that would
             // drop the controller's access for 30 s and stall writes). Log it
             // and keep the ports attached; retry next tick. Skip polling
             // altogether while inverters are intentionally powered off in sleep.
             if !self.telem.current().sleep.sleeping {
+                if self.bus.len() < port_list.len() {
+                    let active = self.bus.port_indices();
+                    let cfg = self.cfg.get();
+                    for (idx, path) in port_list.iter().enumerate() {
+                        if active.contains(&idx) {
+                            continue;
+                        }
+                        if let Ok(mut port) = SerialPort::open(path, cfg.hardware.serial_baud) {
+                            let probe = crate::modbus::read_registers(
+                                &mut port,
+                                crate::modbus::FC_READ_HOLDING,
+                                cfg.hardware.inverter_slave_id,
+                                0x0FD8,
+                                6,
+                                Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
+                            );
+                            if matches!(
+                                probe,
+                                Ok(_) | Err(crate::modbus::ModbusError::Exception(_))
+                            ) {
+                                self.bus.set_slot(idx, port);
+                                self.telem.add_event(
+                                    "info",
+                                    "hermes",
+                                    format!(
+                                        "inverter slot {idx} ({path}) online ({}/{} ports)",
+                                        self.bus.len(),
+                                        port_list.len()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Err(e) = self.read_once() {
                     self.telem.add_event("warn", "hermes", format!("read cycle: {e}"));
                 }
@@ -798,6 +841,7 @@ pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
 
 fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
     s.battery.power_w = m.battery_w;
+    s.dirty_signals |= crate::telemetry::SIG_BAT;
     if s.inverters.is_empty() {
         s.inverters.push(InverterState {
             index: 0,

@@ -765,11 +765,15 @@ pub struct EvConfig {
     pub schedule_slots: Vec<bool>,
     /// Repeat `schedule_slots` daily (default `true`).
     pub repeat_daily: bool,
+    /// Unix timestamp when a one-shot (`repeat_daily = false`) EV schedule expires
+    /// (`set_time + 86400`; `0` = no expiry / repeating).
+    #[serde(default)]
+    pub schedule_until: u64,
     /// Minimum interval between downward current steps (seconds, default `2`).
     pub ramp_down_secs: u64,
     /// Slow ramp-up hysteresis interval (seconds, default `30`) to protect the car OBC.
     pub ramp_up_secs: u64,
-    /// Thermal fuse overload window (seconds, default `120`) before pausing EV below 6 A on moderate overload (`100..133%`).
+    /// Thermal fuse overload window (seconds, default `120`) before pausing EV below 6 A on moderate overload (`100..120%`).
     pub thermal_window_secs: u64,
 }
 
@@ -784,6 +788,7 @@ impl Default for EvConfig {
             max_current_a: 8,
             schedule_slots: vec![false; 96],
             repeat_daily: true,
+            schedule_until: 0,
             ramp_down_secs: 2,
             ramp_up_secs: 30,
             thermal_window_secs: 120,

@@ -60,7 +60,30 @@ pub fn ymd_to_unix_days_from_str(s: &str) -> Option<i64> {
     Some(ymd_to_unix_days(y, m, d))
 }
 
+/// Sentinel `local_offset_secs` asking `date_string` to use the OS timezone
+/// (`libc::localtime_r`, DST-aware CET/CEST) so daily counters roll over at
+/// exact local midnight year-round.
+pub const USE_OS_LOCALTIME: i64 = i64::MIN;
+
+/// Local `YYYY-MM-DD` via OS `localtime_r` (matches `policy::local_quarter_index`).
+pub fn local_date_string_os(ts: i64) -> String {
+    unsafe {
+        let tt = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&tt, &mut tm);
+        format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        )
+    }
+}
+
 pub fn date_string(ts: i64, local_offset_secs: i64) -> String {
+    if local_offset_secs == USE_OS_LOCALTIME {
+        return local_date_string_os(ts);
+    }
     let (y, m, d) = unix_to_ymd(ts + local_offset_secs);
     format!("{y:04}-{m:02}-{d:02}")
 }

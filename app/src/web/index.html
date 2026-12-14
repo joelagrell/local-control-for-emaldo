@@ -589,7 +589,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div><label>EV max current (6–16 A)</label><input id="cfg_ev_max_a" type="number" min="6" max="16" step="1" value="8"><div class="muted small">Upper symmetric 3-phase current cap (IEC 61851 min 6 A; dynamically lowered by fuse limit).</div></div>
       <div data-adv><label>EV serial port</label><input id="cfg_ev_port" value="/dev/ttyCH9344USB4"><div class="muted small">CH9344 UART device for the built-in EV-gun (default /dev/ttyCH9344USB4 @ 9600 baud).</div></div>
       <div data-adv><label>Ramp-up hysteresis (s)</label><input id="cfg_ev_ramp_up" type="number" min="5" max="300" step="5" value="30"><div class="muted small">Minimum wait before stepping EV current up (downward steps are fast to protect the fuse).</div></div>
-      <div data-adv><label>Thermal fuse window (s)</label><input id="cfg_ev_thermal_win" type="number" min="10" max="600" step="10" value="120"><div class="muted small">How long moderate overload (100–133%) holds at 6 A before pausing EV; &gt;133% spikes pause immediately.</div></div>
+      <div data-adv><label>Thermal fuse window (s)</label><input id="cfg_ev_thermal_win" type="number" min="10" max="600" step="10" value="120"><div class="muted small">How long moderate overload (100–120%) holds at 6 A before pausing EV; &gt;120% spikes pause immediately.</div></div>
     </div>
     <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
       for a different model.</p>

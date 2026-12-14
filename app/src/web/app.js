@@ -1760,9 +1760,11 @@ function wireEvUi() {
     $("save-ev-schedule").addEventListener("click", async () => {
       if (!CFG) await loadConfig();
       const c = JSON.parse(JSON.stringify(CFG || {}));
+      const repeat = $("ev_sched_repeat").checked;
       c.ev = Object.assign(c.ev || {}, {
         schedule_slots: EV_SLOTS.slice(0, 96),
-        repeat_daily: $("ev_sched_repeat").checked,
+        repeat_daily: repeat,
+        schedule_until: repeat ? 0 : (Math.floor(Date.now() / 1000) + 86400),
       });
       const r = await call("/api/v1/config", { config: c });
       const j = r.j || {};

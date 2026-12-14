@@ -144,6 +144,7 @@ impl Counters {
             self.day = d;
             self.import_wh = 0.0;
             self.export_wh = 0.0;
+            self.last_at = 0;
             self.house_wh = 0.0;
             self.ev_wh = 0.0;
             self.bat_charge_wh = 0.0;
@@ -357,6 +358,7 @@ fn publish(
             net_w,
             net_w_avg,
             power_w_avg,
+            power_w_avg_ready: true,
             freq_hz: r.freq_hz,
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
@@ -372,11 +374,15 @@ fn publish(
         st.grid.source = "meter".into();
         st.grid.updated_at = r.at;
         st.load.derived = true;
-        crate::telemetry::derive_load(st);
+        st.dirty_signals |= crate::telemetry::SIG_GRID;
+        // Integrate daily flows directly from the instantaneous 1 s B-sensor
+        // vector-sum `net_w` and already-filtered battery/PV channels so energy
+        // conservation holds without double-median bias.
+        let raw_house_w = (st.pv.power_w + net_w - st.battery.power_w - st.vehicle_w).max(0.0);
         c.integrate_flows(
             r.at,
             tz_offset,
-            st.load.net_w,
+            raw_house_w,
             st.vehicle_w,
             st.battery.power_w,
             st.pv.power_w,
@@ -536,5 +542,35 @@ mod tests {
         // Large step (>300 W) resets window immediately
         assert!((push_grid_avg(&mut win, 1800.0) - 1800.0).abs() < 1e-6);
         assert_eq!(win.len(), 1);
+    }
+
+    #[test]
+    fn midnight_rollover_resets_last_at_cleanly() {
+        let mut c = Counters::default();
+        // 2026-12-13 23:59:59 UTC
+        let r_prev = MeterReading {
+            at: 1797206399,
+            import_w: 3600,
+            ..Default::default()
+        };
+        c.integrate(&r_prev, 0);
+        // 2026-12-14 00:00:00 UTC: first sample of new day must establish baseline (0 Wh),
+        // not credit the previous day's interval onto the new day.
+        let r_new0 = MeterReading {
+            at: 1797206400,
+            import_w: 3600,
+            ..Default::default()
+        };
+        c.integrate(&r_new0, 0);
+        assert_eq!(c.day, "2026-12-14");
+        assert_eq!(c.import_wh, 0.0);
+        // 1 second later at 3600 W -> 1.0 Wh
+        let r_new1 = MeterReading {
+            at: 1797206401,
+            import_w: 3600,
+            ..Default::default()
+        };
+        c.integrate(&r_new1, 0);
+        assert!((c.import_wh - 1.0).abs() < 1e-6);
     }
 }

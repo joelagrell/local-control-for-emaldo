@@ -199,6 +199,7 @@ impl Engine {
                 if cfg.mode == "auto" && cfg.override_default == 0x80 {
                     self.act.apply(0, "one-shot override expired: stop setpoint");
                     last_sent = None;
+                    last_sent_phases = None;
                 }
             }
 
@@ -238,6 +239,7 @@ impl Engine {
                     now.saturating_sub(st.updated_at), cfg.mode));
                 if last_sent != Some(0) {
                     last_sent = Some(0);
+                    last_sent_phases = None;
                     ticks_since_send = 0;
                     self.act.apply(0, "watchdog: stale telemetry");
                 }
@@ -289,6 +291,7 @@ impl Engine {
                 if st.battery.modules == 0 && st.battery.capacity_wh == 0.0 {
                     self.update_policy_state("warming up: no battery data yet", 0);
                     last_sent = None;
+                    last_sent_phases = None;
                     plan_cache = None;
                     continue;
                 }
@@ -445,9 +448,13 @@ impl Engine {
             // CAN/MCU), so `grid - battery` oscillates with 180 deg phase lag.
             // Adjust smoothly from the confirmed inverter setpoint using
             // live grid error alone, holding while a write is still settling.
-            let verified_prev = match last_sent {
-                Some(sent) => cs.confirmed_w == Some(sent),
-                None => true,
+            let verified_prev = if let Some(sent_pp) = last_sent_phases {
+                cs.confirmed_per_phase == Some(sent_pp)
+            } else {
+                match last_sent {
+                    Some(sent) => cs.confirmed_w == Some(sent),
+                    None => true,
+                }
             };
             let mut active_discharge_follow = false;
             let setpoint_w = if !want_sleep
@@ -491,10 +498,11 @@ impl Engine {
                         base_sp,
                         grid_signal,
                         st.battery.power_w,
-                        cfg.discharge_limit_w.max(0),
+                        eff_discharge_limit_w(&cfg),
                     );
                     if sp_w < 0 {
-                        let has_phase_avg = st.meter.power_w_avg.iter().any(|&v| v != 0.0);
+                        let has_phase_avg = st.meter.power_w_avg_ready
+                            || st.meter.power_w_avg.iter().any(|&v| v != 0.0);
                         let mut phase_grid_w = if has_phase_avg {
                             st.meter.power_w_avg
                         } else {
@@ -534,11 +542,23 @@ impl Engine {
             } else {
                 setpoint_w
             };
+            let hw_map = self.src.phase_map();
+            let grid_per_phase_w = if want_sleep || sleeping {
+                [0, 0, 0]
+            } else if let Some(inv_pp) = cs.confirmed_per_phase {
+                std::array::from_fn(|p| inv_pp[hw_map[p].min(2)])
+            } else if let Some(cw) = cs.confirmed_w {
+                let each = cw / 3;
+                [each, each, each]
+            } else {
+                [0, 0, 0]
+            };
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
                 s.policy.mode = cfg.mode.clone();
                 s.policy.planner = cfg.optimizer.planner.clone();
                 s.policy.setpoint_w = setpoint_w;
+                s.policy.per_phase_w = grid_per_phase_w;
                 s.policy.reason = reason.clone();
                 s.policy.summary = summary;
                 s.policy.self_consumption_w = bleed_ema;
@@ -576,7 +596,8 @@ impl Engine {
                     None => cs.confirmed_w == Some(reg),
                 }
             };
-            let retry = control.writes_enabled && !verified && ticks_since_send >= 5;
+            let retry_ticks = if reg == 0 { 1 } else { 5 };
+            let retry = control.writes_enabled && !verified && ticks_since_send >= retry_ticks;
             let keepalive_ticks = (control.keepalive_secs / 2).max(1) as u32;
             if let Some(inv_w) = per_phase_target {
                 if active_discharge_follow {
@@ -642,6 +663,9 @@ impl Engine {
         self.telem.update(|s| {
             s.policy.mode = mode.into();
             s.policy.setpoint_w = setpoint;
+            if setpoint == 0 {
+                s.policy.per_phase_w = [0, 0, 0];
+            }
         });
     }
 }
@@ -689,6 +713,34 @@ impl PlanKey {
 /// below the absolute minimum.
 fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
     p.reserve_percent.max(p.absolute_min_percent)
+}
+
+/// System-wide hardware power ceiling when `charge_limit_w` or `discharge_limit_w`
+/// is `0` ("0 = no policy limit"): 3 single-phase inverters × 3600 W = 10 800 W.
+pub const DEFAULT_UNLIMITED_POWER_W: i32 = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+
+pub fn eff_charge_limit_w(p: &crate::config::PolicyConfig) -> i32 {
+    if p.charge_limit_w > 0 {
+        p.charge_limit_w
+    } else {
+        DEFAULT_UNLIMITED_POWER_W
+    }
+}
+
+pub fn eff_discharge_limit_w(p: &crate::config::PolicyConfig) -> i32 {
+    if p.discharge_limit_w > 0 {
+        p.discharge_limit_w
+    } else {
+        DEFAULT_UNLIMITED_POWER_W
+    }
+}
+
+fn ev_exclude_watts(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> f64 {
+    if p.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+        st.vehicle_w
+    } else {
+        0.0
+    }
 }
 
 /// Local quarter-hour index (0..95) of a unix timestamp. The schedule
@@ -1102,7 +1154,7 @@ fn ev_needs_inverters(
     if !ev.enabled {
         return false;
     }
-    if st.ev.charging {
+    if st.ev.charging || st.ev.target_ampere >= crate::evgun::MIN_AMPS {
         return true;
     }
     match ev.mode.trim().to_ascii_lowercase().as_str() {
@@ -1115,7 +1167,7 @@ fn ev_needs_inverters(
             slot_end - now_i <= prewake_secs as i64
                 && crate::evgun::ev_schedule_active(ev, slot_end)
         }
-        "solar" => -st.meter.net_w_avg >= 4000.0,
+        "solar" => (-st.meter.net_w_avg + st.vehicle_w.max(0.0)) >= 4000.0,
         _ => false,
     }
 }
@@ -1146,9 +1198,15 @@ fn should_sleep(
     let mut prewake = false;
     if slot_end - now_i <= cfg.sleep.prewake_secs as i64 {
         if let Some(s) = schedule_slot(cfg, slot_end) {
-            if let Some((nw, _)) = override_setpoint(cfg, st, s) {
-                prewake = nw != 0;
-            }
+            prewake = match s {
+                0x00 | 0x80 | 102..=127 => false,
+                1..=100 => st.battery.soc_percent < s as f64,
+                101 => st.battery.soc_percent > discharge_floor(cfg),
+                _ => {
+                    let target = (256 - s as u32) as f64;
+                    st.battery.soc_percent > target && st.battery.soc_percent > discharge_floor(cfg)
+                }
+            };
         } else if cfg.mode == "optimize" {
             if let Some(p) = plan {
                 prewake = p
@@ -1189,7 +1247,7 @@ fn override_setpoint(
         1..=100 => {
             let n = slot as f64;
             if soc < n {
-                Some((p.charge_limit_w.max(0), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
+                Some((eff_charge_limit_w(p), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
             } else {
                 Some((0, format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)")))
             }
@@ -1197,12 +1255,13 @@ fn override_setpoint(
         101..=127 => None,
         _ => {
             let target = (256 - slot as u32) as f64;
+            let dis_lim = eff_discharge_limit_w(p);
             if soc > target && soc > discharge_floor(p) {
                 let w = if !p.optimizer.sell_from_battery && st.meter.available {
-                    let house = st.grid.net_w - st.battery.power_w;
-                    -((house.max(0.0).round() as i32).min(p.discharge_limit_w.max(0)))
+                    let house = st.grid.net_w - st.battery.power_w - ev_exclude_watts(p, st);
+                    -((house.max(0.0).round() as i32).min(dis_lim))
                 } else {
-                    -p.discharge_limit_w.max(0)
+                    -dis_lim
                 };
                 Some((
                     w,
@@ -1420,18 +1479,19 @@ fn follow_house(
     st: &crate::telemetry::State,
 ) -> i32 {
     use crate::optimizer::Intent;
-    let house = st.grid.net_w - st.battery.power_w;
+    let raw_balance = st.grid.net_w - st.battery.power_w;
+    let house = raw_balance - ev_exclude_watts(policy, st);
     match intent {
         Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
-            -((house.max(0.0).round() as i32).min(policy.discharge_limit_w.max(0)))
+            -((house.max(0.0).round() as i32).min(eff_discharge_limit_w(policy)))
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
         Intent::SelfUse => {
             if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
                 return 0;
             }
-            let surplus = (-house).max(0.0).round() as i32;
-            surplus.min(policy.charge_limit_w.max(0))
+            let surplus = (-raw_balance).max(0.0).round() as i32;
+            surplus.min(eff_charge_limit_w(policy))
         }
         _ => w,
     }
@@ -1559,16 +1619,8 @@ fn compute_plan(
         .reserve_percent
         .max(policy.absolute_min_percent - o.reserve_margin_percent);
     let max_soc_percent = if balancing { 100.0 } else { o.max_soc_percent };
-    let charge_limit_w = if policy.charge_limit_w > 0 {
-        policy.charge_limit_w as f64
-    } else {
-        3000.0
-    };
-    let discharge_limit_w = if policy.discharge_limit_w > 0 {
-        policy.discharge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let charge_limit_w = eff_charge_limit_w(policy) as f64;
+    let discharge_limit_w = eff_discharge_limit_w(policy) as f64;
     let self_consumption_w = if o.self_consumption_w > 0.0 {
         o.self_consumption_w
     } else {
@@ -1705,16 +1757,8 @@ fn compute_plan(
             .max(policy.absolute_min_percent - o.reserve_margin_percent),
         reserve_margin_percent: o.reserve_margin_percent,
         max_soc_percent: if balancing { 100.0 } else { o.max_soc_percent },
-        charge_limit_w: if policy.charge_limit_w > 0 {
-            policy.charge_limit_w as f64
-        } else {
-            3000.0
-        },
-        discharge_limit_w: if policy.discharge_limit_w > 0 {
-            policy.discharge_limit_w as f64
-        } else {
-            3000.0
-        },
+        charge_limit_w,
+        discharge_limit_w,
         round_trip_eff: o.round_trip_eff,
         min_spread: o.min_spread_eur_kwh,
         self_consumption_w: if o.self_consumption_w > 0.0 {
@@ -1809,22 +1853,24 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
         action = action_for_slot(p, p.override_default, soc);
     }
 
+    let chg_lim = eff_charge_limit_w(p);
+    let dis_lim = eff_discharge_limit_w(p);
     let mut w: i32 = match action.as_str() {
         "charge" => {
             if soc >= p.override_high as f64 {
                 0
             } else {
-                p.charge_limit_w.max(0)
+                chg_lim
             }
         }
         "discharge" => {
             if soc <= discharge_floor(p) {
                 0
             } else if !p.optimizer.sell_from_battery && st.meter.available {
-                let house = st.grid.net_w - st.battery.power_w;
-                -((house.max(0.0).round() as i32).min(p.discharge_limit_w.max(0)))
+                let house = st.grid.net_w - st.battery.power_w - ev_exclude_watts(p, st);
+                -((house.max(0.0).round() as i32).min(dis_lim))
             } else {
-                -p.discharge_limit_w.max(0)
+                -dis_lim
             }
         }
         "selfuse" => {
@@ -1836,9 +1882,14 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             //   house = grid.net_w − battery.power_w   (+ = import)
             // To reach 0 W at the grid the battery must supply `house`:
             //   battery_power = −house = battery.power_w − grid.net_w
-            let house = st.grid.net_w - st.battery.power_w;
+            let raw_balance = st.grid.net_w - st.battery.power_w;
+            let house = if raw_balance > 0.0 {
+                (raw_balance - ev_exclude_watts(p, st)).max(0.0)
+            } else {
+                raw_balance
+            };
             let want = -house.round() as i32;
-            want.clamp(-p.discharge_limit_w.max(0), p.charge_limit_w.max(0))
+            want.clamp(-dis_lim, chg_lim)
         }
         "idle" => 0,
         _ => 0, // auto handled by caller
@@ -2936,5 +2987,45 @@ Connection: close
             allocate_per_phase_discharge(-4500, [0.0, 0.0, 4500.0], [0, 0, 0], [0, 1, 2], 3600);
         assert_eq!(capped, [-450, -450, -3600]);
         assert_eq!(capped.iter().sum::<i32>(), -4500);
+    }
+
+    #[test]
+    fn zero_power_limits_default_to_10800w_and_respect_ev_no_discharge() {
+        let mut c = PolicyConfig {
+            mode: "charge".into(),
+            charge_limit_w: 0,    // 0 = no policy limit -> 10800 W
+            discharge_limit_w: 0, // 0 = no policy limit -> 10800 W
+            reserve_percent: 15.0,
+            ..Default::default()
+        };
+        let mut s = st_with(50.0);
+        assert_eq!(compute_setpoint(&c, &s).0, 10800);
+        assert_eq!(override_setpoint(&c, &s, 80).unwrap().0, 10800);
+
+        // Discharge with EV drawing 5500 W + house 1200 W (grid = 6700 W) and ev_no_discharge = true:
+        // fallback helpers must exclude EV load and cover only the 1200 W house!
+        c.mode = "discharge".into();
+        c.optimizer.ev_no_discharge = true;
+        c.optimizer.sell_from_battery = false;
+        s.meter.available = true;
+        s.grid.net_w = 6700.0;
+        s.battery.power_w = 0.0;
+        s.vehicle_w = 5500.0;
+        assert_eq!(compute_setpoint(&c, &s).0, -1200);
+        assert_eq!(override_setpoint(&c, &s, (256u16 - 20) as u8).unwrap().0, -1200);
+        assert_eq!(
+            follow_house(crate::optimizer::Intent::Discharge, -3000, &c, &s),
+            -1200
+        );
+
+        // Solar EV mode: while EV is drawing 4200 W of a 4500 W PV surplus (grid net = -300 W),
+        // ev_needs_inverters must stay true so inverters don't shut off EV AC power!
+        let mut ev = crate::config::EvConfig::default();
+        ev.enabled = true;
+        ev.mode = "solar".into();
+        s.meter.net_w_avg = -300.0;
+        s.ev.charging = false; // e.g. 1-tick start transition before raw_state flips to 2
+        s.vehicle_w = 4200.0;
+        assert!(ev_needs_inverters(&ev, &s, 1_000_000, 60));
     }
 }

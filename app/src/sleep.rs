@@ -39,6 +39,8 @@ pub struct SleepController {
     /// Currently asserted state (what we last drove the switches to).
     sleeping: Mutex<bool>,
     last_write: Mutex<Instant>,
+    /// Periodic fallback timer when `telem.mcu` is not populated (bench/tests).
+    last_check: Mutex<Instant>,
     /// Read-only notice is emitted once per sleep request, not per tick.
     dryrun_noted: Mutex<bool>,
 }
@@ -72,6 +74,7 @@ impl SleepController {
             }),
             sleeping: Mutex::new(initial_sleeping),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         });
         let c2 = c.clone();
@@ -205,8 +208,33 @@ impl SleepController {
             }
             (false, false) => {
                 *self.dryrun_noted.lock().unwrap() = false;
-                if writes && Self::any_off(&sc.mcu_dir) && self.drive(&sc.mcu_dir, true) {
-                    self.telem.add_event("info", "sleep", "inverters on (hardware was off)");
+                if writes {
+                    // Live-benchmarked 2026-12-14: each sysfs read of `inverter_N`
+                    // performs a ~102 ms synchronous UART transaction to the
+                    // housekeeping MCU (305 ms for 3 files). Check the 5 s cached
+                    // `telem.mcu.inverter` snapshot in RAM (0 ms) first, falling
+                    // back to a 30 s sysfs check only when MCU sysfs polling is
+                    // absent (e.g. standalone tests).
+                    let mcu_snap = self.telem.current().mcu;
+                    let cooldown_ok =
+                        self.last_write.lock().unwrap().elapsed() >= Duration::from_secs(10);
+                    let need_sysfs_check = if mcu_snap.present && !mcu_snap.inverter.is_empty() {
+                        cooldown_ok && mcu_snap.inverter.iter().any(|v| v.trim() == "0")
+                    } else {
+                        let mut lc = self.last_check.lock().unwrap();
+                        if cooldown_ok && lc.elapsed() >= Duration::from_secs(30) {
+                            *lc = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if need_sysfs_check
+                        && Self::any_off(&sc.mcu_dir)
+                        && self.drive(&sc.mcu_dir, true)
+                    {
+                        self.telem.add_event("info", "sleep", "inverters on (hardware was off)");
+                    }
                 }
             }
         }
@@ -261,6 +289,7 @@ mod tests {
             desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now() }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
         c.tick();
@@ -300,6 +329,7 @@ mod tests {
             desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now() - Duration::from_secs(DEADMAN_SECS + 5) }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
         c.tick();
@@ -321,6 +351,7 @@ mod tests {
             desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now() }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
         c.tick();
@@ -349,6 +380,7 @@ mod tests {
             }),
             sleeping: Mutex::new(initial),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
         // Holding initial state before policy decides keeps them off.
@@ -362,6 +394,39 @@ mod tests {
         assert!(!c.sleeping());
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!telem.current().sleep.sleeping);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn awake_branch_uses_cached_mcu_ram_and_heals_when_ram_reports_zero() {
+        let (dir, cfg, telem) = fixture("ram_heal");
+        let mcu = dir.join("mcu");
+        // Populate telem.mcu as live `poll_mcu` does (all 3 inverters reported "1").
+        telem.update(|s| {
+            s.mcu.present = true;
+            s.mcu.inverter = vec!["1".into(), "1".into(), "1".into()];
+        });
+        let c = SleepController {
+            cfg,
+            telem: telem.clone(),
+            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now() }),
+            sleeping: Mutex::new(false),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_check: Mutex::new(Instant::now()),
+            dryrun_noted: Mutex::new(false),
+        };
+        // Corrupt disk file silently while RAM cache still says "1": 1 Hz tick
+        // must NOT read sysfs every second when RAM cache reports all "1".
+        std::fs::write(mcu.join("inverter_1"), "0").unwrap();
+        c.tick();
+        assert_eq!(state(&mcu), ["1", "0", "1"]);
+
+        // As soon as 5 s `poll_mcu` refreshes RAM cache with "0", awake tick heals it to "1".
+        telem.update(|s| {
+            s.mcu.inverter = vec!["1".into(), "0".into(), "1".into()];
+        });
+        c.tick();
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

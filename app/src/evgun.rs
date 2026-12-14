@@ -445,6 +445,12 @@ pub fn ev_schedule_active(ev_cfg: &EvConfig, now_unix: i64) -> bool {
     if ev_cfg.schedule_slots.is_empty() {
         return false;
     }
+    if !ev_cfg.repeat_daily
+        && ev_cfg.schedule_until != 0
+        && now_unix >= ev_cfg.schedule_until as i64
+    {
+        return false;
+    }
     let idx = crate::policy::local_quarter_index(now_unix);
     ev_cfg.schedule_slots.get(idx).copied().unwrap_or(false)
 }
@@ -538,11 +544,18 @@ impl EvRegulator {
             };
         }
 
-        // 4. Compute clean house load per phase (subtracting EV + battery charge).
+        // 4. Compute clean house load per phase (subtracting EV + actual per-phase battery charge).
         let hard_spike_a = pol_cfg.fuse_limit_a * 1.20;
         let target_fuse_a = (pol_cfg.fuse_limit_a - pol_cfg.fuse_margin_a.max(0.0)).max(1.0);
         let bat_charge_total_w = st.battery.power_w.max(0.0);
-        let bat_charge_per_phase_w = bat_charge_total_w / 3.0;
+        let pos_pp: [f64; 3] = std::array::from_fn(|p| st.policy.per_phase_w[p].max(0) as f64);
+        let pos_sum: f64 = pos_pp.iter().sum();
+        let bat_phase_w: [f64; 3] = if pos_sum > 1.0 {
+            let scale = (bat_charge_total_w / pos_sum).clamp(0.0, 1.15);
+            std::array::from_fn(|p| pos_pp[p] * scale)
+        } else {
+            [bat_charge_total_w / 3.0; 3]
+        };
 
         let mut worst_house_a = 0.0f64;
         let mut max_grid_a = 0.0f64;
@@ -561,7 +574,7 @@ impl EvRegulator {
                 max_grid_a = grid_a;
             }
             let ev_a = if ev_charging { ev_current_a[p].max(0.0) } else { 0.0 };
-            let bat_a = bat_charge_per_phase_w / v;
+            let bat_a = bat_phase_w[p] / v;
             let house_a = (grid_a - ev_a - bat_a).max(0.0);
             if house_a > worst_house_a {
                 worst_house_a = house_a;
@@ -686,19 +699,48 @@ fn run_loop(
     let mut reg = EvRegulator::new();
     let mut last_ac_enable = Instant::now() - Duration::from_secs(3600);
     let mut last_online = false;
+    let mut known_max_ampere: u8 = 0;
     let mut last_block_stop = Instant::now() - Duration::from_secs(3600);
     let timeout = Duration::from_millis(450);
 
     loop {
         let full_cfg = cfg_store.get();
-        let ev_cfg = full_cfg.ev.clone();
+        let mut ev_cfg = full_cfg.ev.clone();
         let interval = Duration::from_secs(ev_cfg.poll_interval_secs.max(1));
+        let now_cfg = crate::telemetry::now_unix();
+
+        // One-shot EV schedule lifecycle (`repeat_daily = false`): stamp a 24 h
+        // deadline if missing, and clear `schedule_slots` once expired.
+        if !ev_cfg.repeat_daily && ev_cfg.schedule_slots.iter().any(|&b| b) {
+            if ev_cfg.schedule_until == 0 {
+                let mut c = full_cfg.clone();
+                c.ev.schedule_until = now_cfg + 86_400;
+                ev_cfg.schedule_until = c.ev.schedule_until;
+                let _ = cfg_store.save(&c);
+            } else if now_cfg >= ev_cfg.schedule_until {
+                let mut c = full_cfg.clone();
+                c.ev.schedule_slots = vec![false; 96];
+                c.ev.schedule_until = 0;
+                ev_cfg = c.ev.clone();
+                if cfg_store.save(&c).is_ok() {
+                    telem.add_event(
+                        "info",
+                        "evgun",
+                        "one-shot EV schedule expired after 24 h — cleared",
+                    );
+                }
+            }
+        }
 
         if !ev_cfg.enabled {
             if port.is_some() {
                 port = None;
             }
+            known_max_ampere = 0;
             telem.update(|s| {
+                if s.vehicle_w.abs() > 1e-6 {
+                    s.dirty_signals |= crate::telemetry::SIG_VEH;
+                }
                 s.ev.enabled = false;
                 s.ev.online = false;
                 s.ev.status = "offline".into();
@@ -708,7 +750,6 @@ fn run_loop(
                 s.ev.mode = ev_cfg.mode.clone();
                 s.ev.reason = "disabled".into();
                 s.vehicle_w = 0.0;
-                crate::telemetry::derive_load(s);
             });
             std::thread::sleep(Duration::from_secs(2));
             continue;
@@ -749,6 +790,7 @@ fn run_loop(
                 telem.add_event("warn", "evgun", "EV-gun offline (no serial reply)");
                 last_online = false;
             }
+            known_max_ampere = 0;
             if full_cfg.control.writes_enabled
                 && !sleep.sleeping()
                 && bus.is_connected()
@@ -772,6 +814,9 @@ fn run_loop(
                 }
             }
             telem.update(|s| {
+                if s.vehicle_w.abs() > 1e-6 {
+                    s.dirty_signals |= crate::telemetry::SIG_VEH;
+                }
                 s.ev.enabled = true;
                 s.ev.online = false;
                 s.ev.status = "offline".into();
@@ -781,7 +826,6 @@ fn run_loop(
                 s.ev.mode = ev_cfg.mode.clone();
                 s.ev.reason = "waiting for EV-gun power (0x0FD3)".into();
                 s.vehicle_w = 0.0;
-                crate::telemetry::derive_load(s);
             });
             std::thread::sleep(interval);
             continue;
@@ -809,7 +853,12 @@ fn run_loop(
             }
         }
 
-        let max_ampere = read_max_ampere(sp, timeout).unwrap_or(0);
+        if let Ok(a) = read_max_ampere(sp, timeout) {
+            if (MIN_AMPS..=MAX_AMPS).contains(&a) {
+                known_max_ampere = a;
+            }
+        }
+        let mut max_ampere = known_max_ampere;
         let relay_temp = read_relay_temp(sp, timeout).unwrap_or(0.0) as f64;
         let pcb_temp = read_pcb_temp(sp, timeout).unwrap_or(0.0) as f64;
         let mut voltage_v = [0.0f64; 3];
@@ -870,9 +919,13 @@ fn run_loop(
                 }
             } else {
                 let target_a = decision.target_a.clamp(MIN_AMPS, MAX_AMPS);
-                if max_ampere != target_a {
+                let mut amp_verified = known_max_ampere == target_a;
+                if !amp_verified {
                     match set_max_ampere(sp, target_a, timeout) {
                         Ok(()) => {
+                            known_max_ampere = target_a;
+                            max_ampere = target_a;
+                            amp_verified = true;
                             telem.add_event(
                                 "info",
                                 "evgun",
@@ -885,10 +938,16 @@ fn run_loop(
                                 "evgun",
                                 format!("set_max_ampere({target_a}) failed: {e}"),
                             );
+                            // Safety: if already charging at an unknown or higher
+                            // limit when a fuse throttle write fails, pause immediately
+                            // rather than allowing 16 A draw above fuse target.
+                            if charging && (known_max_ampere == 0 || known_max_ampere > target_a) {
+                                let _ = toggle_charging(sp, false, timeout);
+                            }
                         }
                     }
                 }
-                if !charging && plugged {
+                if amp_verified && !charging && plugged {
                     match toggle_charging(sp, true, timeout) {
                         Ok(()) => {
                             telem.add_event(
@@ -928,9 +987,12 @@ fn run_loop(
         };
 
         telem.update(|s| {
+            let new_veh = ev_state.power_w;
+            if (s.vehicle_w - new_veh).abs() > 1e-6 {
+                s.dirty_signals |= crate::telemetry::SIG_VEH;
+            }
             s.ev = ev_state;
-            s.vehicle_w = s.ev.power_w;
-            crate::telemetry::derive_load(s);
+            s.vehicle_w = new_veh;
         });
 
         std::thread::sleep(interval);
@@ -1116,5 +1178,42 @@ mod tests {
         // Stale meter > 30s -> immediate pause
         let st_stale = test_state([5.0, 5.0, 5.0], 2300, 35);
         assert_eq!(reg.step(&ev_cfg, &pol, &st_stale, true, true, [6.0, 6.0, 6.0], 2300).target_a, 0);
+    }
+
+    #[test]
+    fn asymmetric_battery_charge_does_not_overestimate_heavy_phase_headroom() {
+        let mut reg = EvRegulator::new();
+        let mut ev_cfg = EvConfig::default();
+        ev_cfg.enabled = true;
+        ev_cfg.mode = "now".into();
+        ev_cfg.max_current_a = 16;
+        let mut pol = PolicyConfig::default();
+        pol.fuse_limit_a = 20.5;
+        pol.fuse_margin_a = 1.0; // continuous target = 19.5 A
+
+        // L1 and L2 are charging battery at 3450 W (15 A @ 230 V) + 1 A house = 16 A grid;
+        // L3 has heat pump drawing 18.0 A house load and 0 W battery charge!
+        // Total battery charge = 6900 W, per_phase_w = [3450, 3450, 0].
+        // Real house load on L3 is 18.0 A -> available symmetric EV headroom is 1.5 A (< 6 A -> 0 A!).
+        let mut st = test_state([16.0, 16.0, 18.0], 3000, 1);
+        st.battery.power_w = 6900.0;
+        st.policy.per_phase_w = [3450, 3450, 0];
+        let d = reg.step(&ev_cfg, &pol, &st, false, true, [0.0; 3], 3000);
+        assert_eq!(
+            d.target_a, 0,
+            "EV must NOT start when L3 house load is 18 A and battery charges only on L1/L2: {d:?}"
+        );
+    }
+
+    #[test]
+    fn one_shot_ev_schedule_expires_at_schedule_until() {
+        let mut ev_cfg = EvConfig::default();
+        ev_cfg.schedule_slots = vec![true; 96];
+        ev_cfg.repeat_daily = false;
+        ev_cfg.schedule_until = 5_000;
+        assert!(ev_schedule_active(&ev_cfg, 4_999));
+        assert!(!ev_schedule_active(&ev_cfg, 5_000));
+        ev_cfg.repeat_daily = true;
+        assert!(ev_schedule_active(&ev_cfg, 9_999));
     }
 }

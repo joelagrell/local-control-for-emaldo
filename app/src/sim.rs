@@ -43,7 +43,12 @@ pub fn start(telem: Arc<TelemStore>) {
                 telem.update(|st| {
                     st.pv.power_w = pv;
                     st.load.net_w = load;
+                    st.load.derived = false;
                     st.battery.power_w = bat;
+                    st.dirty_signals |= crate::telemetry::SIG_BAT
+                        | crate::telemetry::SIG_GRID
+                        | crate::telemetry::SIG_LOAD
+                        | crate::telemetry::SIG_PV;
                     st.battery.soc_percent = soc;
                     st.battery.voltage_v = 400.0 + bat / 3300.0 * 8.0;
                     st.battery.temp_c = 22.0 + 3.0 * (t / 5.0).sin();

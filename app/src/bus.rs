@@ -45,9 +45,33 @@ impl Bus {
 
     /// Attach a set of ports (index 0 = primary). Missing ones are skipped
     /// by the caller (pass only successfully opened ports in order).
+    #[allow(dead_code)]
     pub fn attach_all(&self, ports: Vec<SerialPort>) {
         self.skip_fast_block.store(false, Ordering::Relaxed);
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
+    }
+
+    /// Attach fixed-index port slots (1:1 with `hardware.inverter_ports`), keeping
+    /// `None` at any slot that has not booted yet so phase-to-inverter mapping
+    /// (`phase_map`) never shifts onto the wrong grid phase.
+    pub fn attach_slots(&self, slots: Vec<Option<SerialPort>>) {
+        self.skip_fast_block.store(false, Ordering::Relaxed);
+        *self.ports.lock().unwrap() = slots;
+    }
+
+    /// Attach a newly woken inverter port into its fixed slot `idx`.
+    pub fn set_slot(&self, idx: usize, port: SerialPort) {
+        self.skip_fast_block.store(false, Ordering::Relaxed);
+        let mut guard = self.ports.lock().unwrap();
+        if idx >= guard.len() {
+            guard.resize_with(idx + 1, || None);
+        }
+        guard[idx] = Some(port);
+    }
+
+    /// Total number of configured slots (connected + pending).
+    pub fn slot_count(&self) -> usize {
+        self.ports.lock().unwrap().len()
     }
 
     pub fn detach(&self) {
@@ -82,8 +106,8 @@ impl Bus {
     ) -> Result<T, String> {
         let mut guard = self.ports.lock().unwrap();
         let port = guard
-            .first_mut()
-            .and_then(|p| p.as_mut())
+            .iter_mut()
+            .find_map(|p| p.as_mut())
             .ok_or_else(|| "bus not connected".to_string())?;
         f(port).map_err(|e| e.to_string())
     }
@@ -356,6 +380,7 @@ impl Bus {
             let mut handles = Vec::with_capacity(guard.len());
             for (i, slot) in guard.iter_mut().enumerate() {
                 let Some(port) = slot.as_mut() else {
+                    errs.push((i, "port not connected yet".into()));
                     continue;
                 };
                 let handle = s.spawn(move || {
@@ -393,7 +418,7 @@ impl Bus {
         timeout: Duration,
         skip_noop: bool,
     ) -> Vec<(usize, Result<(), String>)> {
-        let n = self.len().max(1);
+        let n = self.slot_count().max(1);
         let vals = vec![value; n];
         self.write_setpoint_per_phase(slave, blk_start, blk_len, reg, &vals, timeout, skip_noop)
     }
@@ -418,12 +443,13 @@ impl Bus {
             let mut handles = Vec::with_capacity(guard.len());
             for (i, slot) in guard.iter_mut().enumerate() {
                 let Some(port) = slot.as_mut() else {
+                    out.push((i, Err("port not connected yet".into())));
                     continue;
                 };
                 let value = values.get(i).copied().unwrap_or(0);
                 let handle = s.spawn(move || -> Result<(), String> {
                     let b = retry_stale_port(port, |p| {
-                        modbus::read_registers_fast(
+                        modbus::read_registers_quiet(
                             p,
                             modbus::FC_READ_HOLDING,
                             slave,

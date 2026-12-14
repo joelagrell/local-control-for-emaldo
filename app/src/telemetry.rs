@@ -97,6 +97,12 @@ pub struct PolicyInfo {
     /// optimize.
     #[serde(default)]
     pub planner: String,
+    /// Confirmed per-phase battery power allocation mapped to grid phases
+    /// `[L1, L2, L3]` in watts (`+` = charge, `-` = discharge). Used by the EV
+    /// fuse regulator so asymmetric battery charge on L1/L2 is never subtracted
+    /// as phantom house-load headroom on an uncharged heavy phase (e.g. L3).
+    #[serde(default)]
+    pub per_phase_w: [i32; 3],
 }
 
 /// Inverter sleep state (sleep.rs), driven by the optimizer's sleep slots.
@@ -231,6 +237,10 @@ pub struct MeterState {
     /// Single filter layer (untouched by `SignalFilter`), resets on >300 W step.
     #[serde(default)]
     pub power_w_avg: [f64; 3],
+    /// True once `power_w_avg` has been populated by at least one live B-sensor sample
+    /// (distinguishes genuine `[0.0, 0.0, 0.0]` balanced phases from uninitialized default).
+    #[serde(default)]
+    pub power_w_avg_ready: bool,
     pub freq_hz: f64,
     /// Local day the counters cover.
     pub day: String,
@@ -323,7 +333,17 @@ pub struct State {
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,
+    /// Internal per-update bitmask indicating which physical power channels
+    /// received a fresh hardware sample during `Store::update` (`SIG_*`).
+    #[serde(skip)]
+    pub(crate) dirty_signals: u8,
 }
+
+pub const SIG_BAT: u8 = 1 << 0;
+pub const SIG_GRID: u8 = 1 << 1;
+pub const SIG_LOAD: u8 = 1 << 2;
+pub const SIG_PV: u8 = 1 << 3;
+pub const SIG_VEH: u8 = 1 << 4;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PvState {
@@ -384,7 +404,7 @@ pub fn now_unix() -> u64 {
 /// 2-sample step-confirm bypass. Eliminates single-sample `0 W` dropouts and
 /// CAN/meter race glitches while keeping smooth values for Web UI, HA sensors,
 /// and closed-loop control (instantaneous per-phase `meter.current_a` stays
-/// unfiltered for >133% hard fuse spike protection).
+/// unfiltered for >120% hard fuse spike protection).
 #[derive(Clone, Debug, Default)]
 pub struct SignalFilter {
     raw: [f64; 3],
@@ -517,22 +537,49 @@ impl Store {
             let prev_grid = g.state.grid.net_w;
             let prev_load = g.state.load.net_w;
             let prev_pv = g.state.pv.power_w;
+            let prev_veh = g.state.vehicle_w;
+            g.state.dirty_signals = 0;
             f(&mut g.state);
-            if (g.state.battery.power_w - prev_bat).abs() > 1e-6 {
+            let dirty = g.state.dirty_signals;
+            g.state.dirty_signals = 0;
+
+            let bat_updated =
+                (dirty & SIG_BAT != 0) || (g.state.battery.power_w - prev_bat).abs() > 1e-6;
+            let grid_updated =
+                (dirty & SIG_GRID != 0) || (g.state.grid.net_w - prev_grid).abs() > 1e-6;
+            let pv_updated =
+                (dirty & SIG_PV != 0) || (g.state.pv.power_w - prev_pv).abs() > 1e-6;
+            let veh_updated =
+                (dirty & SIG_VEH != 0) || (g.state.vehicle_w - prev_veh).abs() > 1e-6;
+
+            // Filter primary measured signals BEFORE deriving household load so
+            // a rejected 1-tick `0 W` battery/grid dropout never leaks into
+            // `load.net_w`, and genuine repeated samples flush old dropouts out
+            // of the 3-sample median window even when `new_raw == prev_filtered`.
+            if bat_updated {
                 let raw = g.state.battery.power_w;
                 g.state.battery.power_w = g.filters.battery_w.push(raw);
             }
-            if (g.state.grid.net_w - prev_grid).abs() > 1e-6 {
+            if grid_updated {
                 let raw = g.state.grid.net_w;
                 g.state.grid.net_w = g.filters.grid_w.push(raw);
             }
-            if (g.state.load.net_w - prev_load).abs() > 1e-6 {
-                let raw = g.state.load.net_w;
-                g.state.load.net_w = g.filters.load_w.push_median_only(raw);
-            }
-            if (g.state.pv.power_w - prev_pv).abs() > 1e-6 {
+            if pv_updated {
                 let raw = g.state.pv.power_w;
                 g.state.pv.power_w = g.filters.pv_w.push(raw);
+            }
+
+            let direct_load_updated = (dirty & SIG_LOAD != 0)
+                || (!g.state.load.derived && (g.state.load.net_w - prev_load).abs() > 1e-6);
+            if direct_load_updated {
+                let raw = g.state.load.net_w;
+                g.state.load.net_w = g.filters.load_w.push_median_only(raw);
+            } else if g.state.load.derived
+                && (bat_updated || grid_updated || pv_updated || veh_updated)
+            {
+                derive_load(&mut g.state);
+                let raw = g.state.load.net_w;
+                g.state.load.net_w = g.filters.load_w.push_median_only(raw);
             }
             g.state.updated_at = now_unix();
             (g.state.clone(), g.subs.clone())
@@ -669,5 +716,49 @@ mod derive_load_tests {
         let v2 = f.push(130.0);
         let v3 = f.push(115.0);
         assert!(v1 >= 0.0 && v2 > v1 && (v3 - 76.7).abs() < 20.0, "{v1} {v2} {v3}");
+    }
+
+    #[test]
+    fn store_flushes_rejected_dropout_and_filters_before_derive_load() {
+        let store = Store::new();
+        // Seed steady-state: house = 1500 W (grid = 0 W, battery = -1500 W discharging)
+        for _ in 0..3 {
+            store.update(|s| {
+                s.grid.net_w = 0.0;
+                s.battery.power_w = -1500.0;
+                s.load.derived = true;
+                s.dirty_signals |= SIG_GRID | SIG_BAT;
+            });
+        }
+        assert_eq!(store.current().battery.power_w, -1500.0);
+        assert_eq!(store.current().load.net_w, 1500.0);
+
+        // Tick 4: 1-tick `0 W` raw battery dropout (even if caller called derive_load inside closure!).
+        // Store::update must reject the `0 W` battery dropout FIRST and keep derived load at 1500 W.
+        let st_drop1 = store.update(|s| {
+            s.battery.power_w = 0.0;
+            s.dirty_signals |= SIG_BAT;
+            derive_load(s); // would have set load = 0 W if unfiltered!
+        });
+        assert_eq!(st_drop1.battery.power_w, -1500.0);
+        assert_eq!(st_drop1.load.net_w, 1500.0);
+
+        // Ticks 5 & 6: battery reports -1500 W again (same as prev_filtered = -1500 W!).
+        // With SIG_BAT set, Store::update MUST still push -1500 W so the `0 W` dropout
+        // is flushed out of the 3-sample median buffer.
+        for _ in 0..2 {
+            store.update(|s| {
+                s.battery.power_w = -1500.0;
+                s.dirty_signals |= SIG_BAT;
+            });
+        }
+
+        // Tick 7: a second single-tick `0 W` dropout arrives -> must ALSO be rejected!
+        let st_drop2 = store.update(|s| {
+            s.battery.power_w = 0.0;
+            s.dirty_signals |= SIG_BAT;
+        });
+        assert_eq!(st_drop2.battery.power_w, -1500.0);
+        assert_eq!(st_drop2.load.net_w, 1500.0);
     }
 }

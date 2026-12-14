@@ -257,7 +257,8 @@ impl Controller {
                 st.verified.insert(req.register, req.value);
                 if req.register == crate::regs::hs_control::MAX_POWER {
                     st.verified_per_phase = req.per_phase.or_else(|| {
-                        let p = req.value / 3;
+                        let n = self.bus.slot_count().max(1) as i32;
+                        let p = if req.system_watts { req.value / n } else { req.value };
                         Some([p, p, p])
                     });
                 }
@@ -310,10 +311,11 @@ impl Controller {
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
         let in_block = req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
-        let fanout = in_block && self.bus.len() > 1;
+        let slots = self.bus.slot_count();
+        let fanout = in_block && (slots > 1 || req.per_phase.is_some());
         // Gate 2: range. A system-wide wattage is checked against the
         // per-phase limit x phase count; the fan-out below divides it.
-        let phases = if fanout { self.bus.len() as i32 } else { 1 };
+        let phases = if fanout { slots.max(3) as i32 } else { 1 };
         let (lo, hi) = if req.system_watts {
             (spec.min.saturating_mul(phases), spec.max.saturating_mul(phases))
         } else {
@@ -495,11 +497,12 @@ impl Controller {
     }
 
     fn rate_check(&self, register: u16, min_interval_ms: u64, max_per_min: u32, bypass: bool) -> Result<(), String> {
-        if bypass {
-            return Ok(());
-        }
         let mut st = self.rate.lock().unwrap();
         let now = Instant::now();
+        if bypass {
+            st.last_write.insert(register, now);
+            return Ok(());
+        }
         while st.window.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
             st.window.pop_front();
         }
