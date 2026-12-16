@@ -27,7 +27,7 @@
 use crate::control::Actuator;
 use crate::telemetry::Store as TelemStore;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The two config sections the policy loop reads, so both roles can run the
 /// same engine: the driver takes them from its TOML store, the bridge role from
@@ -191,6 +191,8 @@ impl Engine {
         // Per-phase split of the setpoint (phasebal.rs) for fallback modes.
         let mut phases = crate::phasebal::PhaseBalancer::default();
         let mut last_split: Option<[i32; 3]> = None;
+        // Target-reached latch + 99.67% top-balance taper completion (anti-flutter).
+        let mut target_latch = TargetLatch::default();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -534,27 +536,89 @@ impl Engine {
             } else {
                 (setpoint_w, reason)
             };
+            // Target-latch + 99.67% top-balance taper completion (eliminates
+            // 100% sleep/wake relay chatter on 0.33% BMS voltage relaxation and
+            // prevents getting stuck oscillating at 99.67% balancing taper).
+            let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+            let block_key = current_slot_block(&cfg, now as i64, active_plan.as_ref());
+            let (latched, latch_reason) = if have_battery && !boosting && !recharging && !reserving
+            {
+                target_latch.step(
+                    block_key,
+                    st.battery.soc_percent,
+                    st.battery.power_w,
+                    discharge_floor(&cfg),
+                    sleeping,
+                    Instant::now(),
+                )
+            } else {
+                (false, None)
+            };
+            if latched {
+                setpoint_w = 0;
+                if let Some(lr) = latch_reason {
+                    reason = lr.to_string();
+                }
+            }
+            // Emergency sleep at SoC <= 3.0% in non-charging modes (always
+            // bypasses sleep toggle cooldown; charging modes may wake at <= 3%).
+            let emergency_sleep = self.sleep.is_some()
+                && cfg.sleep.enabled
+                && have_battery
+                && !block_key.is_charging()
+                && !boosting
+                && !recharging
+                && !reserving
+                && st.battery.soc_percent <= EMERGENCY_SLEEP_SOC;
+            if emergency_sleep {
+                setpoint_w = 0;
+                want_sleep = true;
+                sleep_why = format!(
+                    "emergency sleep: SoC {:.1}% <= {:.1}%",
+                    st.battery.soc_percent, EMERGENCY_SLEEP_SOC
+                );
+            }
             // Extended smart sleep: also allow sleeping on idle mode, scheduled
-            // idle overrides, min-SoC halted discharge, and reached-target
+            // idle overrides, min-SoC halted discharge, and reached/latched
             // charge slots (never mid-slot during an active discharge while
-            // above the SoC floor). Respects smart pre-wake before active slots.
+            // above the SoC floor). Respects smart pre-wake before active slots
+            // (skipping pre-wake if the next slot is the same already-latched block).
             if self.sleep.is_some()
                 && cfg.sleep.enabled
                 && !want_sleep
                 && !recharging
                 && !boosting
                 && !reserving
-                && should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w)
+                && (latched
+                    || should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w))
             {
-                want_sleep = true;
-                sleep_why = if st.battery.soc_percent <= discharge_floor(&cfg) {
-                    "min SoC reached, inverters off".to_string()
-                } else {
-                    "idle slot, inverters off".to_string()
-                };
+                let next_same_latched = latched
+                    && current_slot_block(
+                        &cfg,
+                        (now as i64) - (now as i64).rem_euclid(900) + 900,
+                        active_plan.as_ref(),
+                    ) == block_key;
+                if next_same_latched
+                    || should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), 0)
+                {
+                    want_sleep = true;
+                    sleep_why = if let Some(lr) = latch_reason {
+                        format!("{lr}, inverters off")
+                    } else if st.battery.soc_percent <= discharge_floor(&cfg) {
+                        "min SoC reached, inverters off".to_string()
+                    } else {
+                        "idle slot, inverters off".to_string()
+                    };
+                }
             }
             // Both kinds of forced charge need the inverters, so they beat sleep.
             let mut want_sleep = want_sleep && !recharging && !boosting && !reserving;
+            let sleep_bypass_cooldown = emergency_sleep
+                || boosting
+                || recharging
+                || (block_key.is_charging()
+                    && have_battery
+                    && st.battery.soc_percent <= EMERGENCY_SLEEP_SOC);
             // Daylight gate: the single PV-vs-overhead thermostat for the
             // inverter switches. Run beats a planned sleep onto harvestable
             // PV (the measured surplus is stored); Doze switches an idle unit
@@ -728,7 +792,7 @@ impl Engine {
                 None => (setpoint_w, reason),
             };
             if let Some(sc) = &self.sleep {
-                sc.set_desired(want_sleep, &reason);
+                sc.set_desired_with_bypass(want_sleep, &reason, sleep_bypass_cooldown);
             }
             let cs = self.act.status();
             // Closed-loop 2 s damped discharge load-following with anti-windup,
@@ -882,12 +946,27 @@ impl Engine {
                 continue;
             }
             let reg = setpoint_w;
+            // Fallback to MCU battery.temp_c (or NaN -> 20 C default) when CAN
+            // pack temps have not populated yet so derate.rs never false-blocks
+            // charging on uninitialized 0.0 C.
+            let (t_min_c, t_max_c) = if st.battery.temp_min_c == 0.0
+                && st.battery.temp_max_c == 0.0
+                && (st.battery.temp_c > 0.5 || st.battery.modules == 0)
+            {
+                if st.battery.temp_c > 0.0 {
+                    (st.battery.temp_c, st.battery.temp_c)
+                } else {
+                    (f64::NAN, f64::NAN)
+                }
+            } else {
+                (st.battery.temp_min_c, st.battery.temp_max_c)
+            };
             let verdict = crate::derate::apply(
                 &cfg.derate,
                 reg,
                 st.battery.soc_percent,
-                st.battery.temp_min_c,
-                st.battery.temp_max_c,
+                t_min_c,
+                t_max_c,
                 st.battery.cell_min_mv,
                 st.battery.charge_blocked,
                 &crate::derate::DerateSource::Policy,
@@ -1207,7 +1286,20 @@ fn override_setpoint(
                 ))
             }
         }
-        101..=127 => None,
+        101 => {
+            if soc > discharge_floor(p) {
+                Some((
+                    -p.discharge_limit(),
+                    format!("schedule override: cover the house (soc {soc:.0}%)"),
+                ))
+            } else {
+                Some((
+                    0,
+                    format!("schedule override: cover the house at floor (soc {soc:.0}%)"),
+                ))
+            }
+        }
+        102..=127 => None,
         _ => {
             let target = (256 - slot as u32) as f64;
             if soc > target && soc > discharge_floor(p) {
@@ -1506,11 +1598,17 @@ fn is_active_discharge_slot(
     let soc = st.battery.soc_percent;
     let floor = discharge_floor(cfg);
     if let Some(slot) = schedule_slot(cfg, now_i) {
+        if slot == 101 {
+            return soc > floor;
+        }
         if slot >= 129 {
             let target = (256 - slot as u32) as f64;
             return soc > target && soc > floor;
         }
         return false;
+    }
+    if cfg.mode == "auto" && cfg.override_slots.is_empty() && cfg.override_default == 101 {
+        return soc > floor;
     }
     if cfg.mode == "discharge" {
         return soc > floor;
@@ -1527,6 +1625,189 @@ fn is_active_discharge_slot(
         }
     }
     false
+}
+
+/// Emergency sleep SoC threshold (%): non-charging modes may immediately sleep
+/// bypassing the global toggle cooldown; charging modes may wake immediately.
+const EMERGENCY_SLEEP_SOC: f64 = 3.0;
+const FULL_SOC_HARD: f64 = 99.9;
+const FULL_SOC_TAPER_MIN: f64 = 99.3;
+const FULL_TAPER_MAX_POWER_W: f64 = 250.0;
+const FULL_TAPER_HOLD: Duration = Duration::from_secs(120);
+const REARM_HYSTERESIS_PCT: f64 = 2.5;
+
+/// Logical slot block identity for target-latching across contiguous 15-min
+/// slots of the same intent/target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotBlockKey {
+    IdleSleep,
+    ChargeToFull,
+    ChargeTarget(u8),
+    DischargeTarget(u8),
+    CoverHouse,
+    Other,
+}
+
+impl SlotBlockKey {
+    fn is_charging(self) -> bool {
+        matches!(self, Self::ChargeToFull | Self::ChargeTarget(_))
+    }
+}
+
+fn current_slot_block(
+    cfg: &crate::config::PolicyConfig,
+    now_i: i64,
+    plan: Option<&crate::optimizer::Plan>,
+) -> SlotBlockKey {
+    use crate::optimizer::Intent;
+    if let Some(slot) = schedule_slot(cfg, now_i) {
+        return match slot {
+            0x00 => SlotBlockKey::IdleSleep,
+            100 => SlotBlockKey::ChargeToFull,
+            1..=99 => SlotBlockKey::ChargeTarget(slot),
+            101 => SlotBlockKey::CoverHouse,
+            129..=255 => SlotBlockKey::DischargeTarget((256 - slot as u32) as u8),
+            _ => SlotBlockKey::Other,
+        };
+    }
+    match cfg.mode.as_str() {
+        "idle" => SlotBlockKey::IdleSleep,
+        "charge" => {
+            if cfg.override_high >= 100 {
+                SlotBlockKey::ChargeToFull
+            } else {
+                SlotBlockKey::ChargeTarget(cfg.override_high)
+            }
+        }
+        "discharge" => SlotBlockKey::DischargeTarget(discharge_floor(cfg).round() as u8),
+        "auto" if cfg.override_slots.is_empty() && cfg.override_default == 101 => {
+            SlotBlockKey::CoverHouse
+        }
+        "optimize" => {
+            let intent = plan
+                .and_then(|p| {
+                    p.slots
+                        .iter()
+                        .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                        .map(|s| s.intent)
+                        .or(Some(p.now_intent))
+                })
+                .unwrap_or(Intent::Idle);
+            match intent {
+                Intent::Sleep | Intent::Idle => SlotBlockKey::IdleSleep,
+                Intent::Charge => {
+                    let max_soc = if cfg.optimizer.max_soc_percent > 0.0 {
+                        cfg.optimizer.max_soc_percent
+                    } else {
+                        100.0
+                    };
+                    if max_soc >= 99.5 {
+                        SlotBlockKey::ChargeToFull
+                    } else {
+                        SlotBlockKey::ChargeTarget(max_soc.round() as u8)
+                    }
+                }
+                Intent::Discharge => {
+                    SlotBlockKey::DischargeTarget(discharge_floor(cfg).round() as u8)
+                }
+                Intent::SelfUse => SlotBlockKey::CoverHouse,
+                Intent::Hold => SlotBlockKey::Other,
+            }
+        }
+        _ => SlotBlockKey::Other,
+    }
+}
+
+/// Per-block target latch + `ChargeToFull` taper detector.
+#[derive(Debug, Default)]
+struct TargetLatch {
+    last_block: Option<SlotBlockKey>,
+    latched: bool,
+    taper_since: Option<Instant>,
+    taper_completed: bool,
+}
+
+impl TargetLatch {
+    fn step(
+        &mut self,
+        block: SlotBlockKey,
+        soc_pct: f64,
+        battery_power_w: f64,
+        floor_pct: f64,
+        is_sleeping: bool,
+        now: Instant,
+    ) -> (bool, Option<&'static str>) {
+        if self.last_block != Some(block) {
+            self.last_block = Some(block);
+            self.latched = false;
+            self.taper_since = None;
+            self.taper_completed = false;
+        }
+        match block {
+            SlotBlockKey::ChargeToFull => {
+                if soc_pct >= FULL_SOC_HARD {
+                    self.latched = true;
+                    self.taper_since = None;
+                } else if !self.latched {
+                    let in_taper = soc_pct >= FULL_SOC_TAPER_MIN
+                        && battery_power_w <= FULL_TAPER_MAX_POWER_W
+                        && !is_sleeping;
+                    if in_taper {
+                        let since = *self.taper_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= FULL_TAPER_HOLD {
+                            self.latched = true;
+                            self.taper_completed = true;
+                        }
+                    } else {
+                        self.taper_since = None;
+                    }
+                } else if soc_pct <= FULL_SOC_HARD - REARM_HYSTERESIS_PCT {
+                    self.latched = false;
+                    self.taper_completed = false;
+                    self.taper_since = None;
+                }
+                if self.latched {
+                    let why = if self.taper_completed {
+                        "full charge taper complete (latched)"
+                    } else {
+                        "charge target 100% reached (latched)"
+                    };
+                    (true, Some(why))
+                } else {
+                    (false, None)
+                }
+            }
+            SlotBlockKey::ChargeTarget(n) => {
+                let target = n as f64;
+                if soc_pct >= target {
+                    self.latched = true;
+                } else if self.latched && soc_pct <= target - REARM_HYSTERESIS_PCT {
+                    self.latched = false;
+                }
+                if self.latched {
+                    (true, Some("charge target reached (latched)"))
+                } else {
+                    (false, None)
+                }
+            }
+            SlotBlockKey::DischargeTarget(t) => {
+                let target = (t as f64).max(floor_pct);
+                if soc_pct <= target {
+                    self.latched = true;
+                } else if self.latched && soc_pct >= target + REARM_HYSTERESIS_PCT {
+                    self.latched = false;
+                }
+                if self.latched {
+                    (true, Some("discharge target reached (latched)"))
+                } else {
+                    (false, None)
+                }
+            }
+            SlotBlockKey::IdleSleep | SlotBlockKey::CoverHouse | SlotBlockKey::Other => {
+                (false, None)
+            }
+        }
+    }
 }
 
 /// Extended smart sleep check: allows sleeping on idle mode, scheduled idle
@@ -1548,7 +1829,7 @@ fn should_sleep_idle(
     if !have_battery {
         return false;
     }
-    if schedule_slot(cfg, now_i) == Some(101) || is_active_discharge_slot(cfg, st, now_i, plan) {
+    if is_active_discharge_slot(cfg, st, now_i, plan) {
         return false;
     }
     let slot_end = now_i - now_i.rem_euclid(900) + 900;
@@ -4619,5 +4900,91 @@ Connection: close
             balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1002, 10_800, [0, 0, 0]);
         assert_eq!(inv_spike, [0, 0, 0]);
         assert_eq!(note_spike, Some("fuse: hard spike >120% -> 0 W"));
+    }
+
+    #[test]
+    fn target_latch_prevents_100pct_flutter_and_completes_99_67_taper() {
+        let mut latch = TargetLatch::default();
+        let t0 = Instant::now();
+
+        // 1. Reaching 100.0% latches immediately.
+        let (l, _) = latch.step(SlotBlockKey::ChargeToFull, 100.0, 500.0, 5.0, false, t0);
+        assert!(l);
+
+        // BMS voltage relaxation drops SoC to 99.33% -> stays latched (no flutter!).
+        let (l, _) = latch.step(
+            SlotBlockKey::ChargeToFull,
+            99.33,
+            0.0,
+            5.0,
+            true,
+            t0 + Duration::from_secs(5),
+        );
+        assert!(l, "0.67% voltage relaxation must NOT break latch");
+
+        // Drops past 2.5% hysteresis (<= 97.4%) -> rearms.
+        let (l, _) = latch.step(
+            SlotBlockKey::ChargeToFull,
+            97.3,
+            0.0,
+            5.0,
+            true,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(!l, "2.5% hysteresis should rearm");
+
+        // 2. Top-balancing taper at 99.67% with <= 250 W for 120 s latches cleanly.
+        let (l, _) = latch.step(
+            SlotBlockKey::ChargeToFull,
+            99.67,
+            180.0,
+            5.0,
+            false,
+            t0 + Duration::from_secs(20),
+        );
+        assert!(!l, "taper just started");
+        let (l, why) = latch.step(
+            SlotBlockKey::ChargeToFull,
+            99.67,
+            150.0,
+            5.0,
+            false,
+            t0 + Duration::from_secs(141),
+        );
+        assert!(l, "taper >= 120 s at 99.67% <= 250 W must latch");
+        assert!(why.unwrap().contains("taper"));
+
+        // 3. Slot mode change resets latch, and sleeping at 99.33% does NOT false-trigger taper.
+        let (l, _) = latch.step(
+            SlotBlockKey::IdleSleep,
+            99.33,
+            0.0,
+            5.0,
+            true,
+            t0 + Duration::from_secs(150),
+        );
+        assert!(!l);
+        let (l, _) = latch.step(
+            SlotBlockKey::ChargeToFull,
+            99.33,
+            0.0,
+            5.0,
+            true,
+            t0 + Duration::from_secs(400),
+        );
+        assert!(!l, "sleeping inverter at 0 W must NOT count as taper");
+    }
+
+    #[test]
+    fn slot_101_cover_house_uses_active_discharge_follow() {
+        let mut cfg = crate::config::PolicyConfig::default();
+        cfg.mode = "auto".into();
+        cfg.reserve_percent = 5.0;
+        cfg.override_slots = vec![101u8; 96];
+        let mut st = State::default();
+        st.battery.soc_percent = 50.0;
+        assert!(is_active_discharge_slot(&cfg, &st, 1_700_000_000, None));
+        st.battery.soc_percent = 5.0;
+        assert!(!is_active_discharge_slot(&cfg, &st, 1_700_000_000, None));
     }
 }

@@ -306,6 +306,10 @@ pub struct HardwareConfig {
     /// no extra cap (charger/fuse limit applies).
     #[serde(default)]
     pub ev_max_current_a: u32,
+    /// Optional 96-slot (15-min local time) EV charging schedule used when
+    /// `ev_charge_mode == "schedule"`. Empty = no scheduled EV slots.
+    #[serde(default)]
+    pub ev_schedule_slots: Vec<bool>,
     #[serde(default = "default_fb")]
     pub framebuffer: String,
     #[serde(default = "default_true")]
@@ -826,6 +830,16 @@ pub struct SleepConfig {
     /// the pre-wake window of the next non-sleep slot.
     pub doze_pv_w: f64,
     pub doze_delay_secs: u64,
+    /// Minimum seconds between inverter sleep/wake relay toggles (default
+    /// 300 s = 5 min) to prevent contactor chatter from 0.33 % BMS SoC bounce.
+    /// Bypassed for emergency sleep (SoC <= 3 %), dead-man, sleep disabled,
+    /// boost, and active EV charging.
+    #[serde(default = "default_min_toggle_cooldown")]
+    pub min_toggle_cooldown_secs: u64,
+}
+
+fn default_min_toggle_cooldown() -> u64 {
+    300
 }
 
 impl Default for SleepConfig {
@@ -841,6 +855,7 @@ impl Default for SleepConfig {
             probe_secs: 120,
             doze_pv_w: 150.0,
             doze_delay_secs: 300,
+            min_toggle_cooldown_secs: default_min_toggle_cooldown(),
         }
     }
 }
@@ -1849,6 +1864,7 @@ impl Default for HardwareConfig {
             ev_ready_by: String::new(),
             ev_target_kwh: 0.0,
             ev_max_current_a: 0,
+            ev_schedule_slots: Vec::new(),
             framebuffer: default_fb(),
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.

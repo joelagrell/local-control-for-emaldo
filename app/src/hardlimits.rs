@@ -69,8 +69,8 @@ impl HardLimits {
     pub fn validate(&self) -> Result<(), String> {
         let check = |ok: bool, message: &str| if ok { Ok(()) } else { Err(message.to_string()) };
         check(
-            (5.0..=50.0).contains(&self.min_soc_percent),
-            "minimum battery level must be 5..50 %",
+            (2.0..=50.0).contains(&self.min_soc_percent),
+            "minimum battery level must be 2..50 %",
         )?;
         check(
             (50.0..=100.0).contains(&self.max_soc_percent),

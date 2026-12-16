@@ -499,7 +499,7 @@ impl Ctx {
             target_current_a: target,
             desired_current_a: desired,
             blocked_reason: blocked.unwrap_or("").to_string(),
-            auto: hw.ev_charge_mode != "manual",
+            auto: hw.ev_charge_mode != "manual" && hw.ev_charge_mode != "off",
             mode: hw.ev_charge_mode.clone(),
             session_started_at: started_at,
         }
@@ -739,7 +739,7 @@ fn handle_command(
 }
 
 /// Decide, for the configured mode, whether to charge right now and at what
-/// current (already fuse-capped). `manual` never auto-charges.
+/// current (already fuse-capped). `manual` and `off` never auto-charge.
 fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::State) -> (bool, u8) {
     let fuse_cap = fuse_headroom_amps(hw, st).unwrap_or(ev::MAX_CURRENT_A);
     // Honour the user's absolute current cap too.
@@ -749,7 +749,15 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
         fuse_cap
     };
     match hw.ev_charge_mode.as_str() {
-        "pv_excess" => {
+        "off" | "manual" => (false, 0),
+        "now" => (cap >= ev::MIN_CURRENT_A, cap),
+        "schedule" => {
+            let local_secs = (telemetry::now_unix() as i64 + tz as i64).rem_euclid(86_400) as usize;
+            let slot_idx = (local_secs / 900).min(95);
+            let active = hw.ev_schedule_slots.get(slot_idx).copied().unwrap_or(false);
+            (active && cap >= ev::MIN_CURRENT_A, if active { cap } else { 0 })
+        }
+        "pv_excess" | "solar" => {
             // Only PV surplus; never import for the car. The surplus-based
             // desired current already returns 0 when importing.
             let amps = desired_amps(hw, st).min(cap);
@@ -768,7 +776,7 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             );
             (change && cap >= ev::MIN_CURRENT_A, cap)
         }
-        _ => (false, 0), // manual
+        _ => (false, 0),
     }
 }
 
@@ -781,6 +789,18 @@ fn auto_step(
 ) -> Option<String> {
     let hw = ctx.hw();
     if mode == "manual" {
+        return None;
+    }
+    if mode == "off" {
+        if let Some(s) = session.as_mut() {
+            if s.phase == Phase::Charging && !s.manual {
+                let sent = ctx.send_stop(&hw);
+                journal_send(ctx, "ev_gun_stop", 0, "policy", &sent, "ev mode off");
+                s.phase = Phase::Stopping;
+                s.target_amps = 0;
+                return Some("auto session stopped: ev mode off".to_string());
+            }
+        }
         return None;
     }
     match session.as_mut() {
@@ -829,6 +849,13 @@ fn auto_step(
                 return None;
             }
             if let Err(reason) = gate(&hw, ctx.tz(), st, ctx.vendor_app(), true) {
+                if reason == "inverters not healthy" && hw.ev_require_inverters {
+                    ctx.ev_enable_sysfs(&hw);
+                    let mut s = Session::new(Phase::Waking, desired, false);
+                    s.requested_amps = desired;
+                    *session = Some(s);
+                    return Some("waking inverters for EV session".to_string());
+                }
                 return Some(reason);
             }
             let sent = ctx.send_start(&hw, desired);
@@ -838,10 +865,11 @@ fn auto_step(
                 desired as i32,
                 "policy",
                 &sent,
-                if mode == "cheapest" {
-                    "cheapest-hours charging"
-                } else {
-                    "PV-excess charging"
+                match mode {
+                    "cheapest" => "cheapest-hours charging",
+                    "schedule" => "scheduled EV charging",
+                    "now" => "immediate EV charging",
+                    _ => "PV-excess charging",
                 },
             );
             match sent {
@@ -880,10 +908,11 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let st = ctx.telem.current();
     let mode = hw.ev_charge_mode.clone();
     let (auto_charge, auto_amps) = auto_target(&hw, ctx.tz(), &st);
-    // `desired` is what the UI shows as the target the policy wants. In auto
-    // modes it is the mode's current; in manual it is the surplus view.
-    let desired = if mode == "manual" {
-        desired_amps(&hw, &st)
+    // `desired` is what the UI shows as the target the policy wants. In `off`
+    // and `manual` modes keep `desired = 0` so `sleep.rs` doesn't keep the
+    // inverters awake when no EV session is wanted.
+    let desired = if mode == "off" || mode == "manual" {
+        0
     } else if auto_charge {
         auto_amps
     } else {
@@ -931,37 +960,45 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     if let Some(s) = session.as_mut() {
         if s.phase.active() {
             if s.phase == Phase::Waking {
-                // Bring the rail + EV LEDs up the vendor way (sysfs) and keep
-                // re-asserting it (sleep may still be dropping it until the
-                // EV-busy signal is seen). Once the inverters are healthy,
-                // start the gun. Give up after a minute.
-                ctx.ev_enable_sysfs(&hw);
+                // Only assert inverter sysfs + 0x0FD3=1 while the EV-gun is
+                // still unreachable; once it answers serial, stop spamming the
+                // inverter Modbus bus.
+                if reading.error.is_some() {
+                    ctx.ev_enable_sysfs(&hw);
+                }
                 let settled =
                     telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
                 if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
                     s.phase = Phase::Stopping;
                     s.target_amps = 0;
                     blocked = Some("gave up waiting for inverters to power the EV gun".to_string());
-                } else if settled && gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok() {
-                    let start_amps = match fuse_headroom_amps(&hw, &st) {
-                        Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
-                        None => s.requested_amps,
-                    };
-                    let sent = ctx.send_start(&hw, start_amps);
-                    journal_send(
-                        ctx,
-                        "ev_gun_start",
-                        start_amps as i32,
-                        "policy",
-                        &sent,
-                        "inverters awake",
-                    );
-                    if sent.is_ok() {
-                        s.phase = Phase::Starting;
-                        s.target_amps = start_amps;
-                        s.started_at = telemetry::now_unix();
-                    } else if let Err(e) = sent {
-                        blocked = Some(format!("start after wake failed: {e}"));
+                } else if settled {
+                    match gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false) {
+                        Ok(()) => {
+                            let start_amps = match fuse_headroom_amps(&hw, &st) {
+                                Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
+                                None => s.requested_amps,
+                            };
+                            let sent = ctx.send_start(&hw, start_amps);
+                            journal_send(
+                                ctx,
+                                "ev_gun_start",
+                                start_amps as i32,
+                                "policy",
+                                &sent,
+                                "inverters awake",
+                            );
+                            if sent.is_ok() {
+                                s.phase = Phase::Starting;
+                                s.target_amps = start_amps;
+                                s.started_at = telemetry::now_unix();
+                            } else if let Err(e) = sent {
+                                blocked = Some(format!("start after wake failed: {e}"));
+                            }
+                        }
+                        Err(why) => {
+                            blocked = Some(format!("waking: {why}"));
+                        }
                     }
                 }
             } else if *error_streak >= WATCHDOG_MISSES {

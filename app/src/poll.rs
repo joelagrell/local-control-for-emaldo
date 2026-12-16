@@ -593,35 +593,63 @@ impl Poller {
                 }
             }
             if !snap.inverters.is_empty() {
-                let mut list = Vec::new();
-                for i in &snap.inverters {
-                    let faults: Vec<String> = i
-                        .errors
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| **e != 0)
-                        .map(|(n, e)| format!("err{n}=0x{e:04x}"))
-                        .collect();
-                    s.mcu
-                        .extra
-                        .insert(format!("inverter_{}_model", i.index), i.model.clone());
-                    s.mcu
-                        .extra
-                        .insert(format!("inverter_{}_version", i.index), i.version.clone());
-                    s.mcu.extra.insert(
-                        format!("inverter_{}_fan", i.index),
-                        i.fan_status.to_string(),
-                    );
-                    list.push(InverterState {
-                        index: i.index as u32,
-                        running: i.status != 0,
-                        mode: format!("mcu status {}", i.status),
-                        faults,
-                        fan_raw: Some(i.fan_status),
-                        ..Default::default()
-                    });
+                if s.inverters.len() == snap.inverters.len() {
+                    for (dst, i) in s.inverters.iter_mut().zip(&snap.inverters) {
+                        let faults: Vec<String> = i
+                            .errors
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| **e != 0)
+                            .map(|(n, e)| format!("err{n}=0x{e:04x}"))
+                            .collect();
+                        s.mcu
+                            .extra
+                            .insert(format!("inverter_{}_model", i.index), i.model.clone());
+                        s.mcu
+                            .extra
+                            .insert(format!("inverter_{}_version", i.index), i.version.clone());
+                        s.mcu.extra.insert(
+                            format!("inverter_{}_fan", i.index),
+                            i.fan_status.to_string(),
+                        );
+                        dst.faults = faults;
+                        dst.fan_raw = Some(i.fan_status);
+                        dst.mode = format!("mcu status {}", i.status);
+                        if i.status != 0 {
+                            dst.running = true;
+                        }
+                    }
+                } else {
+                    let mut list = Vec::new();
+                    for i in &snap.inverters {
+                        let faults: Vec<String> = i
+                            .errors
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| **e != 0)
+                            .map(|(n, e)| format!("err{n}=0x{e:04x}"))
+                            .collect();
+                        s.mcu
+                            .extra
+                            .insert(format!("inverter_{}_model", i.index), i.model.clone());
+                        s.mcu
+                            .extra
+                            .insert(format!("inverter_{}_version", i.index), i.version.clone());
+                        s.mcu.extra.insert(
+                            format!("inverter_{}_fan", i.index),
+                            i.fan_status.to_string(),
+                        );
+                        list.push(InverterState {
+                            index: i.index as u32,
+                            running: i.status != 0,
+                            mode: format!("mcu status {}", i.status),
+                            faults,
+                            fan_raw: Some(i.fan_status),
+                            ..Default::default()
+                        });
+                    }
+                    s.inverters = list;
                 }
-                s.inverters = list;
             }
             if let Some(m) = &snap.mcu_info {
                 s.mcu.extra.insert("protocol_model".into(), m.model.clone());
