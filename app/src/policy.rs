@@ -193,6 +193,12 @@ impl Engine {
         let mut last_split: Option<[i32; 3]> = None;
         // Target-reached latch + 99.67% top-balance taper completion (anti-flutter).
         let mut target_latch = TargetLatch::default();
+        // Fas 5.9: track inverter wake transitions for smooth post-wake ramp-grace
+        // (25 s bat_scale floor) and quiet 6 s Modbus boot window, plus automatic
+        // 100% BMS top-balance window when pack SoC spread >= 8%.
+        let mut prev_sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+        let mut wake_at: Option<Instant> = None;
+        let mut spread_bal_active = false;
         loop {
             std::thread::sleep(Duration::from_secs(2));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -272,6 +278,42 @@ impl Engine {
             }
             bal_prev = bal_active;
 
+            // Fas 5.9.3: Automatic 100% BMS top-balance window when pack SoC
+            // spread >= 8% is detected while max_soc_percent < 100%.
+            let spread = pack_soc_spread(&st);
+            let hard_max_soc = limits
+                .map(|l| l.current().max_soc_percent)
+                .unwrap_or(100.0);
+            if cfg.optimizer.max_soc_percent < 100.0 && hard_max_soc >= 99.5 {
+                if !spread_bal_active && spread >= 8 {
+                    spread_bal_active = true;
+                    plan_cache = None;
+                    self.telem.add_event(
+                        "info",
+                        "policy",
+                        format!(
+                            "pack SoC spread {spread}% >= 8%: opening temporary 100% top-balance window"
+                        ),
+                    );
+                } else if spread_bal_active && (st.battery.soc_percent >= 99.3 || spread <= 3) {
+                    spread_bal_active = false;
+                    plan_cache = None;
+                    self.telem.add_event(
+                        "info",
+                        "policy",
+                        format!(
+                            "pack SoC spread balanced (spread {spread}%, soc {:.1}%): closing temporary 100% window",
+                            st.battery.soc_percent
+                        ),
+                    );
+                }
+                if spread_bal_active {
+                    cfg.optimizer.max_soc_percent = hard_max_soc.min(100.0);
+                }
+            } else if spread_bal_active {
+                spread_bal_active = false;
+            }
+
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
             if stale && (cfg.mode != "auto" || boosting) {
@@ -322,6 +364,16 @@ impl Engine {
             //     zero-crossing higher than the setpoint-0 bleed).
             // Upward corrections weigh more so an undersized hold heals fast.
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+            if sleeping {
+                wake_at = None;
+            } else if prev_sleeping {
+                wake_at = Some(Instant::now());
+            }
+            prev_sleeping = sleeping;
+            let post_wake_grace =
+                wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(25));
+            let post_wake_boot_quiet =
+                wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
             if !sleeping && st.battery.modules > 0 {
                 let sample = match last_sent {
                     Some(0) => Some(-st.battery.power_w),
@@ -696,6 +748,7 @@ impl Engine {
                     now,
                     setpoint_w,
                     prev_meter_w,
+                    post_wake_grace,
                 );
                 let meter_ok = st.meter.available
                     && now.saturating_sub(st.meter.updated_at) <= 30
@@ -1035,6 +1088,12 @@ impl Engine {
                 continue;
             }
 
+            // Fas 5.9.2: Hold back non-safety Modbus setpoint writes during the
+            // first 6 s after `inverters on` while the inverter UARTs boot.
+            if post_wake_boot_quiet && reg != 0 {
+                continue;
+            }
+
             if let Some(inv_w) = per_phase_target {
                 let mut meter_phase_sp = [0i32; 3];
                 for port in 0..3 {
@@ -1336,6 +1395,7 @@ fn balance_charge_per_phase(
     now: u64,
     desired_total_w: i32,
     prev_meter_w: [i32; 3],
+    post_wake_grace: bool,
 ) -> ([i32; 3], [i32; 3], Option<&'static str>) {
     const MAX_INV_W: i32 = 3600;
     if desired_total_w <= 0 || target_a <= 0.0 {
@@ -1370,8 +1430,11 @@ fn balance_charge_per_phase(
     };
     let prev_sum = prev_meter_w.iter().map(|&w| w.max(0)).sum::<i32>() as f64;
     // Ramp-lag protection: never subtract assumed `prev_meter_w` that is not
-    // yet flowing in live `st.battery.power_w`.
-    let bat_scale = if prev_sum > 0.0
+    // yet flowing in live `st.battery.power_w`. During the 25 s post-wake
+    // inverter grid-sync grace (when CAN `battery.power_w` still lags near 0 W),
+    // floor `bat_scale` at 0.85 while all phases are safely below `target_a + 1 A`
+    // so simultaneous inverter wake + EV start ramps monotonically without sawtooth.
+    let raw_bat_scale = if prev_sum > 0.0
         && st.battery.modules > 0
         && st.updated_at > 0
         && now.saturating_sub(st.updated_at) <= 15
@@ -1379,6 +1442,20 @@ fn balance_charge_per_phase(
         (st.battery.power_w.max(0.0) / prev_sum).clamp(0.0, 1.0)
     } else {
         1.0
+    };
+    let max_raw_grid_a = st
+        .meter
+        .current_a
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    let bat_scale = if post_wake_grace
+        && st.battery.power_w < 100.0
+        && max_raw_grid_a <= target_a + 1.0
+    {
+        raw_bat_scale.max(0.85)
+    } else {
+        raw_bat_scale
     };
     let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
     for p in 0..3 {
@@ -1625,6 +1702,26 @@ fn is_active_discharge_slot(
         }
     }
     false
+}
+
+/// Maximum per-pack SoC spread (percentage points) across CAN battery packs,
+/// or 0 when fewer than 2 packs report a non-zero SoC.
+fn pack_soc_spread(st: &crate::telemetry::State) -> u16 {
+    let mut min_s = u16::MAX;
+    let mut max_s = 0u16;
+    let mut count = 0usize;
+    for b in &st.can.batteries {
+        if b.soc_percent > 0 {
+            min_s = min_s.min(b.soc_percent);
+            max_s = max_s.max(b.soc_percent);
+            count += 1;
+        }
+    }
+    if count >= 2 {
+        max_s.saturating_sub(min_s)
+    } else {
+        0
+    }
 }
 
 /// Emergency sleep SoC threshold (%): non-charging modes may immediately sleep
@@ -4886,7 +4983,7 @@ Connection: close
         st.meter.current_a = [2.0, 2.0, 15.0];
         st.meter.power_w = [460, 460, 3450];
         let (inv_w, meter_w, note) =
-            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1001, 10_800, [0, 0, 0]);
+            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1001, 10_800, [0, 0, 0], false);
         assert_eq!(inv_w, meter_w);
         assert_eq!(inv_w[0], 3600);
         assert_eq!(inv_w[1], 3600);
@@ -4897,9 +4994,55 @@ Connection: close
         st.meter.current_a = [2.0, 2.0, 25.0];
         st.meter.power_w = [460, 460, 5750];
         let (inv_spike, _, note_spike) =
-            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1002, 10_800, [0, 0, 0]);
+            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], &st, 1002, 10_800, [0, 0, 0], true);
         assert_eq!(inv_spike, [0, 0, 0]);
         assert_eq!(note_spike, Some("fuse: hard spike >120% -> 0 W"));
+
+        // Post-wake grace prevents bat_scale=0 sawtooth when CAN battery_w lags at 46 W.
+        st.meter.current_a = [10.0, 10.0, 10.0];
+        st.meter.power_w = [2300, 2300, 2300];
+        st.battery.modules = 3;
+        st.battery.power_w = 46.0;
+        st.updated_at = 1002;
+        let (no_grace, _, _) = balance_charge_per_phase(
+            19.5,
+            24.6,
+            [0, 1, 2],
+            &st,
+            1002,
+            10_800,
+            [1800, 1800, 1800],
+            false,
+        );
+        let (with_grace, _, _) = balance_charge_per_phase(
+            19.5,
+            24.6,
+            [0, 1, 2],
+            &st,
+            1002,
+            10_800,
+            [1800, 1800, 1800],
+            true,
+        );
+        assert!(
+            with_grace[0] > no_grace[0],
+            "post-wake grace should preserve headroom: with={with_grace:?} vs without={no_grace:?}"
+        );
+    }
+
+    #[test]
+    fn pack_soc_spread_detects_imbalance() {
+        let mut st = State::default();
+        assert_eq!(pack_soc_spread(&st), 0);
+        st.can.batteries.push(crate::telemetry::CanBattery {
+            soc_percent: 72,
+            ..Default::default()
+        });
+        st.can.batteries.push(crate::telemetry::CanBattery {
+            soc_percent: 82,
+            ..Default::default()
+        });
+        assert_eq!(pack_soc_spread(&st), 10);
     }
 
     #[test]

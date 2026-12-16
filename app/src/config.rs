@@ -768,8 +768,8 @@ impl Default for DerateConfig {
             discharge_derate_temp_high_c: 50.0,
             soc_taper_start_percent: 95.0,
             soc_full_percent: 100.0,
-            // The raw per-pack BMS SOC stalls at ~99%; treat 99.5 as "full".
-            soc_hard_stop_percent: 99.5,
+            // Allow charging all the way to 100.0%; TargetLatch + taper handles clean stop.
+            soc_hard_stop_percent: 100.0,
             soc_taper_discharge_start_percent: 10.0,
             soc_empty_percent: 3.0,
             cell_derate_high_mv: 3300,
@@ -777,7 +777,9 @@ impl Default for DerateConfig {
             // Three inverters at 3.6 kW each: the whole-bank ceiling.
             max_charge_w: 10800,
             max_discharge_w: 10800,
-            proactive_current_limit: true,
+            // Disabled by default: the 45 A bank-wide trip causes an open-MOS loop
+            // on 3-pack 15 kWh systems charging > 2.3 kW; opt-in only.
+            proactive_current_limit: false,
             current_limit_trip_a: 45.0,
             current_limit_release_a: 25.0,
             current_limit_holdoff_s: 60,
@@ -2766,8 +2768,8 @@ mod shared_doc_tests {
     #[test]
     fn derate_and_deadman_defaults_and_parse() {
         let d = DerateConfig::default();
-        assert!(d.enabled && d.proactive_current_limit);
-        assert_eq!(d.soc_hard_stop_percent, 99.5);
+        assert!(d.enabled && !d.proactive_current_limit);
+        assert_eq!(d.soc_hard_stop_percent, 100.0);
         assert_eq!(d.max_charge_w, 10800);
         // A partial section keeps the rest of the defaults.
         let p: PolicyConfig = serde_json::from_value(

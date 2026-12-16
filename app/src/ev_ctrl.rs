@@ -895,9 +895,11 @@ fn watchdog_stop(ctx: &Ctx, session: &mut Session, reason: &str, source: &str) -
 fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let hw = ctx.hw();
     let st_pre = ctx.telem.current();
-    // Skip polling the EV-gun UART while the inverters are sleeping and no EV
-    // session is active (the gun board is unpowered during inverter sleep).
-    if st_pre.sleep.sleeping && session.is_none() {
+    // Skip polling the EV-gun UART while the inverters are sleeping (or
+    // transitioning into sleep) and no EV session is active — the gun board is
+    // unpowered during inverter sleep, so polling would only log a false
+    // offline warning.
+    if (st_pre.sleep.sleeping || st_pre.policy.reason.starts_with("sleep:")) && session.is_none() {
         return;
     }
     let reading = ev::read_once(

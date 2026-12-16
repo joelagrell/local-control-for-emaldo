@@ -99,8 +99,15 @@ impl SleepController {
 
     /// The policy loop's per-tick verdict. Must be called regularly; the
     /// dead-man switch wakes the inverters when updates stop.
+    #[allow(dead_code)]
     pub fn set_desired(&self, sleep: bool, reason: &str) {
         self.set_desired_with_bypass(sleep, reason, false);
+    }
+
+    /// True if sleep is currently desired or already asserted.
+    #[allow(dead_code)]
+    pub fn is_desired_sleep(&self) -> bool {
+        self.desired.lock().unwrap().sleep || self.sleeping()
     }
 
     /// Like [`Self::set_desired`], with an optional cooldown bypass for
