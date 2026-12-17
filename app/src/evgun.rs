@@ -755,6 +755,30 @@ fn run_loop(
             continue;
         }
 
+        // Skip polling the EV-gun UART while the inverters are sleeping (or
+        // transitioning into sleep) — the gun board is unpowered during
+        // inverter sleep, avoiding timeouts and false "EV-gun offline" warnings.
+        if sleep.is_desired_sleep() {
+            last_online = false;
+            known_max_ampere = 0;
+            telem.update(|s| {
+                if s.vehicle_w.abs() > 1e-6 {
+                    s.dirty_signals |= crate::telemetry::SIG_VEH;
+                }
+                s.ev.enabled = true;
+                s.ev.online = false;
+                s.ev.status = "sleeping".into();
+                s.ev.charging = false;
+                s.ev.power_w = 0.0;
+                s.ev.target_ampere = 0;
+                s.ev.mode = ev_cfg.mode.clone();
+                s.ev.reason = "inverters sleeping".into();
+                s.vehicle_w = 0.0;
+            });
+            std::thread::sleep(interval);
+            continue;
+        }
+
         // Open/reopen serial port if path or baud changed.
         let need_open = match &port {
             Some((p, b, _)) => p != &ev_cfg.port || *b != ev_cfg.baud,

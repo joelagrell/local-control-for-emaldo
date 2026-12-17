@@ -30,6 +30,7 @@ struct Desired {
     sleep: bool,
     reason: String,
     at: Instant,
+    bypass_cooldown: bool,
 }
 
 pub struct SleepController {
@@ -39,6 +40,9 @@ pub struct SleepController {
     /// Currently asserted state (what we last drove the switches to).
     sleeping: Mutex<bool>,
     last_write: Mutex<Instant>,
+    /// Timestamp of the last actual sleep <-> wake relay transition (not
+    /// periodic re-asserts), used for global toggle cooldown protection.
+    last_toggle: Mutex<Option<Instant>>,
     /// Periodic fallback timer when `telem.mcu` is not populated (bench/tests).
     last_check: Mutex<Instant>,
     /// Read-only notice is emitted once per sleep request, not per tick.
@@ -71,9 +75,11 @@ impl SleepController {
                     String::new()
                 },
                 at: Instant::now(),
+                bypass_cooldown: false,
             }),
             sleeping: Mutex::new(initial_sleeping),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         });
@@ -90,11 +96,25 @@ impl SleepController {
 
     /// The policy loop's per-tick verdict. Must be called regularly; the
     /// dead-man switch wakes the inverters when updates stop.
+    #[allow(dead_code)]
     pub fn set_desired(&self, sleep: bool, reason: &str) {
+        self.set_desired_with_bypass(sleep, reason, false);
+    }
+
+    /// Like [`Self::set_desired`], with an optional cooldown bypass for
+    /// safety-critical transitions (emergency sleep <= 3 %, charging wake at
+    /// <= 3 %, or active EV charging).
+    pub fn set_desired_with_bypass(&self, sleep: bool, reason: &str, bypass_cooldown: bool) {
         let mut d = self.desired.lock().unwrap();
         d.sleep = sleep;
         d.reason = reason.into();
         d.at = Instant::now();
+        d.bypass_cooldown = bypass_cooldown;
+    }
+
+    /// True if sleep is currently desired or already asserted.
+    pub fn is_desired_sleep(&self) -> bool {
+        self.desired.lock().unwrap().sleep || self.sleeping()
     }
 
     /// True while the inverters are asserted off.
@@ -154,9 +174,14 @@ impl SleepController {
     /// One iteration of the control loop (separate from the thread so tests
     /// can drive it directly).
     fn tick(&self) {
-        let (want, reason, silent) = {
+        let (want, reason, silent, policy_bypass) = {
             let d = self.desired.lock().unwrap();
-            (d.sleep, d.reason.clone(), d.at.elapsed().as_secs() > DEADMAN_SECS)
+            (
+                d.sleep,
+                d.reason.clone(),
+                d.at.elapsed().as_secs() > DEADMAN_SECS,
+                d.bypass_cooldown,
+            )
         };
         let cfg = self.cfg.get();
         let sc = &cfg.policy.sleep;
@@ -164,10 +189,18 @@ impl SleepController {
         let want = want && !silent;
         let mut sleeping = self.sleeping.lock().unwrap();
         let reason = if silent { "dead-man: policy silent".to_string() } else { reason };
+        let bypass_cooldown = policy_bypass || silent || !sc.enabled;
+        let cooldown = Duration::from_secs(sc.min_toggle_cooldown_secs);
+        let cooldown_ok = bypass_cooldown
+            || self
+                .last_toggle
+                .lock()
+                .unwrap()
+                .is_none_or(|t| t.elapsed() >= cooldown);
 
         match (want, *sleeping) {
             (true, false) => {
-                if !sc.enabled {
+                if !sc.enabled || !cooldown_ok {
                     return;
                 }
                 if !writes {
@@ -181,6 +214,7 @@ impl SleepController {
                 }
                 if self.drive(&sc.mcu_dir, false) {
                     *sleeping = true;
+                    *self.last_toggle.lock().unwrap() = Some(Instant::now());
                     self.telem.update(|s| {
                         s.sleep.sleeping = true;
                         s.sleep.since = crate::telemetry::now_unix();
@@ -196,8 +230,12 @@ impl SleepController {
                 }
             }
             (false, true) => {
+                if !cooldown_ok {
+                    return;
+                }
                 if writes && self.drive(&sc.mcu_dir, true) {
                     *sleeping = false;
+                    *self.last_toggle.lock().unwrap() = Some(Instant::now());
                     self.telem.update(|s| {
                         s.sleep.sleeping = false;
                         s.sleep.reason = String::new();
@@ -263,7 +301,7 @@ mod tests {
         std::fs::write(
             dir.join("config.json"),
             format!(
-                r#"{{"driver": {{"control": {{"writes_enabled": true}}, "policy": {{"sleep": {{"mcu_dir": "{}"}}}}}}}}"#,
+                r#"{{"driver": {{"control": {{"writes_enabled": true}}, "policy": {{"sleep": {{"mcu_dir": "{}", "min_toggle_cooldown_secs": 0}}}}}}}}"#,
                 mcu.display()
             ),
         )
@@ -286,9 +324,10 @@ mod tests {
         let c = SleepController {
             cfg: cfg.clone(),
             telem: telem.clone(),
-            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now() }),
+            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now(), bypass_cooldown: false }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
@@ -326,9 +365,10 @@ mod tests {
         let c = SleepController {
             cfg,
             telem,
-            desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now() - Duration::from_secs(DEADMAN_SECS + 5) }),
+            desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now() - Duration::from_secs(DEADMAN_SECS + 5), bypass_cooldown: false }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
@@ -348,9 +388,10 @@ mod tests {
         let c = SleepController {
             cfg,
             telem,
-            desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now() }),
+            desired: Mutex::new(Desired { sleep: true, reason: "t".into(), at: Instant::now(), bypass_cooldown: false }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
@@ -377,9 +418,11 @@ mod tests {
                 sleep: initial,
                 reason: "initial hardware state".into(),
                 at: Instant::now(),
+                bypass_cooldown: false,
             }),
             sleeping: Mutex::new(initial),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         };
@@ -409,9 +452,10 @@ mod tests {
         let c = SleepController {
             cfg,
             telem: telem.clone(),
-            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now() }),
+            desired: Mutex::new(Desired { sleep: false, reason: String::new(), at: Instant::now(), bypass_cooldown: false }),
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
             last_check: Mutex::new(Instant::now()),
             dryrun_noted: Mutex::new(false),
         };
@@ -427,6 +471,60 @@ mod tests {
         });
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_cooldown_blocks_flutter_but_allows_emergency_bypass() {
+        let (dir, cfg, telem) = fixture("cooldown");
+        let mut cfg_val = cfg.get();
+        cfg_val.policy.sleep.enabled = true;
+        cfg_val.policy.sleep.min_toggle_cooldown_secs = 300;
+        cfg.save(&cfg_val).unwrap();
+        let mcu = dir.join("mcu");
+        let c = SleepController {
+            cfg,
+            telem,
+            desired: Mutex::new(Desired {
+                sleep: false,
+                reason: String::new(),
+                at: Instant::now(),
+                bypass_cooldown: false,
+            }),
+            sleeping: Mutex::new(false),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
+            last_check: Mutex::new(Instant::now()),
+            dryrun_noted: Mutex::new(false),
+        };
+        // First transition to sleep succeeds immediately.
+        c.set_desired(true, "charge target reached");
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+
+        // Immediate wake request (0.33% SoC bounce) is blocked by 300s cooldown.
+        c.set_desired(false, "soc dipped to 99.33%");
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+
+        // Emergency bypass (e.g. charging at 3% SoC or EV wake) wakes immediately.
+        c.set_desired_with_bypass(false, "emergency charge at 3%", true);
+        c.tick();
+        assert!(!c.sleeping());
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+
+        // Normal sleep right after wake is blocked by cooldown...
+        c.set_desired(true, "idle");
+        c.tick();
+        assert!(!c.sleeping());
+
+        // ...but emergency sleep (SoC <= 3% non-charging) bypasses cooldown!
+        c.set_desired_with_bypass(true, "emergency sleep: SoC <= 3.0%", true);
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

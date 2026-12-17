@@ -359,6 +359,16 @@ pub struct SleepConfig {
     /// Wake this many seconds before a non-sleep slot starts, so the
     /// inverters have booted (takes ~15-25 s) when the slot begins.
     pub prewake_secs: u64,
+    /// Minimum seconds between inverter sleep/wake relay toggles (default
+    /// 300 s = 5 min) to prevent contactor chatter from 0.33 % BMS SoC bounce.
+    /// Bypassed for emergency sleep (SoC <= 3 %), charging wake at <= 3 %,
+    /// dead-man, sleep disabled, and active EV charging.
+    #[serde(default = "default_min_toggle_cooldown")]
+    pub min_toggle_cooldown_secs: u64,
+}
+
+fn default_min_toggle_cooldown() -> u64 {
+    300
 }
 
 impl Default for SleepConfig {
@@ -369,6 +379,7 @@ impl Default for SleepConfig {
             reassert_secs: 3,
             mcu_dir: "/sys/class/mcu/mcu1".into(),
             prewake_secs: 60,
+            min_toggle_cooldown_secs: default_min_toggle_cooldown(),
         }
     }
 }
