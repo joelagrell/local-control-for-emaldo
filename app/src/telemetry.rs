@@ -111,6 +111,15 @@ pub struct SleepInfo {
     pub enabled: bool,
     /// Inverters are currently asserted off.
     pub sleeping: bool,
+    /// Inverters have been switched on and are booting / waiting for Modbus ready.
+    #[serde(default)]
+    pub waking: bool,
+    /// Pre-sleep drain: clamping setpoint to 0 W and waiting for confirmation before opening contactors.
+    #[serde(default)]
+    pub draining: bool,
+    /// Remaining seconds in the anti-pendling grace period when a toggle is deferred (0 = none).
+    #[serde(default)]
+    pub grace_remaining_secs: u64,
     pub reason: String,
     pub since: u64,
 }

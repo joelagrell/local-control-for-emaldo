@@ -224,6 +224,15 @@ impl Controller {
         s
     }
 
+    /// Clear cached verified setpoints (e.g. when inverters power off into
+    /// sleep) so the next wake cycle writes fresh and never assumes a stale
+    /// pre-sleep confirmation still holds.
+    pub fn clear_verified(&self) {
+        let mut st = self.status.lock().unwrap();
+        st.verified.clear();
+        st.verified_per_phase = None;
+    }
+
     fn worker(&self, rx: Receiver<WriteRequest>) {
         let mut pending: VecDeque<WriteRequest> = VecDeque::new();
         loop {
@@ -338,12 +347,14 @@ impl Controller {
                 spec.name, req.value, req.source));
             return rec;
         }
-        // Gate 3: rate limits. Emergency fuse/stale/watchdog zero cutoffs bypass
-        // rate limiting so an overload cutoff is never delayed behind a prior write.
+        // Gate 3: rate limits. Emergency fuse/stale/watchdog and pre-sleep
+        // zero cutoffs bypass rate limiting so an overload cutoff or contactor
+        // unload is never delayed behind a prior write.
         let emergency_zero = req.value == 0
             && (req.reason.contains("hard spike")
                 || req.reason.contains("stale")
-                || req.reason.contains("watchdog"));
+                || req.reason.contains("watchdog")
+                || req.reason.contains("pre-sleep"));
         if let Err(why) = self.rate_check(
             req.register,
             cfg.control.min_write_interval_ms,

@@ -167,10 +167,14 @@ impl Engine {
         let mut bal_prev = false;
         // Target-reached latch + 99.67% top-balance taper completion (anti-flutter).
         let mut target_latch = TargetLatch::default();
-        // Fas 5.9: track inverter wake transitions for smooth post-wake ramp-grace
-        // (25 s bat_scale floor) and quiet 6 s Modbus boot window, plus automatic
-        // 100% BMS top-balance window when pack SoC spread >= 8%.
-        let mut prev_sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+        // Fas 5.9: track inverter readiness transitions for smooth post-wake
+        // ramp-grace (25 s bat_scale floor) and automatic 100% BMS top-balance
+        // window when pack SoC spread >= 8%.
+        let mut prev_ready = self
+            .sleep
+            .as_ref()
+            .map(|s| s.ready_for_setpoints())
+            .unwrap_or(true);
         let mut wake_at: Option<Instant> = None;
         let mut spread_bal_active = false;
         loop {
@@ -301,17 +305,20 @@ impl Engine {
             //     zero-crossing higher than the setpoint-0 bleed).
             // Upward corrections weigh more so an undersized hold heals fast.
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            if sleeping {
+            let ready = self
+                .sleep
+                .as_ref()
+                .map(|s| s.ready_for_setpoints())
+                .unwrap_or(true);
+            if !ready {
                 wake_at = None;
-            } else if prev_sleeping {
+            } else if !prev_ready {
                 wake_at = Some(Instant::now());
             }
-            prev_sleeping = sleeping;
+            prev_ready = ready;
             let post_wake_grace =
                 wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(25));
-            let post_wake_boot_quiet =
-                wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
-            if !sleeping && st.battery.modules > 0 {
+            if ready && st.battery.modules > 0 {
                 let sample = match last_sent {
                     Some(0) => Some(-st.battery.power_w),
                     Some(h) if h > 0 && h <= 600 => Some(h as f64 - st.battery.power_w),
@@ -497,7 +504,7 @@ impl Engine {
             // smooth +600 W/phase upward ramp-up (instant downward throttle).
             let mut per_phase_target: Option<[i32; 3]> = None;
             let pending_meter_w: [i32; 3];
-            let (setpoint_w, reason) = if !want_sleep && setpoint_w > 0 && cfg.fuse_limit_a > 0.0 {
+            let (setpoint_w, reason) = if !want_sleep && ready && setpoint_w > 0 && cfg.fuse_limit_a > 0.0 {
                 let (_, mut meter_w, note) = balance_charge_per_phase(
                     &cfg,
                     self.src.phase_map(),
@@ -567,6 +574,7 @@ impl Engine {
             };
             let mut active_discharge_follow = false;
             let setpoint_w = if !want_sleep
+                && ready
                 && !cfg.optimizer.sell_from_battery
                 && st.meter.available
                 && now.saturating_sub(st.meter.updated_at) <= 15
@@ -659,8 +667,25 @@ impl Engine {
             } else {
                 setpoint_w
             };
+            // Clamp policy output to 0 W whenever sleep is desired OR the
+            // inverters are not yet Modbus-ready (sleeping, grace period to
+            // activate, pre-sleep draining, or waking/booting). SleepController
+            // owns the pre-sleep 0 W unload write and contactor switches.
+            let (setpoint_w, reason) = if !want_sleep && !ready {
+                let sleep_msg = self.telem.current().sleep.reason;
+                let msg = if !sleep_msg.is_empty() {
+                    sleep_msg
+                } else if sleeping {
+                    "grace period to activate".to_string()
+                } else {
+                    "waking inverters (waiting for Modbus ready)".to_string()
+                };
+                (0, msg)
+            } else {
+                (setpoint_w, reason)
+            };
             let hw_map = self.src.phase_map();
-            let grid_per_phase_w = if want_sleep || sleeping {
+            let grid_per_phase_w = if want_sleep || !ready {
                 [0, 0, 0]
             } else if let Some(inv_pp) = cs.confirmed_per_phase {
                 std::array::from_fn(|p| inv_pp[hw_map[p].min(2)])
@@ -693,19 +718,16 @@ impl Engine {
                 last_sent_phases = None;
                 continue;
             }
-            if want_sleep {
-                // No setpoint writes against powered-down inverters; the
-                // cleared last_sent makes the first awake tick re-send.
+            if want_sleep || !ready {
+                // No policy setpoint writes while sleeping, draining to sleep,
+                // waiting out a grace period, or booting after wake. Clearing
+                // `last_sent` makes the first ready tick write fresh.
                 last_sent = None;
                 last_sent_phases = None;
+                prev_meter_w = [0, 0, 0];
                 continue;
             }
             let reg = setpoint_w;
-            // Fas 5.9.2: Hold back non-safety Modbus setpoint writes during the
-            // first 6 s after `inverters on` while the inverter UARTs boot.
-            if post_wake_boot_quiet && reg != 0 {
-                continue;
-            }
             // Send on change; refresh every keepalive_secs as a keepalive;
             // and retry every ~10 s while writes are enabled but the last
             // sent attempt has not been verified (rate-limited, bus reconnect,

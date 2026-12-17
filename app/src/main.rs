@@ -1312,7 +1312,13 @@ fn main() {
 
     // ---- Hardware ----
     let cfg0 = store.get();
-    let poller = poll::Poller::new(store.clone(), telem.clone(), bus.clone());
+    let sleep = sleep::SleepController::new(store.clone(), telem.clone());
+    sleep.attach_hardware(
+        bus.clone(),
+        ctrl.clone(),
+        cfg0.hardware.bus_enabled && !cfg0.hardware.simulate,
+    );
+    let poller = poll::Poller::new(store.clone(), telem.clone(), bus.clone(), sleep.clone());
     if cfg0.hardware.can_poll {
         eprintln!(
             "can poll: {} (active BMS polling; discovery + BAK tunnel)",
@@ -1406,7 +1412,6 @@ fn main() {
 
     // ---- Policy engine (Phase 2; computes always, writes only when
     // control.writes_enabled) ----
-    let sleep = sleep::SleepController::new(store.clone(), telem.clone());
     evgun::start(store.clone(), telem.clone(), bus.clone(), sleep.clone());
     let engine = policy::Engine::new(
         store.clone(),

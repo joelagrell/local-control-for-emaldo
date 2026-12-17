@@ -755,12 +755,17 @@ fn run_loop(
             continue;
         }
 
-        // Skip polling the EV-gun UART while the inverters are sleeping (or
-        // transitioning into sleep) — the gun board is unpowered during
-        // inverter sleep, avoiding timeouts and false "EV-gun offline" warnings.
-        if sleep.is_desired_sleep() {
+        // Skip polling the EV-gun UART while the inverters are sleeping,
+        // draining into sleep, or waking/booting before Modbus ready — the gun
+        // board is unpowered until inverters are awake and AC output is enabled.
+        if sleep.is_desired_sleep() || !sleep.ready_for_setpoints() {
             last_online = false;
             known_max_ampere = 0;
+            let ev_reason = if sleep.is_desired_sleep() {
+                "inverters sleeping"
+            } else {
+                "inverters waking"
+            };
             telem.update(|s| {
                 if s.vehicle_w.abs() > 1e-6 {
                     s.dirty_signals |= crate::telemetry::SIG_VEH;
@@ -772,7 +777,7 @@ fn run_loop(
                 s.ev.power_w = 0.0;
                 s.ev.target_ampere = 0;
                 s.ev.mode = ev_cfg.mode.clone();
-                s.ev.reason = "inverters sleeping".into();
+                s.ev.reason = ev_reason.into();
                 s.vehicle_w = 0.0;
             });
             std::thread::sleep(interval);
