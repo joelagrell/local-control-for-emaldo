@@ -4,9 +4,14 @@ Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswil
 Target hardware: Emaldo Power Core 2.0 (`PC1-BAK15-HS10`), 3 × inverter, 20 A main fuse.
 The v0.27 port lives on branch `feat/upstream-0.27-port` — see `CHANGELOG_v0.27.md` there.
 
-**Status:** live on the battery (`lce-driver.service`) · `317/317` tests · latest code commit `275e8af` (static ARMv7 build from `build_lce.py`).
+**Status:** live on the battery (`lce-driver.service`) · `319/319` tests · latest code commit `ab8a643` (static ARMv7 build from `build_lce.py`).
 
 ---
+
+## 2026-12-18 (kväll) — Upstream PR #54: BAK SOC in hundredths (`ab8a643`)
+- Ported [local-control-for-emaldo#54](https://github.com/local-control-for-emaldo/local-control-for-emaldo/pull/54) (merged upstream). BAK record 3 is SOC in 0.01 %; the old parser did integer `/100` per pack before averaging, so the bank SOC was truncated (e.g. 16.99/16.11/17.00 → 16.33 instead of 16.70 %; ~55 Wh error on 15 kWh, and 14.90 % read as 14 %).
+- `BakData.soc_hundredths` carries the raw value; `CanBattery.soc_hundredths: Option<u16>` (serde-skipped, per-pack API/MQTT unchanged) feeds `apply_bank`, which weights by `full_charge × voltage_mv` (51.2 V fallback) and divides once. `capacity_wh`/`remaining_wh` follow.
+- Applied cleanly to both paths (`can.rs` passive + `can_poll.rs` active); only the test hunk was re-placed. +2 tests (`bank_soc_precision_*`), `319/319` pass. Deployed; previous binary backed up as `lce-v011-275e8af`, config as `config.json.pre-socprec`.
 
 ## 2026-12-18 — Web UI lost-update fix (missed night charge)
 - Root cause of the missed night charge: the schedule saved at ~22:30 CET was overwritten at 02:47 CET by a Settings save from a page opened earlier. Settings / EV quick-apply / EV schedule / "don't discharge into the car" PUT the whole page-open config, reverting `override_slots`, `override_high` and `ev.mode`. The engine itself woke correctly on a charge slot (verified by simulating the policy chain against the real config).
