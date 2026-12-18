@@ -3,9 +3,20 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.27.0`** (`e0ebe7c`), with our custom control, metering and EV changes ported on top.
 The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 
-**Status:** built and tested (`567/567` tests), **not in production**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root cause not yet analysed.
+**Status:** built and tested (`571/571` tests, `cargo fmt --check` OK, ARMv7 binary builds), **not in production and NOT deployed**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root cause not yet analysed — do not deploy before that.
 
 ---
+
+## 2026-12-18 — Port of graceful sleep/wake + latch fix from v0.11 (`main` `12fe589`, `e36eb71`)
+- Graceful pre-sleep unload (`0 W` via safety source, verified `0x0FD8 == 0` and `|battery| <= 300 W`, max 6 s / 3 s emergency) before the contactors open, then `bus.detach()` + `clear_verified()`.
+- Graceful wake: parallel quiet port probe (35 s boot window), `0 W` clamp + status sweep, `ready_for_setpoints()` gate. Policy writes nothing until `3/3` inverters answer (`inverters ready`).
+- Anti-pendling grace `min_toggle_cooldown_secs = 30` (was `300`), reported once as `grace period to activate/before sleep`.
+- Latch fix: `should_sleep_idle` takes `latched` + `block_key`, so a latched target stays asleep at `0 W` on `+0.33 %` BMS rebound; `TargetLatch` keeps its latch across `IdleSleep` replans (`last_active_block`).
+- EV (`ev_ctrl.rs`): no EV poll or false `offline` while `sleep.waking` / `sleep.draining`.
+- Telemetry: `sleep.waking`, `sleep.draining`, `sleep.grace_remaining_secs`.
+- Adapted to v0.27 structure: `Poller` now takes the `SleepController`; BST/auto-family probing and `attach_all` kept; `evgun.rs` does not exist here (replaced by `ev_ctrl.rs`).
+- Replaces the old "6 s post-wake Modbus window" from Fas 5.9 (superseded by the readiness gate).
+- New build script: `build_lce_v027.py` (outside the repo, in `c:\dev\emaldoLocal`).
 
 ## Upstream `v0.27.0` (kept as-is)
 - Planners: `Simple`, `Patient`, improved `DP` / `Quick`, outdoor-temperature forecast (`outtemp.rs`).
@@ -43,5 +54,5 @@ The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 
 ## Not done yet
 - **Live oscillation (2026-12-17):** analyse the archived logs (`emaldo_cloud_dump/v027_incident_20261217/`) and find why the HIL bench missed it.
-- **Missing vs `main`:** graceful sleep/wake state machine, `30 s` anti-pendling grace (here still `300 s`) and the latch fix for BMS SoC rebound (`12fe589`, `e36eb71`).
+- **Parity with `main`:** done as of 2026-12-18 (sleep/wake, 30 s grace, latch fix). New `main` changes must be ported here too.
 - **Check before the next deploy:** `hardlimits.json` defaults, `hardware.ev_phases = 3`, `policy.fuse_limit_a = 20.5`, backup of `lce` and `config.json`.

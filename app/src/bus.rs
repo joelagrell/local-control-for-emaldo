@@ -58,6 +58,11 @@ impl Bus {
         guard.len()
     }
 
+    /// Number of port slots (open or not).
+    pub fn slot_count(&self) -> usize {
+        self.ports.lock().unwrap().len()
+    }
+
     pub fn detach(&self) {
         self.skip_fast_block.store(false, Ordering::Relaxed);
         self.ports.lock().unwrap().clear();
@@ -227,52 +232,49 @@ impl Bus {
     ) -> SweepResult {
         let mut guard = self.ports.lock().unwrap();
         let skip_fast = self.skip_fast_block.load(Ordering::Relaxed);
-        let raw_results: Vec<(usize, Result<(Vec<u8>, Option<Result<Vec<u8>, ModbusError>>), ModbusError>)> =
-            std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for (i, slot) in guard.iter_mut().enumerate() {
-                    let Some(port) = slot.as_mut() else {
-                        continue;
-                    };
-                    handles.push((
-                        i,
-                        s.spawn(move || {
-                            retry_stale_port(port, |port| {
-                                let sb = modbus::read_registers_quiet(
+        let raw_results: Vec<(
+            usize,
+            Result<(Vec<u8>, Option<Result<Vec<u8>, ModbusError>>), ModbusError>,
+        )> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                handles.push((
+                    i,
+                    s.spawn(move || {
+                        retry_stale_port(port, |port| {
+                            let sb = modbus::read_registers_quiet(
+                                port,
+                                modbus::FC_READ_HOLDING,
+                                slave,
+                                slow.0,
+                                slow.1,
+                                timeout,
+                            )?;
+                            if skip_fast {
+                                Ok((sb, None))
+                            } else {
+                                let fb = modbus::read_registers(
                                     port,
                                     modbus::FC_READ_HOLDING,
                                     slave,
-                                    slow.0,
-                                    slow.1,
+                                    fast.0,
+                                    fast.1,
                                     timeout,
-                                )?;
-                                if skip_fast {
-                                    Ok((sb, None))
-                                } else {
-                                    let fb = modbus::read_registers(
-                                        port,
-                                        modbus::FC_READ_HOLDING,
-                                        slave,
-                                        fast.0,
-                                        fast.1,
-                                        timeout,
-                                    );
-                                    Ok((sb, Some(fb)))
-                                }
-                            })
-                        }),
-                    ));
-                }
-                handles
-                    .into_iter()
-                    .map(|(i, h)| {
-                        (
-                            i,
-                            h.join().unwrap_or_else(|_| Err(ModbusError::Timeout)),
-                        )
-                    })
-                    .collect()
-            });
+                                );
+                                Ok((sb, Some(fb)))
+                            }
+                        })
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err(ModbusError::Timeout))))
+                .collect()
+        });
         let mut out = Vec::new();
         let mut errs = Vec::new();
         let mut slow_ok = 0usize;

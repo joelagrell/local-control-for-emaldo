@@ -17,14 +17,22 @@
 // what they would do), and a dead-man switch wakes the inverters when the
 // policy loop stops updating the desired state (30 s without an update).
 
+use crate::bus::Bus;
 use crate::config::Store as ConfigStore;
+use crate::control::Controller;
 use crate::telemetry::Store as TelemStore;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the policy loop may stay silent before we wake the inverters.
 const DEADMAN_SECS: u64 = 30;
+/// Maximum battery power (W) considered unloaded for safe contactor opening
+/// (normal inverter housekeeping bleed at 0 W setpoint is ~170-210 W).
+const PRE_SLEEP_UNLOADED_W: f64 = 300.0;
+const PRE_SLEEP_MAX_DRAIN_NORMAL: Duration = Duration::from_secs(6);
+const PRE_SLEEP_MAX_DRAIN_EMERGENCY: Duration = Duration::from_secs(3);
 
 struct Desired {
     sleep: bool,
@@ -36,54 +44,79 @@ struct Desired {
 pub struct SleepController {
     cfg: Arc<ConfigStore>,
     telem: Arc<TelemStore>,
+    bus: Mutex<Option<Arc<Bus>>>,
+    ctrl: Mutex<Option<Arc<Controller>>>,
     desired: Mutex<Desired>,
     /// Currently asserted state (what we last drove the switches to).
     sleeping: Mutex<bool>,
+    /// True once all woken inverters have answered Modbus and passed health
+    /// check (false while sleeping or during post-wake boot).
+    inverters_ready: AtomicBool,
+    /// Timestamp when `inverters on` was asserted and we began waiting for
+    /// Modbus readiness (`None` once ready or sleeping).
+    waking_since: Mutex<Option<Instant>>,
+    /// Timestamp when pre-sleep 0 W unloading started (`None` when not draining).
+    draining_since: Mutex<Option<Instant>>,
+    /// Last time a pre-sleep 0 W request was sent to `ctrl`.
+    last_drain_req: Mutex<Option<Instant>>,
+    /// Tracks whether the one-shot grace-period notice has been logged for
+    /// the current deferred target (`Some(true)` = sleep, `Some(false)` = wake).
+    deferred_noted: Mutex<Option<bool>>,
+    /// Tracks whether the one-shot pre-sleep drain notice has been logged.
+    drain_noted: Mutex<bool>,
     last_write: Mutex<Instant>,
     /// Timestamp of the last actual sleep <-> wake relay transition (not
-    /// periodic re-asserts), used for global toggle cooldown protection.
+    /// periodic re-asserts), used for anti-pendling grace protection.
     last_toggle: Mutex<Option<Instant>>,
+    /// Periodic fallback timer when `telem.mcu` is not populated (bench/tests).
+    last_check: Mutex<Instant>,
     /// Read-only notice is emitted once per sleep request, not per tick.
     dryrun_noted: Mutex<bool>,
 }
 
 impl SleepController {
-    /// True if any `inverter_*` sysfs node under `mcu_dir` currently reads `"0"`.
-    fn any_off(mcu_dir: &str) -> bool {
-        let nodes = Self::nodes(mcu_dir);
-        !nodes.is_empty()
-            && nodes.iter().any(|p| {
-                std::fs::read_to_string(p)
-                    .map(|s| s.trim() == "0")
-                    .unwrap_or(false)
-            })
-    }
-
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>) -> Arc<SleepController> {
-        let sc = cfg.get().policy.sleep;
-        let init_off = Self::any_off(&sc.mcu_dir);
-        if init_off {
-            telem.update(|s| {
-                s.sleep.enabled = sc.enabled;
-                s.sleep.sleeping = true;
-            });
-        }
+        let initial_sleeping = {
+            let sc = &cfg.get().policy.sleep;
+            let off = Self::any_off(&sc.mcu_dir);
+            if off {
+                telem.update(|s| {
+                    s.sleep.enabled = sc.enabled;
+                    s.sleep.sleeping = true;
+                    s.sleep.waking = false;
+                    s.sleep.draining = false;
+                    s.sleep.grace_remaining_secs = 0;
+                    s.sleep.since = crate::telemetry::now_unix();
+                    s.sleep.reason = "inverters already off on startup".into();
+                });
+            }
+            off
+        };
         let c = Arc::new(SleepController {
             cfg,
             telem,
+            bus: Mutex::new(None),
+            ctrl: Mutex::new(None),
             desired: Mutex::new(Desired {
-                sleep: init_off,
-                reason: if init_off {
-                    "startup: inverters already off".into()
+                sleep: initial_sleeping,
+                reason: if initial_sleeping {
+                    "initial hardware state".into()
                 } else {
                     String::new()
                 },
                 at: Instant::now(),
                 bypass_cooldown: false,
             }),
-            sleeping: Mutex::new(init_off),
+            sleeping: Mutex::new(initial_sleeping),
+            inverters_ready: AtomicBool::new(!initial_sleeping),
+            waking_since: Mutex::new(None),
+            draining_since: Mutex::new(None),
+            last_drain_req: Mutex::new(None),
+            deferred_noted: Mutex::new(None),
+            drain_noted: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             last_toggle: Mutex::new(None),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
         });
         let c2 = c.clone();
@@ -97,6 +130,22 @@ impl SleepController {
         c
     }
 
+    /// Attach the live Modbus `Bus` and write `Controller` so sleep can unload
+    /// setpoints to 0 W before opening contactors, detach the bus during sleep,
+    /// and wait for Modbus readiness on wake.
+    pub fn attach_hardware(&self, bus: Arc<Bus>, ctrl: Arc<Controller>, wait_for_bus_probe: bool) {
+        *self.bus.lock().unwrap() = Some(bus);
+        *self.ctrl.lock().unwrap() = Some(ctrl);
+        if wait_for_bus_probe && !self.sleeping() {
+            self.inverters_ready.store(false, Ordering::Release);
+            *self.waking_since.lock().unwrap() = Some(Instant::now());
+            self.telem.update(|s| {
+                s.sleep.waking = true;
+                s.sleep.reason = "connecting to inverters (waiting for Modbus ready)".into();
+            });
+        }
+    }
+
     /// The policy loop's per-tick verdict. Must be called regularly; the
     /// dead-man switch wakes the inverters when updates stop.
     #[allow(dead_code)]
@@ -104,15 +153,9 @@ impl SleepController {
         self.set_desired_with_bypass(sleep, reason, false);
     }
 
-    /// True if sleep is currently desired or already asserted.
-    #[allow(dead_code)]
-    pub fn is_desired_sleep(&self) -> bool {
-        self.desired.lock().unwrap().sleep || self.sleeping()
-    }
-
     /// Like [`Self::set_desired`], with an optional cooldown bypass for
-    /// safety-critical transitions (e.g. emergency sleep at SoC <= 3 % or
-    /// charging wake at SoC <= 3 %).
+    /// safety-critical transitions (emergency sleep <= 3 %, charging wake at
+    /// <= 3 %, or active EV charging).
     pub fn set_desired_with_bypass(&self, sleep: bool, reason: &str, bypass_cooldown: bool) {
         let mut d = self.desired.lock().unwrap();
         d.sleep = sleep;
@@ -121,9 +164,67 @@ impl SleepController {
         d.bypass_cooldown = bypass_cooldown;
     }
 
+    /// True if sleep is currently desired or already asserted.
+    #[allow(dead_code)]
+    pub fn is_desired_sleep(&self) -> bool {
+        self.desired.lock().unwrap().sleep || self.sleeping()
+    }
+
     /// True while the inverters are asserted off.
     pub fn sleeping(&self) -> bool {
         *self.sleeping.lock().unwrap()
+    }
+
+    /// True while waiting for pre-sleep 0 W confirmation / unload before
+    /// opening the inverter contactors.
+    pub fn is_draining(&self) -> bool {
+        self.draining_since.lock().unwrap().is_some()
+    }
+
+    /// True after `inverters on` while waiting for Modbus readiness on all
+    /// inverters.
+    pub fn is_waking(&self) -> bool {
+        self.waking_since.lock().unwrap().is_some() && !self.inverters_ready.load(Ordering::Acquire)
+    }
+
+    /// Elapsed duration since `inverters on` while waiting for Modbus ready.
+    pub fn waking_elapsed(&self) -> Option<Duration> {
+        self.waking_since.lock().unwrap().map(|t| t.elapsed())
+    }
+
+    /// True only when inverters are powered on, not draining into sleep, and
+    /// have answered Modbus cleanly after waking. While false, policy clamps
+    /// its target to 0 W and emits no non-zero Modbus setpoint writes.
+    pub fn ready_for_setpoints(&self) -> bool {
+        !self.sleeping() && !self.is_draining() && self.inverters_ready.load(Ordering::Acquire)
+    }
+
+    /// Called by `Poller` once woken inverter ports answer Modbus (`0x0FD8` +
+    /// `0x0FA0`) cleanly, opening the setpoint gate for policy and EV-gun.
+    pub fn mark_inverters_ready(&self, online: usize, total: usize) {
+        if self.sleeping() || self.is_draining() {
+            return;
+        }
+        if !self.inverters_ready.swap(true, Ordering::AcqRel) {
+            let elapsed = self
+                .waking_since
+                .lock()
+                .unwrap()
+                .take()
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            self.telem.update(|s| {
+                s.sleep.waking = false;
+                s.sleep.draining = false;
+                s.sleep.grace_remaining_secs = 0;
+                s.sleep.reason.clear();
+            });
+            self.telem.add_event(
+                "info",
+                "sleep",
+                format!("inverters ready ({online}/{total} online in {elapsed}s)"),
+            );
+        }
     }
 
     /// The inverter power nodes present under `mcu_dir`, sorted.
@@ -143,6 +244,15 @@ impl SleepController {
             .unwrap_or_default();
         v.sort();
         v
+    }
+
+    /// True if any existing `inverter_*` sysfs switch currently reads `"0"`.
+    fn any_off(mcu_dir: &str) -> bool {
+        Self::nodes(mcu_dir).iter().any(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim() == "0")
+                .unwrap_or(false)
+        })
     }
 
     /// Drive all switches to `on`/`off`; true when every write succeeded.
@@ -169,6 +279,70 @@ impl SleepController {
             *self.last_write.lock().unwrap() = Instant::now();
         }
         ok
+    }
+
+    /// Clear pre-sleep drain tracking state.
+    fn clear_drain(&self) {
+        *self.draining_since.lock().unwrap() = None;
+        *self.last_drain_req.lock().unwrap() = None;
+        *self.drain_noted.lock().unwrap() = false;
+    }
+
+    /// Detach any attached Modbus bus and invalidate cached verified setpoints
+    /// so powered-down inverters never receive writes and a fresh wake always
+    /// re-probes cleanly.
+    fn detach_bus_and_clear_verified(&self) {
+        if let Some(bus) = self.bus.lock().unwrap().as_ref() {
+            bus.detach();
+        }
+        if let Some(ctrl) = self.ctrl.lock().unwrap().as_ref() {
+            ctrl.clear_verified();
+        }
+    }
+
+    /// Request 0 W setpoint unload before opening contactors, returning
+    /// `(unloaded_now, elapsed_draining)` when hardware bus is attached and
+    /// connected, or `(true, Duration::ZERO)` when no bus is connected.
+    fn drive_pre_sleep_zero(&self) -> (bool, Duration) {
+        let bus_opt = self.bus.lock().unwrap().clone();
+        let ctrl_opt = self.ctrl.lock().unwrap().clone();
+        let (Some(bus), Some(ctrl)) = (bus_opt, ctrl_opt) else {
+            return (true, Duration::ZERO);
+        };
+        if !bus.is_connected() {
+            return (true, Duration::ZERO);
+        }
+        let st = ctrl.status();
+        let zero_confirmed = st.verified.get(&crate::regs::hs_control::MAX_POWER) == Some(&0)
+            || st.verified_per_phase == Some([0, 0, 0]);
+        let power_unloaded = self.telem.current().battery.power_w.abs() <= PRE_SLEEP_UNLOADED_W;
+        let since = {
+            let mut ds = self.draining_since.lock().unwrap();
+            *ds.get_or_insert_with(Instant::now)
+        };
+        if !zero_confirmed {
+            let mut last_req = self.last_drain_req.lock().unwrap();
+            let due = last_req.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if due {
+                *last_req = Some(Instant::now());
+                ctrl.request_per_phase(
+                    crate::regs::hs_control::MAX_POWER,
+                    [0, 0, 0],
+                    crate::control::SAFETY_SOURCE,
+                    "pre-sleep unload -> 0 W",
+                );
+            }
+        }
+        let unloaded = zero_confirmed && power_unloaded;
+        if !unloaded {
+            let mut noted = self.drain_noted.lock().unwrap();
+            if !*noted {
+                *noted = true;
+                self.telem
+                    .add_event("info", "sleep", "draining inverters to 0 W before sleep");
+            }
+        }
+        (unloaded, since.elapsed())
     }
 
     /// One iteration of the control loop (separate from the thread so tests
@@ -210,16 +384,51 @@ impl SleepController {
         };
         let bypass_cooldown = policy_bypass || silent || !sc.enabled || ev_busy;
         let cooldown = Duration::from_secs(sc.min_toggle_cooldown_secs);
-        let cooldown_ok = bypass_cooldown
-            || self
-                .last_toggle
-                .lock()
-                .unwrap()
-                .is_none_or(|t| t.elapsed() >= cooldown);
+        let toggle_elapsed = self.last_toggle.lock().unwrap().map(|t| t.elapsed());
+        let cooldown_ok = bypass_cooldown || toggle_elapsed.is_none_or(|el| el >= cooldown);
+        let grace_rem = if cooldown_ok {
+            0
+        } else {
+            toggle_elapsed
+                .map(|el| cooldown.saturating_sub(el).as_secs().max(1))
+                .unwrap_or(0)
+        };
 
         match (want, *sleeping) {
             (true, false) => {
-                if !sc.enabled || !cooldown_ok {
+                if !sc.enabled {
+                    self.clear_drain();
+                    *self.deferred_noted.lock().unwrap() = None;
+                    return;
+                }
+                // Even during a grace period before sleep, immediately clamp
+                // and request 0 W so the inverters idle safely at 0 W while
+                // waiting to open contactors.
+                let (unloaded, drain_elapsed) = if writes {
+                    self.drive_pre_sleep_zero()
+                } else {
+                    (true, Duration::ZERO)
+                };
+                if !cooldown_ok {
+                    let mut noted = self.deferred_noted.lock().unwrap();
+                    if *noted != Some(true) {
+                        *noted = Some(true);
+                        self.telem.add_event(
+                            "info",
+                            "sleep",
+                            format!(
+                                "grace period before sleep: waiting {grace_rem}s before switching inverters off (clamped to 0 W)"
+                            ),
+                        );
+                    }
+                    self.telem.update(|s| {
+                        s.sleep.enabled = sc.enabled;
+                        s.sleep.sleeping = false;
+                        s.sleep.waking = false;
+                        s.sleep.draining = true;
+                        s.sleep.grace_remaining_secs = grace_rem;
+                        s.sleep.reason = format!("grace period before sleep ({grace_rem}s, 0 W)");
+                    });
                     return;
                 }
                 if !writes {
@@ -234,11 +443,36 @@ impl SleepController {
                     }
                     return;
                 }
+                let max_drain = if bypass_cooldown {
+                    PRE_SLEEP_MAX_DRAIN_EMERGENCY
+                } else {
+                    PRE_SLEEP_MAX_DRAIN_NORMAL
+                };
+                if !unloaded && drain_elapsed < max_drain {
+                    self.telem.update(|s| {
+                        s.sleep.enabled = sc.enabled;
+                        s.sleep.sleeping = false;
+                        s.sleep.waking = false;
+                        s.sleep.draining = true;
+                        s.sleep.grace_remaining_secs = 0;
+                        s.sleep.reason = "draining to 0 W before sleep".into();
+                    });
+                    return;
+                }
+                self.clear_drain();
+                *self.deferred_noted.lock().unwrap() = None;
+                *self.waking_since.lock().unwrap() = None;
+                self.inverters_ready.store(false, Ordering::Release);
+                self.detach_bus_and_clear_verified();
                 if self.drive(&sc.mcu_dir, false) {
                     *sleeping = true;
                     *self.last_toggle.lock().unwrap() = Some(Instant::now());
                     self.telem.update(|s| {
+                        s.sleep.enabled = sc.enabled;
                         s.sleep.sleeping = true;
+                        s.sleep.waking = false;
+                        s.sleep.draining = false;
+                        s.sleep.grace_remaining_secs = 0;
                         s.sleep.since = crate::telemetry::now_unix();
                         s.sleep.reason = reason.clone();
                     });
@@ -247,23 +481,46 @@ impl SleepController {
                 }
             }
             (true, true) => {
+                self.clear_drain();
+                *self.deferred_noted.lock().unwrap() = None;
                 let due =
                     self.last_write.lock().unwrap().elapsed().as_secs() >= sc.reassert_secs.max(1);
-                if due {
+                if writes && due {
                     self.drive(&sc.mcu_dir, false);
                 }
             }
             (false, true) => {
+                self.clear_drain();
                 if !cooldown_ok {
+                    let mut noted = self.deferred_noted.lock().unwrap();
+                    if *noted != Some(false) {
+                        *noted = Some(false);
+                        self.telem.add_event(
+                            "info",
+                            "sleep",
+                            format!(
+                                "grace period to activate: waiting {grace_rem}s before waking inverters"
+                            ),
+                        );
+                    }
+                    self.telem.update(|s| {
+                        s.sleep.enabled = sc.enabled;
+                        s.sleep.sleeping = true;
+                        s.sleep.waking = false;
+                        s.sleep.draining = false;
+                        s.sleep.grace_remaining_secs = grace_rem;
+                        s.sleep.reason = format!("grace period to activate ({grace_rem}s)");
+                    });
                     return;
                 }
-                if self.drive(&sc.mcu_dir, true) {
+                *self.deferred_noted.lock().unwrap() = None;
+                self.detach_bus_and_clear_verified();
+                if writes && self.drive(&sc.mcu_dir, true) {
                     *sleeping = false;
                     *self.last_toggle.lock().unwrap() = Some(Instant::now());
-                    self.telem.update(|s| {
-                        s.sleep.sleeping = false;
-                        s.sleep.reason = String::new();
-                    });
+                    let has_bus = self.bus.lock().unwrap().is_some()
+                        && cfg.hardware.bus_enabled
+                        && !cfg.hardware.simulate;
                     let why = if silent {
                         "policy silent (dead-man)"
                     } else if !sc.enabled {
@@ -273,19 +530,103 @@ impl SleepController {
                     } else {
                         "slot ended"
                     };
-                    self.telem
-                        .add_event("info", "sleep", format!("inverters on ({why})"));
+                    if has_bus {
+                        self.inverters_ready.store(false, Ordering::Release);
+                        *self.waking_since.lock().unwrap() = Some(Instant::now());
+                        self.telem.update(|s| {
+                            s.sleep.enabled = sc.enabled;
+                            s.sleep.sleeping = false;
+                            s.sleep.waking = true;
+                            s.sleep.draining = false;
+                            s.sleep.grace_remaining_secs = 0;
+                            s.sleep.reason = "waking inverters (waiting for Modbus ready)".into();
+                        });
+                        self.telem.add_event(
+                            "info",
+                            "sleep",
+                            format!("inverters on ({why}; waiting for Modbus ready)"),
+                        );
+                    } else {
+                        self.inverters_ready.store(true, Ordering::Release);
+                        *self.waking_since.lock().unwrap() = None;
+                        self.telem.update(|s| {
+                            s.sleep.enabled = sc.enabled;
+                            s.sleep.sleeping = false;
+                            s.sleep.waking = false;
+                            s.sleep.draining = false;
+                            s.sleep.grace_remaining_secs = 0;
+                            s.sleep.reason = String::new();
+                        });
+                        self.telem
+                            .add_event("info", "sleep", format!("inverters on ({why})"));
+                    }
                 }
             }
             (false, false) => {
+                self.clear_drain();
+                *self.deferred_noted.lock().unwrap() = None;
                 *self.dryrun_noted.lock().unwrap() = false;
+                // Degraded safety fallback: if Poller already connected >=1 port
+                // and >45 s have elapsed since `inverters on`, release the gate.
+                if self.is_waking()
+                    && self
+                        .waking_elapsed()
+                        .is_some_and(|d| d >= Duration::from_secs(45))
+                {
+                    let connected = self
+                        .bus
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|b| (b.len(), b.slot_count()))
+                        .unwrap_or((0, 0));
+                    if connected.0 > 0 {
+                        drop(sleeping);
+                        self.mark_inverters_ready(connected.0, connected.1.max(connected.0));
+                        return;
+                    }
+                }
+                if writes {
+                    // Live-benchmarked 2026-12-14: each sysfs read of `inverter_N`
+                    // performs a ~102 ms synchronous UART transaction to the
+                    // housekeeping MCU (305 ms for 3 files). Check the 5 s cached
+                    // `telem.mcu.inverter` snapshot in RAM (0 ms) first, falling
+                    // back to a 30 s sysfs check only when MCU sysfs polling is
+                    // absent (e.g. standalone tests).
+                    let mcu_snap = self.telem.current().mcu;
+                    let cooldown_ok =
+                        self.last_write.lock().unwrap().elapsed() >= Duration::from_secs(10);
+                    let need_sysfs_check = if mcu_snap.present && !mcu_snap.inverter.is_empty() {
+                        cooldown_ok && mcu_snap.inverter.iter().any(|v| v.trim() == "0")
+                    } else {
+                        let mut lc = self.last_check.lock().unwrap();
+                        if cooldown_ok && lc.elapsed() >= Duration::from_secs(30) {
+                            *lc = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if need_sysfs_check
+                        && Self::any_off(&sc.mcu_dir)
+                        && self.drive(&sc.mcu_dir, true)
+                    {
+                        self.telem
+                            .add_event("info", "sleep", "inverters on (hardware was off)");
+                    }
+                }
             }
         }
         let sleeping_now = *sleeping;
+        let waking_now = self.is_waking();
+        let draining_now = self.is_draining();
         drop(sleeping);
         self.telem.update(|s| {
             s.sleep.enabled = sc.enabled;
             s.sleep.sleeping = sleeping_now;
+            s.sleep.waking = waking_now;
+            s.sleep.draining = draining_now;
+            s.sleep.grace_remaining_secs = 0;
         });
     }
 }
@@ -315,6 +656,36 @@ mod tests {
         (dir, cfg, TelemStore::new())
     }
 
+    fn test_ctrl(
+        cfg: Arc<ConfigStore>,
+        telem: Arc<TelemStore>,
+        initial_sleeping: bool,
+    ) -> SleepController {
+        SleepController {
+            cfg,
+            telem,
+            bus: Mutex::new(None),
+            ctrl: Mutex::new(None),
+            desired: Mutex::new(Desired {
+                sleep: initial_sleeping,
+                reason: String::new(),
+                at: Instant::now(),
+                bypass_cooldown: false,
+            }),
+            sleeping: Mutex::new(initial_sleeping),
+            inverters_ready: AtomicBool::new(!initial_sleeping),
+            waking_since: Mutex::new(None),
+            draining_since: Mutex::new(None),
+            last_drain_req: Mutex::new(None),
+            deferred_noted: Mutex::new(None),
+            drain_noted: Mutex::new(false),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_toggle: Mutex::new(None),
+            last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            dryrun_noted: Mutex::new(false),
+        }
+    }
+
     fn state(mcu: &Path) -> Vec<String> {
         SleepController::nodes(mcu.to_str().unwrap())
             .iter()
@@ -326,20 +697,7 @@ mod tests {
     fn sleeps_reasserts_and_wakes() {
         let (dir, cfg, telem) = fixture("cycle");
         let mcu = dir.join("mcu");
-        let c = SleepController {
-            cfg: cfg.clone(),
-            telem: telem.clone(),
-            desired: Mutex::new(Desired {
-                sleep: false,
-                reason: String::new(),
-                at: Instant::now(),
-                bypass_cooldown: false,
-            }),
-            sleeping: Mutex::new(false),
-            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-            last_toggle: Mutex::new(None),
-            dryrun_noted: Mutex::new(false),
-        };
+        let c = test_ctrl(cfg.clone(), telem.clone(), false);
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
@@ -371,19 +729,12 @@ mod tests {
     fn deadman_wakes_when_policy_goes_silent() {
         let (dir, cfg, telem) = fixture("deadman");
         let mcu = dir.join("mcu");
-        let c = SleepController {
-            cfg,
-            telem,
-            desired: Mutex::new(Desired {
-                sleep: true,
-                reason: "t".into(),
-                at: Instant::now() - Duration::from_secs(DEADMAN_SECS + 5),
-                bypass_cooldown: false,
-            }),
-            sleeping: Mutex::new(false),
-            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-            last_toggle: Mutex::new(None),
-            dryrun_noted: Mutex::new(false),
+        let c = test_ctrl(cfg, telem, false);
+        *c.desired.lock().unwrap() = Desired {
+            sleep: true,
+            reason: "t".into(),
+            at: Instant::now() - Duration::from_secs(DEADMAN_SECS + 5),
+            bypass_cooldown: false,
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -394,24 +745,12 @@ mod tests {
     #[test]
     fn read_only_never_touches_the_switches() {
         let (dir, cfg, telem) = fixture("ro");
-        let mut c = cfg.get();
-        c.control.writes_enabled = false;
-        cfg.save(&c).unwrap();
+        let mut cfg_v = cfg.get();
+        cfg_v.control.writes_enabled = false;
+        cfg.save(&cfg_v).unwrap();
         let mcu = dir.join("mcu");
-        let c = SleepController {
-            cfg,
-            telem,
-            desired: Mutex::new(Desired {
-                sleep: true,
-                reason: "t".into(),
-                at: Instant::now(),
-                bypass_cooldown: false,
-            }),
-            sleeping: Mutex::new(false),
-            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-            last_toggle: Mutex::new(None),
-            dryrun_noted: Mutex::new(false),
-        };
+        let c = test_ctrl(cfg, telem, false);
+        c.set_desired(true, "t");
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
@@ -419,36 +758,52 @@ mod tests {
     }
 
     #[test]
-    fn preserves_hardware_off_state_on_startup_until_policy_decides() {
-        let (dir, cfg, telem) = fixture("startup-off");
+    fn wakes_inverters_left_off_from_before_restart() {
+        let (dir, cfg, telem) = fixture("restart_off");
         let mcu = dir.join("mcu");
+        // Simulate driver restarting mid-sleep while inverters are already off.
         for n in ["inverter_0", "inverter_1", "inverter_2"] {
             std::fs::write(mcu.join(n), "0").unwrap();
         }
         assert!(SleepController::any_off(mcu.to_str().unwrap()));
-        let init_off = SleepController::any_off(mcu.to_str().unwrap());
-        let c = SleepController {
-            cfg,
-            telem: telem.clone(),
-            desired: Mutex::new(Desired {
-                sleep: init_off,
-                reason: "startup".into(),
-                at: Instant::now(),
-                bypass_cooldown: false,
-            }),
-            sleeping: Mutex::new(init_off),
-            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-            last_toggle: Mutex::new(None),
-            dryrun_noted: Mutex::new(false),
-        };
+        let initial = SleepController::any_off(mcu.to_str().unwrap());
+        let c = test_ctrl(cfg, telem.clone(), initial);
+        // Holding initial state before policy decides keeps them off.
         c.tick();
         assert!(c.sleeping());
         assert_eq!(state(&mcu), ["0", "0", "0"]);
-        assert!(telem.current().sleep.sleeping);
-        // Policy decides active slot -> wakes cleanly.
-        c.set_desired(false, "active slot");
+
+        // Once policy asks for an active slot (want_sleep = false), inverters wake.
+        c.set_desired(false, "discharge slot");
         c.tick();
         assert!(!c.sleeping());
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        assert!(!telem.current().sleep.sleeping);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn awake_branch_uses_cached_mcu_ram_and_heals_when_ram_reports_zero() {
+        let (dir, cfg, telem) = fixture("ram_heal");
+        let mcu = dir.join("mcu");
+        // Populate telem.mcu as live `poll_mcu` does (all 3 inverters reported "1").
+        telem.update(|s| {
+            s.mcu.present = true;
+            s.mcu.inverter = vec!["1".into(), "1".into(), "1".into()];
+        });
+        let c = test_ctrl(cfg, telem.clone(), false);
+        *c.last_check.lock().unwrap() = Instant::now();
+        // Corrupt disk file silently while RAM cache still says "1": 1 Hz tick
+        // must NOT read sysfs every second when RAM cache reports all "1".
+        std::fs::write(mcu.join("inverter_1"), "0").unwrap();
+        c.tick();
+        assert_eq!(state(&mcu), ["1", "0", "1"]);
+
+        // As soon as 5 s `poll_mcu` refreshes RAM cache with "0", awake tick heals it to "1".
+        telem.update(|s| {
+            s.mcu.inverter = vec!["1".into(), "0".into(), "1".into()];
+        });
+        c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -458,48 +813,117 @@ mod tests {
         let (dir, cfg, telem) = fixture("cooldown");
         let mut cfg_val = cfg.get();
         cfg_val.policy.sleep.enabled = true;
-        cfg_val.policy.sleep.min_toggle_cooldown_secs = 300;
+        cfg_val.policy.sleep.min_toggle_cooldown_secs = 30;
         cfg.save(&cfg_val).unwrap();
         let mcu = dir.join("mcu");
-        let c = SleepController {
-            cfg,
-            telem,
-            desired: Mutex::new(Desired {
-                sleep: false,
-                reason: String::new(),
-                at: Instant::now(),
-                bypass_cooldown: false,
-            }),
-            sleeping: Mutex::new(false),
-            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-            last_toggle: Mutex::new(None),
-            dryrun_noted: Mutex::new(false),
-        };
+        let c = test_ctrl(cfg, telem.clone(), false);
         // First transition to sleep succeeds immediately.
         c.set_desired(true, "charge target reached");
         c.tick();
         assert!(c.sleeping());
         assert_eq!(state(&mcu), ["0", "0", "0"]);
 
-        // Immediate wake request (0.33% SoC bounce) is blocked by 300s cooldown.
+        // Immediate wake request is deferred by 30 s grace period and reported cleanly.
         c.set_desired(false, "soc dipped to 99.33%");
         c.tick();
         assert!(c.sleeping());
+        assert!(!c.ready_for_setpoints());
         assert_eq!(state(&mcu), ["0", "0", "0"]);
+        assert!(telem
+            .current()
+            .sleep
+            .reason
+            .contains("grace period to activate"));
+        assert!(telem.current().sleep.grace_remaining_secs > 0);
 
-        // Emergency bypass (e.g. charging at 3% SoC) wakes immediately.
+        // Emergency bypass (e.g. charging at 3% SoC or EV wake) wakes immediately.
         c.set_desired_with_bypass(false, "emergency charge at 3%", true);
         c.tick();
         assert!(!c.sleeping());
         assert_eq!(state(&mcu), ["1", "1", "1"]);
 
-        // Normal sleep right after wake is blocked by cooldown...
+        // Normal sleep right after wake is blocked by 30 s grace...
         c.set_desired(true, "idle");
         c.tick();
         assert!(!c.sleeping());
+        assert!(telem
+            .current()
+            .sleep
+            .reason
+            .contains("grace period before sleep"));
 
-        // ...but emergency sleep (SoC <= 3% non-charging) bypasses cooldown!
+        // ...but emergency sleep (SoC <= 3% non-charging) bypasses grace!
         c.set_desired_with_bypass(true, "emergency sleep: SoC <= 3.0%", true);
+        c.tick();
+        assert!(c.sleeping());
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grace_period_30s_logs_once_and_holds_ready_false_until_modbus_ready() {
+        let (dir, cfg, telem) = fixture("grace_ready");
+        let mut cfg_val = cfg.get();
+        cfg_val.policy.sleep.enabled = true;
+        cfg_val.policy.sleep.min_toggle_cooldown_secs = 30;
+        cfg_val.hardware.bus_enabled = true;
+        cfg_val.hardware.simulate = false;
+        cfg.save(&cfg_val).unwrap();
+        let bus = Bus::new();
+        let ctrl = Controller::new(cfg.clone(), telem.clone(), bus.clone(), dir.clone());
+        let c = test_ctrl(cfg, telem.clone(), false);
+        c.attach_hardware(bus, ctrl, false);
+
+        // Enter sleep cleanly.
+        c.set_desired(true, "idle");
+        c.tick();
+        assert!(c.sleeping());
+        assert!(!c.ready_for_setpoints());
+
+        // Request wake twice during grace period -> logs "grace period to activate" only once.
+        c.set_desired(false, "manual discharge");
+        c.tick();
+        c.tick();
+        assert!(c.sleeping());
+        assert!(!c.ready_for_setpoints());
+        let grace_logs = telem
+            .events()
+            .into_iter()
+            .filter(|e| e.source == "sleep" && e.message.contains("grace period to activate"))
+            .count();
+        assert_eq!(grace_logs, 1, "grace notice must not spam per tick");
+
+        // Simulate grace expiry -> switches on, enters waking state, still NOT ready for setpoints.
+        *c.last_toggle.lock().unwrap() = Some(Instant::now() - Duration::from_secs(31));
+        c.tick();
+        assert!(!c.sleeping());
+        assert!(c.is_waking());
+        assert!(!c.ready_for_setpoints());
+        assert!(telem.current().sleep.waking);
+
+        // Once Poller confirms 3/3 inverters answer Modbus, setpoint gate opens.
+        c.mark_inverters_ready(3, 3);
+        assert!(!c.is_waking());
+        assert!(c.ready_for_setpoints());
+        assert!(!telem.current().sleep.waking);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_sleep_drains_to_zero_and_waits_for_unload_before_cutting_power() {
+        let (dir, cfg, telem) = fixture("drain");
+        let mcu = dir.join("mcu");
+        // Simulate active discharge (-1000 W) when sleep is requested.
+        telem.update(|s| {
+            s.battery.power_w = -1000.0;
+        });
+        let bus = Bus::new();
+        let ctrl = Controller::new(cfg.clone(), telem.clone(), bus.clone(), dir.clone());
+        // Without a connected bus, drain completes immediately (no UART to unload).
+        let c = test_ctrl(cfg, telem.clone(), false);
+        c.attach_hardware(bus.clone(), ctrl, false);
+        assert!(!bus.is_connected());
+        c.set_desired(true, "idle");
         c.tick();
         assert!(c.sleeping());
         assert_eq!(state(&mcu), ["0", "0", "0"]);

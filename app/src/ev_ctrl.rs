@@ -165,10 +165,7 @@ pub fn fuse_headroom_amps(hw: &crate::config::HardwareConfig, st: &telemetry::St
     // rather than 3-phase total watts (a single 17 A phase on a 20 A fuse must
     // immediately throttle EV symmetrically on all 3 phases), and enforce a
     // 1.20x hard melting-fuse spike cutoff.
-    if hw.ev_phases == 3
-        && st.meter.available
-        && st.meter.current_a.iter().any(|&a| a > 0.01)
-    {
+    if hw.ev_phases == 3 && st.meter.available && st.meter.current_a.iter().any(|&a| a > 0.01) {
         let hard_spike_a = hw.ev_grid_fuse_a as f64 * 1.20;
         let mut worst_house_a = 0.0f64;
         for p in 0..3 {
@@ -432,7 +429,7 @@ impl Ctx {
             let identity_present = reading.identity.is_some();
             let present = if identity_present {
                 true
-            } else if st.sleep.sleeping {
+            } else if st.sleep.sleeping || st.sleep.waking || st.sleep.draining {
                 st.ev.present
             } else {
                 false
@@ -755,7 +752,10 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             let local_secs = (telemetry::now_unix() as i64 + tz as i64).rem_euclid(86_400) as usize;
             let slot_idx = (local_secs / 900).min(95);
             let active = hw.ev_schedule_slots.get(slot_idx).copied().unwrap_or(false);
-            (active && cap >= ev::MIN_CURRENT_A, if active { cap } else { 0 })
+            (
+                active && cap >= ev::MIN_CURRENT_A,
+                if active { cap } else { 0 },
+            )
         }
         "pv_excess" | "solar" => {
             // Only PV surplus; never import for the car. The surplus-based
@@ -895,11 +895,16 @@ fn watchdog_stop(ctx: &Ctx, session: &mut Session, reason: &str, source: &str) -
 fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let hw = ctx.hw();
     let st_pre = ctx.telem.current();
-    // Skip polling the EV-gun UART while the inverters are sleeping (or
-    // transitioning into sleep) and no EV session is active — the gun board is
-    // unpowered during inverter sleep, so polling would only log a false
-    // offline warning.
-    if (st_pre.sleep.sleeping || st_pre.policy.reason.starts_with("sleep:")) && session.is_none() {
+    // Skip polling the EV-gun UART while the inverters are sleeping, draining
+    // into sleep or still booting after a wake, and no EV session is active —
+    // the gun board is unpowered until the inverters are up and AC output is
+    // enabled, so polling would only log a false offline warning.
+    if (st_pre.sleep.sleeping
+        || st_pre.sleep.waking
+        || st_pre.sleep.draining
+        || st_pre.policy.reason.starts_with("sleep:"))
+        && session.is_none()
+    {
         return;
     }
     let reading = ev::read_once(

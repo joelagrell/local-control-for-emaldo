@@ -218,6 +218,15 @@ pub struct SleepInfo {
     pub enabled: bool,
     /// Inverters are currently asserted off.
     pub sleeping: bool,
+    /// Inverters have been switched on and are booting / waiting for Modbus ready.
+    #[serde(default)]
+    pub waking: bool,
+    /// Pre-sleep drain: clamping setpoint to 0 W and waiting for confirmation before opening contactors.
+    #[serde(default)]
+    pub draining: bool,
+    /// Remaining seconds in the anti-pendling grace period when a toggle is deferred (0 = none).
+    #[serde(default)]
+    pub grace_remaining_secs: u64,
     pub reason: String,
     pub since: u64,
 }
@@ -703,10 +712,8 @@ impl Store {
                 (dirty & SIG_BAT != 0) || (g.state.battery.power_w - prev_bat).abs() > 1e-6;
             let grid_updated =
                 (dirty & SIG_GRID != 0) || (g.state.grid.net_w - prev_grid).abs() > 1e-6;
-            let pv_updated =
-                (dirty & SIG_PV != 0) || (g.state.pv.power_w - prev_pv).abs() > 1e-6;
-            let veh_updated =
-                (dirty & SIG_VEH != 0) || (g.state.vehicle_w - prev_veh).abs() > 1e-6;
+            let pv_updated = (dirty & SIG_PV != 0) || (g.state.pv.power_w - prev_pv).abs() > 1e-6;
+            let veh_updated = (dirty & SIG_VEH != 0) || (g.state.vehicle_w - prev_veh).abs() > 1e-6;
 
             // Filter primary signals BEFORE deriving household load so a single
             // rejected 0 W dropout never leaks into `load.net_w`, and genuine

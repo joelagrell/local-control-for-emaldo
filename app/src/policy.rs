@@ -193,10 +193,14 @@ impl Engine {
         let mut last_split: Option<[i32; 3]> = None;
         // Target-reached latch + 99.67% top-balance taper completion (anti-flutter).
         let mut target_latch = TargetLatch::default();
-        // Fas 5.9: track inverter wake transitions for smooth post-wake ramp-grace
-        // (25 s bat_scale floor) and quiet 6 s Modbus boot window, plus automatic
-        // 100% BMS top-balance window when pack SoC spread >= 8%.
-        let mut prev_sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+        // Fas 5.9: track inverter readiness transitions for smooth post-wake
+        // ramp-grace (25 s bat_scale floor) and automatic 100% BMS top-balance
+        // window when pack SoC spread >= 8%.
+        let mut prev_ready = self
+            .sleep
+            .as_ref()
+            .map(|s| s.ready_for_setpoints())
+            .unwrap_or(true);
         let mut wake_at: Option<Instant> = None;
         let mut spread_bal_active = false;
         loop {
@@ -281,9 +285,7 @@ impl Engine {
             // Fas 5.9.3: Automatic 100% BMS top-balance window when pack SoC
             // spread >= 8% is detected while max_soc_percent < 100%.
             let spread = pack_soc_spread(&st);
-            let hard_max_soc = limits
-                .map(|l| l.current().max_soc_percent)
-                .unwrap_or(100.0);
+            let hard_max_soc = limits.map(|l| l.current().max_soc_percent).unwrap_or(100.0);
             if cfg.optimizer.max_soc_percent < 100.0 && hard_max_soc >= 99.5 {
                 if !spread_bal_active && spread >= 8 {
                     spread_bal_active = true;
@@ -364,17 +366,19 @@ impl Engine {
             //     zero-crossing higher than the setpoint-0 bleed).
             // Upward corrections weigh more so an undersized hold heals fast.
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            if sleeping {
+            let ready = self
+                .sleep
+                .as_ref()
+                .map(|s| s.ready_for_setpoints())
+                .unwrap_or(true);
+            if !ready {
                 wake_at = None;
-            } else if prev_sleeping {
+            } else if !prev_ready {
                 wake_at = Some(Instant::now());
             }
-            prev_sleeping = sleeping;
-            let post_wake_grace =
-                wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(25));
-            let post_wake_boot_quiet =
-                wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
-            if !sleeping && st.battery.modules > 0 {
+            prev_ready = ready;
+            let post_wake_grace = wake_at.is_some_and(|t| t.elapsed() < Duration::from_secs(25));
+            if ready && st.battery.modules > 0 {
                 let sample = match last_sent {
                     Some(0) => Some(-st.battery.power_w),
                     Some(h) if h > 0 && h <= 600 => Some(h as f64 - st.battery.power_w),
@@ -641,27 +645,24 @@ impl Engine {
                 && !recharging
                 && !boosting
                 && !reserving
-                && (latched
-                    || should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), setpoint_w))
+                && should_sleep_idle(
+                    &cfg,
+                    &st,
+                    now as i64,
+                    active_plan.as_ref(),
+                    setpoint_w,
+                    latched,
+                    block_key,
+                )
             {
-                let next_same_latched = latched
-                    && current_slot_block(
-                        &cfg,
-                        (now as i64) - (now as i64).rem_euclid(900) + 900,
-                        active_plan.as_ref(),
-                    ) == block_key;
-                if next_same_latched
-                    || should_sleep_idle(&cfg, &st, now as i64, active_plan.as_ref(), 0)
-                {
-                    want_sleep = true;
-                    sleep_why = if let Some(lr) = latch_reason {
-                        format!("{lr}, inverters off")
-                    } else if st.battery.soc_percent <= discharge_floor(&cfg) {
-                        "min SoC reached, inverters off".to_string()
-                    } else {
-                        "idle slot, inverters off".to_string()
-                    };
-                }
+                want_sleep = true;
+                sleep_why = if let Some(lr) = latch_reason {
+                    format!("{lr}, inverters off")
+                } else if st.battery.soc_percent <= discharge_floor(&cfg) {
+                    "min SoC reached, inverters off".to_string()
+                } else {
+                    "idle slot, inverters off".to_string()
+                };
             }
             // Both kinds of forced charge need the inverters, so they beat sleep.
             let mut want_sleep = want_sleep && !recharging && !boosting && !reserving;
@@ -739,91 +740,92 @@ impl Engine {
                 (false, 0.0, 0.0)
             };
             let wanted_w = setpoint_w;
-            let (setpoint_w, reason, mut fuse) = if !want_sleep && setpoint_w > 0 && fuse_active {
-                let (_, mut meter_w, note) = balance_charge_per_phase(
-                    fuse_target_a,
-                    fuse_hard_spike_a,
-                    inv_phases,
-                    &st,
-                    now,
-                    setpoint_w,
-                    prev_meter_w,
-                    post_wake_grace,
-                );
-                let meter_ok = st.meter.available
-                    && now.saturating_sub(st.meter.updated_at) <= 30
-                    && st.meter.voltage_v.iter().all(|v| *v >= 150.0);
-                if note == Some("fuse: hard spike >120% -> 0 W") {
-                    spike_hold_until = now.saturating_add(6);
-                    prev_meter_w = [0, 0, 0];
-                    pending_meter_w = [0, 0, 0];
-                    per_phase_target = Some([0, 0, 0]);
-                    emergency_spike = true;
-                    let fs = crate::telemetry::FuseStatus {
-                        enabled: true,
-                        limit_a: fuse_target_a,
-                        meter_ok,
-                        phase_a: st.meter.current_a,
-                        limiting: true,
-                        planning_charge_w: charge_room.planning_w(),
-                    };
-                    (0, format!("{reason}; fuse: hard spike >120% -> 0 W"), fs)
-                } else if now < spike_hold_until {
-                    prev_meter_w = [0, 0, 0];
-                    pending_meter_w = [0, 0, 0];
-                    per_phase_target = Some([0, 0, 0]);
-                    let fs = crate::telemetry::FuseStatus {
-                        enabled: true,
-                        limit_a: fuse_target_a,
-                        meter_ok,
-                        phase_a: st.meter.current_a,
-                        limiting: true,
-                        planning_charge_w: charge_room.planning_w(),
-                    };
-                    (0, format!("{reason}; fuse: post-spike hold 0 W"), fs)
-                } else {
-                    const MAX_UP_STEP_W: i32 = 600;
-                    for p in 0..3 {
-                        let cap_up = prev_meter_w[p].max(0).saturating_add(MAX_UP_STEP_W);
-                        if meter_w[p] > cap_up {
-                            meter_w[p] = cap_up;
+            let (setpoint_w, reason, mut fuse) =
+                if !want_sleep && !latched && ready && setpoint_w > 0 && fuse_active {
+                    let (_, mut meter_w, note) = balance_charge_per_phase(
+                        fuse_target_a,
+                        fuse_hard_spike_a,
+                        inv_phases,
+                        &st,
+                        now,
+                        setpoint_w,
+                        prev_meter_w,
+                        post_wake_grace,
+                    );
+                    let meter_ok = st.meter.available
+                        && now.saturating_sub(st.meter.updated_at) <= 30
+                        && st.meter.voltage_v.iter().all(|v| *v >= 150.0);
+                    if note == Some("fuse: hard spike >120% -> 0 W") {
+                        spike_hold_until = now.saturating_add(6);
+                        prev_meter_w = [0, 0, 0];
+                        pending_meter_w = [0, 0, 0];
+                        per_phase_target = Some([0, 0, 0]);
+                        emergency_spike = true;
+                        let fs = crate::telemetry::FuseStatus {
+                            enabled: true,
+                            limit_a: fuse_target_a,
+                            meter_ok,
+                            phase_a: st.meter.current_a,
+                            limiting: true,
+                            planning_charge_w: charge_room.planning_w(),
+                        };
+                        (0, format!("{reason}; fuse: hard spike >120% -> 0 W"), fs)
+                    } else if now < spike_hold_until {
+                        prev_meter_w = [0, 0, 0];
+                        pending_meter_w = [0, 0, 0];
+                        per_phase_target = Some([0, 0, 0]);
+                        let fs = crate::telemetry::FuseStatus {
+                            enabled: true,
+                            limit_a: fuse_target_a,
+                            meter_ok,
+                            phase_a: st.meter.current_a,
+                            limiting: true,
+                            planning_charge_w: charge_room.planning_w(),
+                        };
+                        (0, format!("{reason}; fuse: post-spike hold 0 W"), fs)
+                    } else {
+                        const MAX_UP_STEP_W: i32 = 600;
+                        for p in 0..3 {
+                            let cap_up = prev_meter_w[p].max(0).saturating_add(MAX_UP_STEP_W);
+                            if meter_w[p] > cap_up {
+                                meter_w[p] = cap_up;
+                            }
                         }
+                        let inv_w: [i32; 3] =
+                            std::array::from_fn(|port| meter_w[(inv_phases[port] as usize).min(2)]);
+                        let total_w: i32 = inv_w.iter().sum();
+                        pending_meter_w = meter_w;
+                        per_phase_target = Some(inv_w);
+                        let r = match note {
+                            Some(n) => format!("{reason}; {n}"),
+                            None => reason,
+                        };
+                        let fs = crate::telemetry::FuseStatus {
+                            enabled: true,
+                            limit_a: fuse_target_a,
+                            meter_ok,
+                            phase_a: st.meter.current_a,
+                            limiting: total_w < wanted_w,
+                            planning_charge_w: charge_room.planning_w(),
+                        };
+                        (total_w, r, fs)
                     }
-                    let inv_w: [i32; 3] =
-                        std::array::from_fn(|port| meter_w[(inv_phases[port] as usize).min(2)]);
-                    let total_w: i32 = inv_w.iter().sum();
-                    pending_meter_w = meter_w;
-                    per_phase_target = Some(inv_w);
-                    let r = match note {
-                        Some(n) => format!("{reason}; {n}"),
-                        None => reason,
-                    };
-                    let fs = crate::telemetry::FuseStatus {
-                        enabled: true,
-                        limit_a: fuse_target_a,
-                        meter_ok,
-                        phase_a: st.meter.current_a,
-                        limiting: total_w < wanted_w,
-                        planning_charge_w: charge_room.planning_w(),
-                    };
-                    (total_w, r, fs)
-                }
-            } else {
-                prev_meter_w = [0, 0, 0];
-                pending_meter_w = [0, 0, 0];
-                let (w, mut f) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
-                f.planning_charge_w = charge_room.planning_w();
-                if cfg.fuse_limit_a > 0.0 {
-                    f.enabled = true;
-                    f.limit_a = fuse_target_a;
-                }
-                let r = if w < wanted_w {
-                    format!("fuse guard: {wanted_w} W held to {w} W; {reason}")
                 } else {
-                    reason
+                    prev_meter_w = [0, 0, 0];
+                    pending_meter_w = [0, 0, 0];
+                    let (w, mut f) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+                    f.planning_charge_w = charge_room.planning_w();
+                    if cfg.fuse_limit_a > 0.0 {
+                        f.enabled = true;
+                        f.limit_a = fuse_target_a;
+                    }
+                    let r = if w < wanted_w {
+                        format!("fuse guard: {wanted_w} W held to {w} W; {reason}")
+                    } else {
+                        reason
+                    };
+                    (w, r, f)
                 };
-                (w, r, f)
-            };
             let _ = &mut fuse;
             // Hard limits, after everything that can ask for power.
             let (setpoint_w, reason) = match limits {
@@ -836,7 +838,9 @@ impl Engine {
                             }
                             (
                                 w,
-                                format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
+                                format!(
+                                    "hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"
+                                ),
                             )
                         }
                         (w, None) => (w, reason),
@@ -861,6 +865,8 @@ impl Engine {
             };
             let mut active_discharge_follow = false;
             let setpoint_w = if !want_sleep
+                && !latched
+                && ready
                 && !recharging
                 && !boosting
                 && !reserving
@@ -905,12 +911,8 @@ impl Engine {
                         Some(l) => cfg.discharge_limit().min(l.current().max_power_w),
                         None => cfg.discharge_limit(),
                     };
-                    let sp_w = discharge_follow_guarded(
-                        base_sp,
-                        grid_signal,
-                        st.battery.power_w,
-                        dis_cap,
-                    );
+                    let sp_w =
+                        discharge_follow_guarded(base_sp, grid_signal, st.battery.power_w, dis_cap);
                     if sp_w < 0 {
                         let has_phase_avg = ticks_since_send >= 2
                             && (st.meter.power_w_avg_ready
@@ -956,6 +958,23 @@ impl Engine {
             } else {
                 setpoint_w
             };
+            // Clamp policy output to 0 W whenever the inverters are not yet
+            // Modbus-ready (sleeping, grace period to activate, pre-sleep
+            // draining, or waking/booting). SleepController owns the pre-sleep
+            // 0 W unload write and the contactor switches.
+            let (setpoint_w, reason) = if !want_sleep && !ready {
+                let sleep_msg = self.telem.current().sleep.reason;
+                let msg = if !sleep_msg.is_empty() {
+                    sleep_msg
+                } else if sleeping {
+                    "grace period to activate".to_string()
+                } else {
+                    "waking inverters (waiting for Modbus ready)".to_string()
+                };
+                (0, msg)
+            } else {
+                (setpoint_w, reason)
+            };
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             // Anything that replaced the followed setpoint (forced charge,
             // sleep, fuse or hard limit) ends the zero aim for this tick.
@@ -992,10 +1011,14 @@ impl Engine {
                 last_sent_phases = None;
                 continue;
             }
-            if want_sleep {
+            if want_sleep || !ready {
+                // No policy setpoint writes while sleeping, draining to sleep,
+                // waiting out a grace period, or booting after wake. Clearing
+                // `last_sent` makes the first ready tick write fresh.
                 self.act.poke();
                 last_sent = None;
                 last_sent_phases = None;
+                prev_meter_w = [0, 0, 0];
                 continue;
             }
             let reg = setpoint_w;
@@ -1083,14 +1106,9 @@ impl Engine {
                 last_sent_phases = Some([0, 0, 0]);
                 prev_meter_w = [0, 0, 0];
                 ticks_since_send = 0;
-                self.telem.update(|s| s.policy.phase_setpoints_w = vec![0, 0, 0]);
+                self.telem
+                    .update(|s| s.policy.phase_setpoints_w = vec![0, 0, 0]);
                 self.act.apply_safety(0, &reason);
-                continue;
-            }
-
-            // Fas 5.9.2: Hold back non-safety Modbus setpoint writes during the
-            // first 6 s after `inverters on` while the inverter UARTs boot.
-            if post_wake_boot_quiet && reg != 0 {
                 continue;
             }
 
@@ -1415,7 +1433,11 @@ fn balance_charge_per_phase(
             desired_total_w / 2
         };
         let per = (cap / 3).clamp(0, MAX_INV_W);
-        return ([per, per, per], [per, per, per], Some("fuse: meter stale >15s -> 50%"));
+        return (
+            [per, per, per],
+            [per, per, per],
+            Some("fuse: meter stale >15s -> 50%"),
+        );
     }
 
     let mut voltages = [230.0f64; 3];
@@ -1443,20 +1465,13 @@ fn balance_charge_per_phase(
     } else {
         1.0
     };
-    let max_raw_grid_a = st
-        .meter
-        .current_a
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
-    let bat_scale = if post_wake_grace
-        && st.battery.power_w < 100.0
-        && max_raw_grid_a <= target_a + 1.0
-    {
-        raw_bat_scale.max(0.85)
-    } else {
-        raw_bat_scale
-    };
+    let max_raw_grid_a = st.meter.current_a.iter().copied().fold(0.0f64, f64::max);
+    let bat_scale =
+        if post_wake_grace && st.battery.power_w < 100.0 && max_raw_grid_a <= target_a + 1.0 {
+            raw_bat_scale.max(0.85)
+        } else {
+            raw_bat_scale
+        };
     let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
     for p in 0..3 {
         let v = if st.meter.voltage_v[p] > 180.0 {
@@ -1818,7 +1833,10 @@ fn current_slot_block(
 /// Per-block target latch + `ChargeToFull` taper detector.
 #[derive(Debug, Default)]
 struct TargetLatch {
-    last_block: Option<SlotBlockKey>,
+    /// Last non-idle active block. Preserved across `IdleSleep` so optimizer
+    /// replans at 100% (`ChargeToFull -> IdleSleep -> ChargeToFull` on 0.33%
+    /// voltage relaxation) never wipe an active latch.
+    last_active_block: Option<SlotBlockKey>,
     latched: bool,
     taper_since: Option<Instant>,
     taper_completed: bool,
@@ -1834,8 +1852,12 @@ impl TargetLatch {
         is_sleeping: bool,
         now: Instant,
     ) -> (bool, Option<&'static str>) {
-        if self.last_block != Some(block) {
-            self.last_block = Some(block);
+        if block == SlotBlockKey::IdleSleep {
+            self.taper_since = None;
+            return (false, None);
+        }
+        if self.last_active_block != Some(block) {
+            self.last_active_block = Some(block);
             self.latched = false;
             self.taper_since = None;
             self.taper_completed = false;
@@ -1917,6 +1939,8 @@ fn should_sleep_idle(
     now_i: i64,
     plan: Option<&crate::optimizer::Plan>,
     setpoint_w: i32,
+    latched: bool,
+    block_key: SlotBlockKey,
 ) -> bool {
     use crate::optimizer::Intent;
     if !cfg.sleep.enabled || cfg.mode == "auto" || setpoint_w != 0 {
@@ -1926,12 +1950,17 @@ fn should_sleep_idle(
     if !have_battery {
         return false;
     }
-    if is_active_discharge_slot(cfg, st, now_i, plan) {
+    // A latched target (reached discharge floor/target) may sleep even though
+    // the discharge slot is still active.
+    if !latched && is_active_discharge_slot(cfg, st, now_i, plan) {
         return false;
     }
     let slot_end = now_i - now_i.rem_euclid(900) + 900;
     let mut prewake = false;
-    if slot_end - now_i <= cfg.sleep.prewake_secs as i64 {
+    // Skip pre-wake when the next slot continues the same already-latched
+    // block (a +0.33% BMS SoC rebound must not wake a latched target).
+    let same_latched_next = latched && current_slot_block(cfg, slot_end, plan) == block_key;
+    if slot_end - now_i <= cfg.sleep.prewake_secs as i64 && !same_latched_next {
         if let Some(s) = schedule_slot(cfg, slot_end) {
             prewake = match s {
                 0x00 | 0x80 | 102..=127 => false,
@@ -1939,8 +1968,7 @@ fn should_sleep_idle(
                 101 => st.battery.soc_percent > discharge_floor(cfg),
                 _ => {
                     let target = (256 - s as u32) as f64;
-                    st.battery.soc_percent > target
-                        && st.battery.soc_percent > discharge_floor(cfg)
+                    st.battery.soc_percent > target && st.battery.soc_percent > discharge_floor(cfg)
                 }
             };
         } else if cfg.mode == "optimize" {
@@ -4951,24 +4979,14 @@ Connection: close
     fn allocate_per_phase_discharge_honours_inv_phases_and_spillover() {
         // Skewed load [90, 159, 1154] W with non-trivial port->phase map [2, 0, 1]
         // (port 0 feeds L3, port 1 feeds L1, port 2 feeds L2).
-        let inv = allocate_per_phase_discharge(
-            -1403,
-            [90.0, 159.0, 1154.0],
-            [0, 0, 0],
-            [2, 0, 1],
-            3600,
-        );
+        let inv =
+            allocate_per_phase_discharge(-1403, [90.0, 159.0, 1154.0], [0, 0, 0], [2, 0, 1], 3600);
         assert_eq!(inv, [-1154, -90, -159]);
         assert_eq!(inv.iter().sum::<i32>(), -1403);
 
         // Single heavy phase > 3600 W spills over onto remaining phases.
-        let sp = allocate_per_phase_discharge(
-            -4500,
-            [200.0, 200.0, 4100.0],
-            [0, 0, 0],
-            [0, 1, 2],
-            3600,
-        );
+        let sp =
+            allocate_per_phase_discharge(-4500, [200.0, 200.0, 4100.0], [0, 0, 0], [0, 1, 2], 3600);
         assert_eq!(sp[2], -3600);
         assert_eq!(sp.iter().sum::<i32>(), -4500);
     }
@@ -4987,7 +5005,11 @@ Connection: close
         assert_eq!(inv_w, meter_w);
         assert_eq!(inv_w[0], 3600);
         assert_eq!(inv_w[1], 3600);
-        assert!(inv_w[2] > 900 && inv_w[2] <= 1035, "L3 headroom: {:?}", inv_w);
+        assert!(
+            inv_w[2] > 900 && inv_w[2] <= 1035,
+            "L3 headroom: {:?}",
+            inv_w
+        );
         assert_eq!(note, Some("fuse: per-phase balanced"));
 
         // Hard melting-fuse spike > 120% (> 24.6 A) cuts immediately to 0 W.
@@ -5097,9 +5119,9 @@ Connection: close
         assert!(l, "taper >= 120 s at 99.67% <= 250 W must latch");
         assert!(why.unwrap().contains("taper"));
 
-        // 3. Slot mode change resets latch, and sleeping at 99.33% does NOT false-trigger taper.
+        // 3. Active slot mode change resets latch, and sleeping at 99.33% does NOT false-trigger taper.
         let (l, _) = latch.step(
-            SlotBlockKey::IdleSleep,
+            SlotBlockKey::DischargeTarget(50),
             99.33,
             0.0,
             5.0,
@@ -5116,6 +5138,75 @@ Connection: close
             t0 + Duration::from_secs(400),
         );
         assert!(!l, "sleeping inverter at 0 W must NOT count as taper");
+    }
+
+    #[test]
+    fn latched_discharge_target_stays_asleep_and_zero_on_bms_soc_rebound() {
+        // Live 2026-12-17: discharge to 70% followed by an idle slot; BMS
+        // unloaded voltage recovery bumps SoC 70.0% -> 70.33%.
+        let mut c = cfg_opt();
+        c.sleep.enabled = true;
+        c.sleep.prewake_secs = 60;
+        c.reserve_percent = 4.0;
+        c.override_repeat = true;
+        c.override_slots = vec![0x00u8; 96];
+        let now_i = 1_797_511_500i64;
+        let cur_idx = local_quarter_index(now_i);
+        c.override_slots[cur_idx] = (256u16 - 70) as u8;
+
+        let mut latch = TargetLatch::default();
+        let t0 = Instant::now();
+        let block = current_slot_block(&c, now_i + 120, None);
+        assert_eq!(block, SlotBlockKey::DischargeTarget(70));
+
+        let (latched, _) = latch.step(block, 70.0, -900.0, 4.0, false, t0);
+        assert!(latched);
+        let (latched, _) = latch.step(block, 70.33, 0.0, 4.0, true, t0 + Duration::from_secs(60));
+        assert!(latched, "0.33% discharge rebound must stay latched");
+
+        let mut s_rebound = st_with(70.33);
+        s_rebound.battery.modules = 3;
+        assert!(
+            should_sleep_idle(&c, &s_rebound, now_i + 180, None, 0, latched, block),
+            "latched discharge target must stay asleep on +0.33% BMS rebound"
+        );
+        assert!(
+            should_sleep_idle(&c, &s_rebound, now_i + 870, None, 0, latched, block),
+            "latched discharge target followed by Idle must NOT pre-wake"
+        );
+
+        // Optimizer replan ChargeToFull -> IdleSleep -> ChargeToFull keeps the latch.
+        let mut opt_latch = TargetLatch::default();
+        assert!(
+            opt_latch
+                .step(SlotBlockKey::ChargeToFull, 100.0, 200.0, 4.0, false, t0)
+                .0
+        );
+        assert!(
+            !opt_latch
+                .step(
+                    SlotBlockKey::IdleSleep,
+                    100.0,
+                    0.0,
+                    4.0,
+                    true,
+                    t0 + Duration::from_secs(2)
+                )
+                .0
+        );
+        assert!(
+            opt_latch
+                .step(
+                    SlotBlockKey::ChargeToFull,
+                    99.33,
+                    0.0,
+                    4.0,
+                    true,
+                    t0 + Duration::from_secs(10)
+                )
+                .0,
+            "visiting IdleSleep during an optimizer replan must not wipe the 100% latch"
+        );
     }
 
     #[test]
