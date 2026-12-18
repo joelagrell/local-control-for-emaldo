@@ -3,9 +3,18 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.27.0`** (`e0ebe7c`), with our custom control, metering and EV changes ported on top.
 The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 
-**Status:** built and tested (`571/571` tests, `cargo fmt --check` OK, ARMv7 binary builds), **not in production and NOT deployed**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root cause not yet analysed — do not deploy before that.
+**Status:** built and tested (`575/575` tests, `cargo fmt --check` OK, ARMv7 binary builds), **not in production and NOT deployed**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root causes found and fixed 2026-12-18 (see `docs/FORK_INCIDENT_2026-12-17.md`); needs a supervised live window before it replaces `main`.
 
 ---
+
+## 2026-12-18 — Oscillation root causes fixed (not deployed)
+- **Poll-thread deadlock** (upstream `v0.27.0` bug): `read_once` re-locked `family` while the match guard was alive, freezing the poll thread after the first auto-probe → no re-probe of a silent inverter, no read cycles. Fixed + regression test.
+- **`FollowLoop`** (`policy.rs`): discharge loop waits for the effect of its last write and for the grid to settle, learns plant gain, backs off on ringing. Stable for plant gain 0.7-3× and dead time up to ~6 s (old loop: unstable from ~4-5 s / 2×). Model: `plant_bench/sim_follow_loop_v027.py`.
+- Cold-start anti-windup only in the 25 s post-ready window (it zeroed the setpoint whenever CAN battery power lagged).
+- Degraded bank (silent inverter) reported after 60 s and every 10 min; total-only confirmation counts as verified.
+- Discharge derate is a power cap in follow mode, not a gain.
+- HIL re-run: parity with old v0.27/v0.11 on all scenarios; readiness opens in 2 s (was 45 s).
+- Config note (live `config.json`, not changed): `policy.derate.cell_derate_high_mv = 3300` is high for LFP (3.2-3.3 V plateau); consider ~3150.
 
 ## 2026-12-18 — Port of graceful sleep/wake + latch fix from v0.11 (`main` `12fe589`, `e36eb71`)
 - Graceful pre-sleep unload (`0 W` via safety source, verified `0x0FD8 == 0` and `|battery| <= 300 W`, max 6 s / 3 s emergency) before the contactors open, then `bus.detach()` + `clear_verified()`.
@@ -53,6 +62,8 @@ The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 - Vanilla `v0.27.0` showed `-8.2 kW` on slot 251, `~-341 W` DC/AC export bias, `~2.6 kW` slower charging, no `0x0FD3 = 1`, and L3 overload (`2 809 s > 20.5 A`).
 
 ## Not done yet
-- **Live oscillation (2026-12-17):** analyse the archived logs (`emaldo_cloud_dump/v027_incident_20261217/`) and find why the HIL bench missed it.
+- **HIL bench gaps:** add scenarios for a silent inverter (2 of 3 on the bus), a slower/stronger plant, `mode = optimize`, derate on, and a poller-dependent readiness check; judge on stability, not only mean grid error.
+- **Supervised live test** of the fixed loop (not yet done; nothing deployed since the rollback).
+- **Unconfirmed:** why `USB3` was silent at the 07:59 wake (slow boot vs hardware), and the real plant gain/dead time in the degraded state (inferred from the model).
 - **Parity with `main`:** done as of 2026-12-18 (sleep/wake, 30 s grace, latch fix). New `main` changes must be ported here too.
 - **Check before the next deploy:** `hardlimits.json` defaults, `hardware.ev_phases = 3`, `policy.fuse_limit_a = 20.5`, backup of `lce` and `config.json`.

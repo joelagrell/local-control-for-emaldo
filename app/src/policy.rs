@@ -170,6 +170,8 @@ impl Engine {
         let mut prev_meter_w: [i32; 3] = [0, 0, 0];
         let mut spike_hold_until: u64 = 0;
         let mut ticks_since_send: u32 = u32::MAX;
+        // Paces the closed discharge loop independent of plant speed/gain.
+        let mut follow = FollowLoop::default();
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
         let mut bleed_ema: f64 = 0.0;
@@ -853,16 +855,9 @@ impl Engine {
             }
             let cs = self.act.status();
             // Closed-loop 2 s damped discharge load-following with anti-windup,
-            // CAN-lag-proof ceiling, 1 s post-write freshness, and asymmetric
-            // per-phase allocation across the 3 inverters.
-            let verified_prev = if let Some(sent_pp) = last_sent_phases {
-                cs.confirmed_per_phase == Some(sent_pp)
-            } else {
-                match last_sent {
-                    Some(sent) => cs.confirmed_w == Some(sent),
-                    None => true,
-                }
-            };
+            // CAN-lag-proof ceiling, effect-gated pacing (`FollowLoop`), and
+            // asymmetric per-phase allocation across the 3 inverters.
+            let mut follow_note: Option<(f64, i32)> = None;
             let mut active_discharge_follow = false;
             let setpoint_w = if !want_sleep
                 && !latched
@@ -877,9 +872,7 @@ impl Engine {
             {
                 active_discharge_follow = true;
                 let base_sp = cs.confirmed_w.filter(|&w| w <= 0).unwrap_or(0);
-                let raw_grid = if ticks_since_send <= 1 {
-                    st.meter.net_w
-                } else if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
+                let avg_grid = if st.meter.net_w_avg != 0.0 || st.grid.net_w == 0.0 {
                     st.meter.net_w_avg
                 } else {
                     st.grid.net_w
@@ -894,68 +887,78 @@ impl Engine {
                 } else {
                     0.0
                 };
-                let grid_signal = raw_grid - ev_exclude_w - slot_off;
-                let fast_step = grid_signal > 300.0 || grid_signal < -120.0;
-                let hold_settle = if fast_step {
-                    ticks_since_send < 1
-                } else {
-                    ticks_since_send < 2 || (!verified_prev && ticks_since_send < 3)
-                };
-                if hold_settle {
-                    if last_sent_phases.is_some() {
-                        per_phase_target = last_sent_phases;
-                    }
-                    last_sent.unwrap_or(0)
-                } else {
-                    let dis_cap = match limits {
-                        Some(l) => cfg.discharge_limit().min(l.current().max_power_w),
-                        None => cfg.discharge_limit(),
-                    };
-                    let sp_w =
-                        discharge_follow_guarded(base_sp, grid_signal, st.battery.power_w, dis_cap);
-                    if sp_w < 0 {
-                        let has_phase_avg = ticks_since_send >= 2
-                            && (st.meter.power_w_avg_ready
-                                || st.meter.power_w_avg.iter().any(|&v| v != 0.0));
-                        let mut phase_grid_w = if has_phase_avg {
-                            st.meter.power_w_avg
-                        } else {
-                            [
-                                st.meter.power_w[0] as f64,
-                                st.meter.power_w[1] as f64,
-                                st.meter.power_w[2] as f64,
-                            ]
-                        };
-                        if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
-                            let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
-                            for p in 0..3 {
-                                let ev_p = if has_ev_phases {
-                                    (st.ev.voltage_v[p] * st.ev.current_a[p]).max(0.0)
-                                } else {
-                                    st.vehicle_w / 3.0
-                                };
-                                phase_grid_w[p] -= ev_p;
-                            }
+                let offset_w = ev_exclude_w + slot_off;
+                match follow.gate(
+                    ticks_since_send,
+                    last_sent.is_some(),
+                    st.meter.net_w - offset_w,
+                    avg_grid - offset_w,
+                ) {
+                    None => {
+                        if last_sent_phases.is_some() {
+                            per_phase_target = last_sent_phases;
                         }
-                        let prev_inv_sp = if st.battery.power_w > -50.0 {
-                            [0, 0, 0]
-                        } else {
-                            cs.confirmed_per_phase.unwrap_or([0, 0, 0])
-                        };
-                        let inv_w = allocate_per_phase_discharge(
-                            sp_w,
-                            phase_grid_w,
-                            prev_inv_sp,
-                            inv_phases,
-                            crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
-                        );
-                        per_phase_target = Some(inv_w);
-                    } else {
-                        per_phase_target = Some([0, 0, 0]);
+                        last_sent.unwrap_or(0)
                     }
-                    sp_w
+                    Some(grid_signal) => {
+                        let dis_cap = match limits {
+                            Some(l) => cfg.discharge_limit().min(l.current().max_power_w),
+                            None => cfg.discharge_limit(),
+                        };
+                        let sp_w = discharge_follow_guarded(
+                            base_sp,
+                            grid_signal,
+                            st.battery.power_w,
+                            dis_cap,
+                            post_wake_grace,
+                            follow.scale(),
+                        );
+                        follow_note = Some((grid_signal, sp_w - base_sp));
+                        if sp_w < 0 {
+                            let has_phase_avg = ticks_since_send >= 2
+                                && (st.meter.power_w_avg_ready
+                                    || st.meter.power_w_avg.iter().any(|&v| v != 0.0));
+                            let mut phase_grid_w = if has_phase_avg {
+                                st.meter.power_w_avg
+                            } else {
+                                [
+                                    st.meter.power_w[0] as f64,
+                                    st.meter.power_w[1] as f64,
+                                    st.meter.power_w[2] as f64,
+                                ]
+                            };
+                            if cfg.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+                                let has_ev_phases = st.ev.current_a.iter().any(|&a| a > 0.05);
+                                for p in 0..3 {
+                                    let ev_p = if has_ev_phases {
+                                        (st.ev.voltage_v[p] * st.ev.current_a[p]).max(0.0)
+                                    } else {
+                                        st.vehicle_w / 3.0
+                                    };
+                                    phase_grid_w[p] -= ev_p;
+                                }
+                            }
+                            let prev_inv_sp = if st.battery.power_w > -50.0 {
+                                [0, 0, 0]
+                            } else {
+                                cs.confirmed_per_phase.unwrap_or([0, 0, 0])
+                            };
+                            let inv_w = allocate_per_phase_discharge(
+                                sp_w,
+                                phase_grid_w,
+                                prev_inv_sp,
+                                inv_phases,
+                                crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
+                            );
+                            per_phase_target = Some(inv_w);
+                        } else {
+                            per_phase_target = Some([0, 0, 0]);
+                        }
+                        sp_w
+                    }
                 }
             } else {
+                follow.reset();
                 setpoint_w
             };
             // Clamp policy output to 0 W whenever the inverters are not yet
@@ -1037,17 +1040,35 @@ impl Engine {
             } else {
                 (st.battery.temp_min_c, st.battery.temp_max_c)
             };
-            let verdict = crate::derate::apply(
-                &cfg.derate,
-                reg,
-                st.battery.soc_percent,
-                t_min_c,
-                t_max_c,
-                st.battery.cell_min_mv,
-                st.battery.charge_blocked,
-                &crate::derate::DerateSource::Policy,
-            );
-            let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
+            let derate_args = |watts: i32| {
+                crate::derate::apply(
+                    &cfg.derate,
+                    watts,
+                    st.battery.soc_percent,
+                    t_min_c,
+                    t_max_c,
+                    st.battery.cell_min_mv,
+                    st.battery.charge_blocked,
+                    &crate::derate::DerateSource::Policy,
+                )
+            };
+            let verdict = if active_discharge_follow && reg < 0 {
+                // A closed house-following loop treats the discharge derate as
+                // a power CAP, not a gain: scaling its output by e.g. 0.8 would
+                // leave a standing grid import of (1 - f) / f of the load.
+                let mut full = crate::derate::apply_current_caps(
+                    &cfg.derate,
+                    derate_args(-cfg.discharge_limit()),
+                    &st,
+                    now,
+                );
+                let cap_w = full.watts.unsigned_abs() as i32;
+                full.watts = reg.max(-cap_w);
+                full.clamped = full.watts != reg;
+                full
+            } else {
+                crate::derate::apply_current_caps(&cfg.derate, derate_args(reg), &st, now)
+            };
             let applied = verdict.watts;
             if verdict.clamped {
                 if let Some(ref mut inv_w) = per_phase_target {
@@ -1090,7 +1111,10 @@ impl Engine {
             let reg = applied;
             self.act.poke();
             let verified = if let Some(sent_pp) = last_sent_phases {
+                // A bank that is not fully on the bus (silent inverter) is
+                // written as one uniform total and only confirms the total.
                 cs.confirmed_per_phase == Some(sent_pp)
+                    || (cs.confirmed_per_phase.is_none() && cs.confirmed_w == last_sent)
             } else {
                 match last_sent {
                     Some(sent) => cs.confirmed_w == Some(sent),
@@ -1138,6 +1162,9 @@ impl Engine {
                         }
                     };
                     if changed || ticks_since_send >= keepalive_ticks || retry {
+                        if let Some((g, d)) = follow_note {
+                            follow.on_write(g, d);
+                        }
                         last_sent = Some(reg);
                         last_sent_phases = Some(inv_w);
                         ticks_since_send = 0;
@@ -1546,8 +1573,10 @@ fn balance_charge_per_phase(
 
 /// Closed-loop adaptive damped discharge controller driven directly by the fast
 /// 1 s B-sensor `grid_w` (+ = importing, - = exporting) and confirmed setpoint
-/// `prev_sp` (<= 0 while discharging).
-fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
+/// `prev_sp` (<= 0 while discharging). `scale` (<= 1) divides the loop gain
+/// when `FollowLoop` has measured a plant that responds more strongly than
+/// expected or has started to ring.
+fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32, scale: f64) -> i32 {
     let limit = limit_w.max(0);
     if limit == 0 {
         return 0;
@@ -1568,19 +1597,30 @@ fn discharge_follow_target(prev_sp: i32, grid_w: f64, limit_w: i32) -> i32 {
         } else {
             0.75
         };
-        let delta = (grid_w * alpha).round() as i32;
+        let delta = (grid_w * alpha * scale).round() as i32;
         (prev_sp - delta).clamp(-limit, 0)
     }
 }
 
 /// Anti-windup wrapper around `discharge_follow_target`:
-/// 1. Holds cold-start 88% setpoint during post-sleep inverter grid-sync warm-up
-///    (`prev_sp < -150 && battery_w > -50.0`) so `0x0FD8` never winds up to -10 kW.
+/// 1. While `cold_start` (first seconds after the inverters became ready),
+///    holds the cold-start 88 % setpoint during the inverters' grid-sync
+///    warm-up (`prev_sp < -150 && battery_w > -50.0`) so `0x0FD8` never winds
+///    up to -10 kW. Outside that window the rule is off: a lagging CAN
+///    `battery_w` must not make a healthy loop forget its setpoint (that
+///    produced the 0 W steps of the 2026-12-17 oscillation).
 /// 2. Caps magnitude at `max(grid_w + |battery_w| + 300 W, |effective_prev|)` so
 ///    slow CAN `battery_w` (~5 s lag) never chops a freshly confirmed step while
 ///    still preventing runaway windup.
-fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: i32) -> i32 {
-    let effective_prev = if prev_sp < -150 && battery_w > -50.0 {
+fn discharge_follow_guarded(
+    prev_sp: i32,
+    grid_w: f64,
+    battery_w: f64,
+    limit_w: i32,
+    cold_start: bool,
+    scale: f64,
+) -> i32 {
+    let effective_prev = if cold_start && prev_sp < -150 && battery_w > -50.0 {
         0
     } else {
         prev_sp
@@ -1588,7 +1628,150 @@ fn discharge_follow_guarded(prev_sp: i32, grid_w: f64, battery_w: f64, limit_w: 
     let raw_cap = ((grid_w + (-battery_w).max(0.0)).max(0.0) + 300.0).round() as i32;
     let demand_cap = raw_cap.max((-effective_prev).max(0));
     let eff_limit = limit_w.max(0).min(demand_cap);
-    discharge_follow_target(effective_prev, grid_w, eff_limit)
+    discharge_follow_target(effective_prev, grid_w, eff_limit, scale)
+}
+
+/// Effect-gated, gain-adaptive pacing of the closed discharge loop.
+///
+/// The plain loop (`discharge_follow_guarded` every 1-2 ticks) is only stable
+/// while the plant answers within ~1 tick with a gain near 1. Live on
+/// 2026-12-17 (two of three inverters on the bus) the answer was slower and
+/// stronger, and the loop rang between 0 and -1800 W every 8 s while burning
+/// the whole write budget. This gate makes stability independent of the
+/// plant: after a write it waits until the grid has actually moved by a
+/// quarter of the expected change (dead time over) and settled, learns the
+/// observed/expected ratio as plant gain (`k_hat`, divides the loop gain) and
+/// backs the gain off further when it sees the write deltas alternate
+/// (`osc`). `plant_bench/sim_follow_loop_v027.py` is the Python twin.
+#[derive(Debug, Clone)]
+struct FollowLoop {
+    k_hat: f64,
+    osc: f64,
+    min_ticks: u32,
+    deltas: [i32; 3],
+    n_deltas: usize,
+    quiet: u32,
+    prev_g: Option<f64>,
+    g_at_write: Option<f64>,
+    cmd_delta: i32,
+}
+
+impl Default for FollowLoop {
+    fn default() -> Self {
+        FollowLoop {
+            k_hat: 1.0,
+            osc: 1.0,
+            min_ticks: 2,
+            deltas: [0; 3],
+            n_deltas: 0,
+            quiet: 0,
+            prev_g: None,
+            g_at_write: None,
+            cmd_delta: 0,
+        }
+    }
+}
+
+impl FollowLoop {
+    const MAX_TICKS: u32 = 8;
+    const SETTLE_W: f64 = 90.0;
+    const WAIT_DELTA_W: i32 = 150;
+
+    /// Drop the per-write state (the loop is not in charge this tick); the
+    /// learned plant gain is kept.
+    fn reset(&mut self) {
+        self.prev_g = None;
+        self.g_at_write = None;
+        self.cmd_delta = 0;
+        self.n_deltas = 0;
+        self.quiet = 0;
+    }
+
+    /// Loop gain divisor for `discharge_follow_guarded`.
+    fn scale(&self) -> f64 {
+        self.osc / self.k_hat.max(1.0)
+    }
+
+    /// `Some(grid_w)` when the loop may act this tick, `None` to hold.
+    /// `ticks` = ticks since the last write, `written` = a write was made
+    /// since the loop last started from scratch.
+    fn gate(&mut self, ticks: u32, written: bool, net_w: f64, net_avg: f64) -> Option<f64> {
+        // The 3 s average lags a load step: trust the instant sample then.
+        let g = if ticks <= 1 || (net_w - net_avg).abs() > 300.0 {
+            net_w
+        } else {
+            net_avg
+        };
+        if !written {
+            self.reset();
+            self.prev_g = Some(g);
+            return Some(g);
+        }
+        let waiting = self.g_at_write.is_some() && self.cmd_delta.abs() >= Self::WAIT_DELTA_W;
+        let settle_w = if waiting {
+            Self::SETTLE_W.max(0.15 * f64::from(self.cmd_delta.abs()))
+        } else {
+            Self::SETTLE_W
+        };
+        let settled = self.prev_g.is_some_and(|p| (g - p).abs() <= settle_w);
+        self.prev_g = Some(g);
+        if ticks < self.min_ticks {
+            return None;
+        }
+        if ticks < Self::MAX_TICKS {
+            if waiting {
+                let moved = g - self.g_at_write.unwrap_or(g);
+                // Same sign as the command = the effect has arrived.
+                if moved * f64::from(self.cmd_delta) <= 0.0
+                    || moved.abs() < 0.25 * f64::from(self.cmd_delta.abs())
+                {
+                    return None;
+                }
+            }
+            if !settled {
+                return None;
+            }
+        }
+        if waiting && ticks <= 12 {
+            // The effect showed after `ticks` ticks: the next write may come
+            // that early next time.
+            self.min_ticks = if ticks <= 2 { 1 } else { 2 };
+            let k_obs =
+                ((g - self.g_at_write.unwrap_or(g)) / f64::from(self.cmd_delta)).clamp(0.4, 4.0);
+            self.k_hat = 0.5 * self.k_hat + 0.5 * k_obs;
+        }
+        self.g_at_write = None;
+        if g.abs() < 60.0 {
+            self.quiet += 1;
+            if self.quiet >= 3 {
+                self.osc = (self.osc + 0.1).min(1.0);
+                self.quiet = 0;
+            }
+        } else {
+            self.quiet = 0;
+        }
+        Some(g)
+    }
+
+    /// Record a write of `delta` W made on grid reading `g`.
+    fn on_write(&mut self, g: f64, delta: i32) {
+        if self.n_deltas == 3 {
+            self.deltas.rotate_left(1);
+            self.deltas[2] = delta;
+        } else {
+            self.deltas[self.n_deltas] = delta;
+            self.n_deltas += 1;
+        }
+        if self.n_deltas == 3
+            && self.deltas.iter().all(|d| d.abs() > 80)
+            && self.deltas[0].signum() != self.deltas[1].signum()
+            && self.deltas[1].signum() != self.deltas[2].signum()
+        {
+            self.osc = (self.osc * 0.6).max(0.3);
+        }
+        self.g_at_write = Some(g);
+        self.cmd_delta = delta;
+    }
 }
 
 /// Distribute a 3-phase net discharge budget `total_sp_w` (`<= 0`) asymmetrically
@@ -4960,19 +5143,205 @@ Connection: close
 
     #[test]
     fn discharge_follow_anti_windup_and_can_lag_cap() {
-        // Post-sleep warm-up: prev_sp=-1500, battery_w=0 -> holds cold-start 88%
+        // Post-wake warm-up: prev_sp=-1500, battery_w=0 -> holds cold-start 88%
         // instead of winding up toward -10 kW.
-        let sp = discharge_follow_guarded(-1500, 1600.0, 0.0, 10_800);
+        let sp = discharge_follow_guarded(-1500, 1600.0, 0.0, 10_800, true, 1.0);
         assert_eq!(sp, -1408, "expected 88% cold-start hold, got {sp}");
+
+        // Outside the warm-up window a lagging CAN battery_w (0 W) must NOT make
+        // the loop forget its setpoint (that gave the 0 W steps of the
+        // 2026-12-17 oscillation).
+        let sp = discharge_follow_guarded(-1500, 50.0, 0.0, 10_800, false, 1.0);
+        assert!(sp <= -1500, "must keep the setpoint, got {sp}");
 
         // CAN-lag-proof ceiling: fresh step to -2000 while CAN still reports -800 W
         // and grid already settled to +50 W must NOT chop setpoint back to -1150 W.
-        let sp2 = discharge_follow_guarded(-2000, 50.0, -800.0, 10_800);
+        let sp2 = discharge_follow_guarded(-2000, 50.0, -800.0, 10_800, false, 1.0);
         assert!(sp2 <= -2000, "must not chop confirmed setpoint: {sp2}");
 
         // Steady-state inner deadband ±7 W holds steady; +15 W trims gently.
-        assert_eq!(discharge_follow_target(-1500, 5.0, 10_800), -1500);
-        assert_eq!(discharge_follow_target(-1500, 15.0, 10_800), -1511);
+        assert_eq!(discharge_follow_target(-1500, 5.0, 10_800, 1.0), -1500);
+        assert_eq!(discharge_follow_target(-1500, 15.0, 10_800, 1.0), -1511);
+        // A reduced loop gain (measured strong plant) takes proportionally smaller steps.
+        assert_eq!(discharge_follow_target(-1500, 500.0, 10_800, 0.5), -1725);
+    }
+
+    /// Tiny plant for the closed discharge loop: a setpoint takes effect after
+    /// `delay_s` and with gain `k`, the house draws `load_w`, the meter shows
+    /// `load + battery` (discharge is negative).
+    struct FollowPlant {
+        load_w: f64,
+        k: f64,
+        queue: std::collections::VecDeque<(usize, f64)>,
+        applied: f64,
+        p: f64,
+        hist: Vec<f64>,
+    }
+
+    impl FollowPlant {
+        fn new(k: f64, load_w: f64) -> Self {
+            FollowPlant {
+                load_w,
+                k,
+                queue: Default::default(),
+                applied: 0.0,
+                p: 0.0,
+                hist: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, t: usize) -> f64 {
+            while self.queue.front().is_some_and(|(at, _)| *at <= t) {
+                self.applied = self.queue.pop_front().unwrap().1;
+            }
+            self.p += (self.applied * self.k - self.p) * (1.0 - (-1.0f64).exp());
+            self.hist.push(self.p);
+            self.load_w + self.p
+        }
+
+        fn battery_w(&self) -> f64 {
+            let n = self.hist.len();
+            let lag = 4;
+            let a = n.saturating_sub(lag + 3);
+            let b = n.saturating_sub(lag).max(a + 1).min(n);
+            let s = &self.hist[a..b];
+            if s.is_empty() {
+                0.0
+            } else {
+                s.iter().sum::<f64>() / s.len() as f64
+            }
+        }
+    }
+
+    /// Runs the paced loop against a plant for `secs`, returns (mean |grid|
+    /// over the last 100 s, writes made).
+    fn run_follow_loop(k: f64, delay_s: usize, secs: usize, paced: bool) -> (f64, usize) {
+        let mut plant = FollowPlant::new(k, 1100.0);
+        let mut fl = FollowLoop::default();
+        let mut grid_hist: Vec<f64> = Vec::new();
+        let (mut confirmed, mut ticks, mut written) = (0i32, 99u32, false);
+        let mut last_sent: Option<i32> = None;
+        let (mut writes, mut tail) = (0usize, Vec::new());
+        for t in 0..secs {
+            let g = plant.step(t);
+            grid_hist.push(g);
+            if t >= secs - 100 {
+                tail.push(g.abs());
+            }
+            if t % 2 != 0 || t < 6 {
+                continue;
+            }
+            ticks = ticks.saturating_add(1);
+            let n = grid_hist.len();
+            let avg = grid_hist[n.saturating_sub(3)..].iter().sum::<f64>()
+                / grid_hist[n.saturating_sub(3)..].len() as f64;
+            let gate = if paced {
+                fl.gate(ticks, written, g, avg)
+            } else {
+                // The pre-fix pacing: 1 tick after a write on a fast step, else 2-3.
+                let raw = if ticks <= 1 { g } else { avg };
+                let fast = raw > 300.0 || raw < -120.0;
+                let hold = if fast {
+                    ticks < 1
+                } else {
+                    ticks < 2 || (ticks < 3 && Some(confirmed) != last_sent)
+                };
+                (!hold).then_some(raw)
+            };
+            let Some(grid_signal) = gate else { continue };
+            let (cold, scale) = if paced {
+                (false, fl.scale())
+            } else {
+                (true, 1.0)
+            };
+            let sp = discharge_follow_guarded(
+                confirmed,
+                grid_signal,
+                plant.battery_w(),
+                10_800,
+                cold,
+                scale,
+            );
+            let db = if ticks >= 8 { 8 } else { 20 };
+            if last_sent.is_some_and(|l| (sp - l).abs() < db) && ticks < 150 {
+                continue;
+            }
+            if paced {
+                fl.on_write(grid_signal, sp - confirmed);
+            }
+            confirmed = sp;
+            last_sent = Some(sp);
+            written = true;
+            ticks = 0;
+            writes += 1;
+            plant.queue.push_back((t + delay_s, f64::from(sp)));
+        }
+        (tail.iter().sum::<f64>() / tail.len() as f64, writes)
+    }
+
+    #[test]
+    fn follow_loop_is_stable_when_the_plant_is_stronger_and_slower_than_assumed() {
+        // 2026-12-17 live: two of three inverters on the bus, every write
+        // answered ~2-3x as strong and a few seconds late. The old pacing
+        // rang between 0 and -1800 W every 8 s; the paced loop must converge.
+        let (old_err, old_writes) = run_follow_loop(2.0, 4, 300, false);
+        assert!(
+            old_err > 500.0,
+            "model must reproduce the oscillation: {old_err}"
+        );
+        assert!(old_writes > 60, "and the write storm: {old_writes}");
+
+        for (k, delay) in [(1.0, 0), (1.0, 4), (2.0, 3), (2.0, 4), (3.0, 6)] {
+            let (err, writes) = run_follow_loop(k, delay, 300, true);
+            assert!(
+                err < 60.0,
+                "k={k} delay={delay}s: mean |grid| {err:.0} W should be small"
+            );
+            assert!(writes < 40, "k={k} delay={delay}s: {writes} writes");
+        }
+    }
+
+    #[test]
+    fn follow_loop_learns_plant_gain_and_recovers_loop_gain() {
+        let mut fl = FollowLoop::default();
+        // A write of -1000 W that moved the grid by only -400 W (k = 0.4):
+        // effect is seen, gain is learned and clamped, never raising the loop gain.
+        fl.on_write(1000.0, -1000);
+        fl.gate(1, true, 600.0, 600.0);
+        assert!(fl.gate(2, true, 600.0, 600.0).is_some());
+        assert!(fl.scale() <= 1.0);
+        // Alternating large steps back the gain off ...
+        let mut fl = FollowLoop::default();
+        for d in [-900, 800, -850] {
+            fl.on_write(0.0, d);
+        }
+        assert!(
+            fl.scale() < 0.7,
+            "ringing must lower the gain: {}",
+            fl.scale()
+        );
+        // ... and a quiet grid brings it back.
+        fl.on_write(0.0, 0);
+        for _ in 0..12 {
+            fl.gate(8, true, 10.0, 10.0);
+        }
+        assert!(fl.scale() > 0.9, "quiet loop restores gain: {}", fl.scale());
+    }
+
+    #[test]
+    fn follow_loop_waits_for_the_effect_before_the_next_write() {
+        let mut fl = FollowLoop::default();
+        // First action is immediate (nothing written yet).
+        assert_eq!(fl.gate(99, false, 1500.0, 1500.0), Some(1500.0));
+        fl.on_write(1500.0, -1500);
+        // Dead time: the grid has not moved yet, so the loop holds ...
+        assert_eq!(fl.gate(2, true, 1500.0, 1500.0), None);
+        assert_eq!(fl.gate(3, true, 1480.0, 1490.0), None);
+        // ... until the effect shows and settles, or the wait times out.
+        assert!(fl.gate(4, true, 200.0, 250.0).is_none(), "still moving");
+        assert!(fl.gate(5, true, 100.0, 120.0).is_some());
+        fl.on_write(100.0, -90);
+        assert!(fl.gate(FollowLoop::MAX_TICKS, true, 100.0, 100.0).is_some());
     }
 
     #[test]

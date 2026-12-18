@@ -58,6 +58,10 @@ pub struct Poller {
 
 /// How often a port that was silent at connect time is probed again.
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// A bank missing an inverter is reported after this long, then every
+/// `DEGRADED_NOTE_EVERY`.
+const DEGRADED_NOTE_AFTER: Duration = Duration::from_secs(60);
+const DEGRADED_NOTE_EVERY: Duration = Duration::from_secs(600);
 
 impl Poller {
     pub fn new(
@@ -831,9 +835,43 @@ impl Poller {
     ) -> Result<(), String> {
         let interval_secs = self.cfg.get().hardware.poll_interval_secs.max(1);
         let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
+        // A bank with a silent inverter keeps working (the total is split over
+        // the answering ones) but loses per-phase control and its power
+        // headroom; say so instead of running degraded unnoticed for hours.
+        let mut degraded_since: Option<std::time::Instant> = None;
+        let mut last_degraded_note: Option<std::time::Instant> = None;
         loop {
             if self.sleep.sleeping() || self.sleep.is_draining() {
                 return Ok(());
+            }
+            if silent.is_empty() {
+                if degraded_since.take().is_some() {
+                    last_degraded_note = None;
+                    self.telem.add_event(
+                        "info",
+                        "hermes",
+                        format!("inverter bank complete again ({} port(s))", self.bus.len()),
+                    );
+                }
+            } else {
+                let since = *degraded_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= DEGRADED_NOTE_AFTER
+                    && last_degraded_note.is_none_or(|t| t.elapsed() >= DEGRADED_NOTE_EVERY)
+                {
+                    last_degraded_note = Some(std::time::Instant::now());
+                    self.telem.add_event(
+                        "warn",
+                        "hermes",
+                        format!(
+                            "inverter bank degraded for {} s: {} of {} port(s) answer Modbus, silent: {} \
+                             (setpoints are split over the answering inverters only)",
+                            since.elapsed().as_secs(),
+                            self.bus.len(),
+                            self.bus.len() + silent.len(),
+                            silent.join(", ")
+                        ),
+                    );
+                }
             }
             if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
                 next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
@@ -919,7 +957,13 @@ impl Poller {
         // process lifetime — the inverter dialect cannot change while the
         // box runs. A silent bus afterwards errors the cycle like any
         // other read failure; a restart probes again.
-        let fam = match *self.family.lock().unwrap() {
+        // The guard must be released before the probe stores the result: a
+        // `match *self.family.lock().unwrap()` keeps it alive for the whole
+        // match and the `lock()` in the `None` arm then waits for itself, which
+        // froze the poll thread (no re-probe of a silent inverter, no read
+        // cycles) after the first successful auto-probe.
+        let cached = *self.family.lock().unwrap();
+        let fam = match cached {
             Some(f) => f,
             None => match self.probe_family() {
                 Some(f) => {
@@ -1359,5 +1403,52 @@ mod tests {
         // Nobody answers on the master side: the port is closed again and
         // stays in the silent list for the next 30 s re-probe round.
         assert!(poller.probe_port(&slave_path, &cfg.get()).is_err());
+    }
+
+    #[test]
+    fn a_successful_family_auto_probe_does_not_freeze_the_poll_thread() {
+        // Regression (2026-12-17 live): `read_once` held the `family` guard
+        // across the whole match, so the store after a successful probe
+        // locked it a second time and the poll thread never came back —
+        // no re-probe of a silent inverter and no read cycles afterwards.
+        let (cfg, poller) = probe_poller("family");
+        assert_eq!(cfg.get().hardware.inverter_family, "auto");
+        let (master, slave_path) = crate::ptytest::open_pty();
+        let slave_id = cfg.get().hardware.inverter_slave_id;
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut m = master;
+            let mut req = [0u8; 8];
+            m.read_exact(&mut req).expect("family probe request");
+            assert_eq!(u16::from_be_bytes([req[2], req[3]]), regs::HS_BLOCK_ADDR);
+            let mut resp = vec![slave_id, crate::modbus::FC_READ_HOLDING, 4, 0, 0, 0, 0];
+            resp.extend_from_slice(&crate::modbus::crc16(&resp));
+            m.write_all(&resp).expect("family probe answer");
+            // Later requests stay unanswered: read_once may then fail, but it
+            // has to return.
+            std::thread::sleep(Duration::from_secs(8));
+            m
+        });
+        poller
+            .bus
+            .attach(SerialPort::open(&slave_path, 9600).expect("open pty"));
+        // A plain thread (not a scope): if the lock regresses, the assert
+        // below fails and the stuck thread is left behind instead of hanging
+        // the whole test run.
+        let poller = Arc::new(poller);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let poller = poller.clone();
+            std::thread::spawn(move || {
+                let _ = poller.read_once();
+                let _ = tx.send(());
+            });
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_secs(7)).is_ok(),
+            "read_once never returned after the family auto-probe"
+        );
+        assert_eq!(*poller.family.lock().unwrap(), Some("hisolar"));
+        drop(server.join().unwrap());
     }
 }
