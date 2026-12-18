@@ -4,9 +4,14 @@ Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswil
 Target hardware: Emaldo Power Core 2.0 (`PC1-BAK15-HS10`), 3 × inverter, 20 A main fuse.
 The v0.27 port lives on branch `feat/upstream-0.27-port` — see `CHANGELOG_v0.27.md` there.
 
-**Status:** live on the battery (`lce-driver.service`) · `317/317` tests · latest code commit `e36eb71`.
+**Status:** live on the battery (`lce-driver.service`) · `317/317` tests · latest code commit `275e8af` (static ARMv7 build from `build_lce.py`).
 
 ---
+
+## 2026-12-18 — Web UI lost-update fix (missed night charge)
+- Root cause of the missed night charge: the schedule saved at ~22:30 CET was overwritten at 02:47 CET by a Settings save from a page opened earlier. Settings / EV quick-apply / EV schedule / "don't discharge into the car" PUT the whole page-open config, reverting `override_slots`, `override_high` and `ev.mode`. The engine itself woke correctly on a charge slot (verified by simulating the policy chain against the real config).
+- `putConfig()` in `web/app.js` now diffs against the loaded config and sends only changed leaves as dotted-key patches (server merges into the live config). Plan apply diffs against its freshly fetched base.
+- Observed, not fixed: HA sends `ev_switch start`, which the driver doesn't know (`unknown command "ev_switch"`).
 
 ## 2026-12-17 — Graceful sleep/wake, latch fix
 - Graceful sleep: `0 W` unload (verified `0x0FD8 == 0`, `|battery| <= 300 W`) before the contactors open, then bus detach.
