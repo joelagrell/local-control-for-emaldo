@@ -1136,6 +1136,31 @@ async function loadConfig() {
   fillSettingsFields(CFG);
 }
 
+/// Save only what this page changed. A whole-document PUT from a page that
+/// has been open for hours silently reverts everything edited elsewhere in
+/// the meantime (schedule, EV mode, markers). Instead the changed leaves are
+/// sent as dotted-key patches, which the server merges into its live config.
+/// `base` is the document `c` was derived from (defaults to the page's CFG).
+function diffLeaves(base, cur, path, out) {
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (isObj(cur)) {
+    for (const k of Object.keys(cur)) {
+      diffLeaves(isObj(base) ? base[k] : undefined, cur[k], path ? path + "." + k : k, out);
+    }
+  } else if (cur !== undefined && JSON.stringify(base) !== JSON.stringify(cur)) {
+    out[path] = cur;
+  }
+}
+
+async function putConfig(c, base) {
+  const patch = {};
+  diffLeaves(base || CFG || {}, c, "", patch);
+  const keys = Object.keys(patch);
+  if (!keys.length) return call("/api/v1/config");
+  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", { config: c });
+  return call("/api/v1/config", patch);
+}
+
 /// Fill the Settings form from a config document (the page's CFG). Called on
 /// load and after an Apply, so a later Settings save starts from what was
 /// actually applied instead of the copy from page open.
@@ -1343,7 +1368,7 @@ async function saveSettings() {
       thermal_window_secs: Math.max(10, Math.round(n("cfg_ev_thermal_win", 120))),
     });
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); }
@@ -1535,7 +1560,7 @@ async function applyPolicy() {
   if (mode === "optimize") c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { planner });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
   if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
   planAppying = false;
@@ -1719,7 +1744,7 @@ function wireEvUi() {
           ev_no_discharge: $("ev_quick_no_discharge").checked,
         });
       }
-      const r = await call("/api/v1/config", { config: c });
+      const r = await putConfig(c);
       const j = r.j || {};
       msg("ev_quick_msg", r.ok ? ("saved: " + mode + " @ " + maxA + " A") : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
       if (r.ok) { CFG = j; fillSettingsFields(j); }
@@ -1732,7 +1757,7 @@ function wireEvUi() {
       const checked = $("ev_quick_no_discharge").checked;
       c.policy = c.policy || {};
       c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { ev_no_discharge: checked });
-      const r = await call("/api/v1/config", { config: c });
+      const r = await putConfig(c);
       const j = r.j || {};
       msg("ev_quick_msg", r.ok ? (checked ? "won't discharge into car" : "may discharge into car") : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
       if (r.ok) { CFG = j; fillSettingsFields(j); }
@@ -1766,7 +1791,7 @@ function wireEvUi() {
         repeat_daily: repeat,
         schedule_until: repeat ? 0 : (Math.floor(Date.now() / 1000) + 86400),
       });
-      const r = await call("/api/v1/config", { config: c });
+      const r = await putConfig(c);
       const j = r.j || {};
       msg("ev-sched-msg", r.ok ? "EV schedule saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
       if (r.ok) { CFG = j; }
