@@ -1,0 +1,47 @@
+# Changelog — v0.27 fork (`feat/upstream-0.27-port`)
+
+Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.27.0`** (`e0ebe7c`), with our custom control, metering and EV changes ported on top.
+The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
+
+**Status:** built and tested (`567/567` tests), **not in production**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root cause not yet analysed.
+
+---
+
+## Upstream `v0.27.0` (kept as-is)
+- Planners: `Simple`, `Patient`, improved `DP` / `Quick`, outdoor-temperature forecast (`outtemp.rs`).
+- Protection: `derate.rs`, `hardlimits.rs` (`hardlimits.json`), `reserve.rs`, `boost.rs`, `slotnet.rs`, `savings.rs`.
+- Dual-family support (Power Core + BST), external PV (`extpv.rs`), IoT button, OTLP logging, new SPA Web UI, multi-user, change-only MQTT.
+
+## 2026-12-17 — Fas 5.9 + Day Schedule fix (`4a25e8d`, `297578b`)
+- `25 s` post-wake `bat_scale` ramp-grace.
+- `6 s` quiet post-wake Modbus window; EV poll muted on `sleep:` transitions.
+- Automatic `100 %` top-balance window when `pack_soc_spread >= 8 %`.
+- Day Schedule `slot_label` prefix match and custom slot preservation.
+
+## 2026-12-16/17 — Fas 5.8 (`956fff5`)
+- `TargetLatch` per slot block (`2.5 %`) + `99.67 %` taper end.
+- Global `300 s` sleep cooldown with emergency bypass.
+- `slot 101` ("Cover the house") uses the closed `discharge_follow_guarded` loop.
+- `derate.rs` temperature fallback (`temp_min_c -> temp_c` / `NaN`) before CAN reports.
+- EV: 96-slot `ev_schedule_slots`, modes `off` / `now` / `schedule` / `solar`, no more `0x0FD3` spam in `Phase::Waking`, MCU `0x1004` no longer overwrites `running`.
+- `hardlimits.rs` allows `min_soc_percent` down to `2.0 %`.
+- Cross-build with `zig 0.13.0` against GLIBC 2.31 (device is Debian 11); live `hardlimits.json` and `derate.proactive_current_limit = false`.
+
+## 2026-12-14 — Port of fork features onto v0.27.0 (`fdd4045`)
+- **Metering** (`meter.rs`, `timectl.rs`): `1 s` B-sensor, 30 s eMMC throttle, 3-phase vector-sum net metering, DST-safe midnight, `180 W` step reset, per-phase `power_w_avg`, `TodayEnergy`.
+- **Bus** (`bus.rs`, `poll.rs`): parallel 3-thread Modbus, `0x0FAF` auto-skip, quiet RTU settle, single `/dev/mcu1` owner, sleep silence, auto `0x0FD3 = 1`.
+- **Control** (`control.rs`): write coalescing, `confirmed_per_phase`, `apply_per_phase`, `verified` cache cleared on errors.
+- **Policy** (`policy.rs`, `sleep.rs`): `2 s` closed discharge loop (`discharge_follow_guarded`), per-phase discharge and charge balancing, `1.20×` fuse-spike guard + 6 s hold, extended smart sleep, sysfs startup sync.
+- **EV** (`ev.rs`, `ev_ctrl.rs`): per-phase fuse headroom, verified `max_current` before start, sleep silence.
+- **Telemetry/config** (`telemetry.rs`, `can.rs`, `config.rs`, `discovery.rs`): `SignalFilter` wiring + `dirty_signals`, pure house load, `MAX_BATTERY_POWER_W = 10 800`, `phase_map` compatibility, dynamic currency in HA.
+
+---
+
+## Tested
+- 3-way plant/HIL diff (`plant_bench/`): near-parity with `main` on discharge (`±7..9 W`), asymmetric charge and the `1.20×` spike.
+- Vanilla `v0.27.0` showed `-8.2 kW` on slot 251, `~-341 W` DC/AC export bias, `~2.6 kW` slower charging, no `0x0FD3 = 1`, and L3 overload (`2 809 s > 20.5 A`).
+
+## Not done yet
+- **Live oscillation (2026-12-17):** analyse the archived logs (`emaldo_cloud_dump/v027_incident_20261217/`) and find why the HIL bench missed it.
+- **Missing vs `main`:** graceful sleep/wake state machine, `30 s` anti-pendling grace (here still `300 s`) and the latch fix for BMS SoC rebound (`12fe589`, `e36eb71`).
+- **Check before the next deploy:** `hardlimits.json` defaults, `hardware.ev_phases = 3`, `policy.fuse_limit_a = 20.5`, backup of `lce` and `config.json`.
