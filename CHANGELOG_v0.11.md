@@ -11,7 +11,9 @@ The v0.27 port lives on branch `feat/upstream-0.27-port` — see `CHANGELOG_v0.2
 ## 2026-12-18 — Web UI lost-update fix (missed night charge)
 - Root cause of the missed night charge: the schedule saved at ~22:30 CET was overwritten at 02:47 CET by a Settings save from a page opened earlier. Settings / EV quick-apply / EV schedule / "don't discharge into the car" PUT the whole page-open config, reverting `override_slots`, `override_high` and `ev.mode`. The engine itself woke correctly on a charge slot (verified by simulating the policy chain against the real config).
 - `putConfig()` in `web/app.js` now diffs against the loaded config and sends only changed leaves as dotted-key patches (server merges into the live config). Plan apply diffs against its freshly fetched base.
-- Observed, not fixed: HA sends `ev_switch start`, which the driver doesn't know (`unknown command "ev_switch"`).
+- Observed: HA sent `ev_switch start`, which the driver doesn't know (`unknown command "ev_switch"`). Cause: stale v0.27 MQTT entities (`switch.*_ev_charging`) still retained on the broker. Resolved by the cleanup below.
+- Live charge test (16:07–16:11 CET, slot temporarily set to "charge to 100 %" via `set_override`, then the schedule restored byte-identical): inverters woke, charged at ~8.6–9.7 kW with per-phase currents 17.9/16.7/18.3 A (< 20.5 A), SoC 2 → 4.7 %.
+- HA cleanup: cleared 181 retained v0.27 discovery topics (kept the 41 the v0.11 driver publishes). HA registry went 222 → 41 `emaldo-local` entries. Backup of registry + topic list: `emaldo_cloud_dump/ha_cleanup_20261218/`.
 
 ## 2026-12-17 — Graceful sleep/wake, latch fix
 - Graceful sleep: `0 W` unload (verified `0x0FD8 == 0`, `|battery| <= 300 W`) before the contactors open, then bus detach.
