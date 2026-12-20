@@ -70,5 +70,6 @@ The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 - **HIL bench gaps:** add scenarios for a silent inverter (2 of 3 on the bus), a slower/stronger plant, `mode = optimize`, derate on, and a poller-dependent readiness check; judge on stability, not only mean grid error.
 - **Supervised live test** of the fixed loop (not yet done; nothing deployed since the rollback).
 - **Unconfirmed:** why `USB3` was silent at the 07:59 wake (slow boot vs hardware), and the real plant gain/dead time in the degraded state (inferred from the model).
-- **Parity with `main`:** done as of 2026-12-18 (sleep/wake, 30 s grace, latch fix). New `main` changes must be ported here too.
+- **Parity with `main`:** control, sleep/wake, metering, EV, web UI and PR #54 are at parity as of 2026-12-21 (audited). New `main` changes must be ported here too. Known remaining gaps (all minor, HA/config only): HA entities for per-phase grid currents L1-L3, `fuse_limit` number and per-pack temperature sensors; EV ramp window is a constant (`RAMP_RESERVE_SECS = 45`) instead of `ramp_up_secs`; EV HA commands use upstream names (`ev_switch`/`ev_set_current`/`ev_mode`), not `main`'s `set_ev_*`.
+- **Upstream is at `v0.33.1`** (2026-12-20). Function list for re-porting / upstream PRs: `docs/CUSTOM_FEATURES.md`.
 - **Check before the next deploy:** `hardlimits.json` defaults, `hardware.ev_phases = 3`, `policy.fuse_limit_a = 20.5`, backup of `lce` and `config.json`.
