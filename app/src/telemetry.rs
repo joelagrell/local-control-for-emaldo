@@ -309,6 +309,11 @@ pub struct EvState {
     /// Human-readable reason for the current EV control decision.
     pub reason: String,
     pub updated_at: u64,
+    /// Unix time until which the unmet part of `target_ampere` is reserved for the
+    /// battery balancer. Armed when the car really starts drawing (or the target
+    /// is raised while charging); never by the slot start or by start commands.
+    #[serde(skip)]
+    pub ramp_until: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

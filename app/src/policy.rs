@@ -1001,7 +1001,14 @@ fn balance_charge_per_phase(
     let mut voltages = [230.0f64; 3];
     let mut house_a = [0.0f64; 3];
     let hard_spike_a = cfg.fuse_limit_a * 1.20;
-    let ev_reserved_a = if st.ev.enabled && st.ev.target_ampere >= crate::evgun::MIN_AMPS {
+    // Only reserve while the car has really started (or just been given a higher
+    // target): a plugged-in but full car, or one not yet plugged in, draws nothing
+    // and must not shrink the battery's headroom.
+    let ev_reserved_a = if st.ev.enabled
+        && st.ev.charging
+        && now <= st.ev.ramp_until
+        && st.ev.target_ampere >= crate::evgun::MIN_AMPS
+    {
         st.ev.target_ampere as f64
     } else {
         0.0
@@ -3138,6 +3145,42 @@ Connection: close
         assert_eq!(meter_w.iter().sum::<i32>(), 8000);
         assert!(meter_w[1] <= 3600 && meter_w[2] <= 3600);
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn ev_reservation_only_while_car_is_ramping() {
+        let mut c = cfg_opt();
+        c.fuse_limit_a = 20.5;
+        c.fuse_margin_a = 1.0; // target 19.5 A/phase
+
+        let mut s = st_with(40.0);
+        s.meter.available = true;
+        s.meter.updated_at = 1_040;
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        s.meter.current_a = [2.0, 2.0, 2.0];
+        s.meter.power_w = [460, 460, 460];
+        s.ev.enabled = true;
+        s.ev.target_ampere = 16;
+
+        let run = |s: &State, now: u64| {
+            balance_charge_per_phase(&c, [0, 1, 2], s, now, 10_800, [0, 0, 0], false)
+                .1
+                .iter()
+                .sum::<i32>()
+        };
+
+        // Plugged-in but full car: gun is told to start, nothing flows -> no reservation.
+        s.ev.charging = false;
+        s.ev.ramp_until = 0;
+        assert_eq!(run(&s, 1_002), 10_800);
+
+        // Car just started: its 16 A are reserved (headroom 17.5 - 16 = 1.5 A/phase).
+        s.ev.charging = true;
+        s.ev.ramp_until = 1_045;
+        assert_eq!(run(&s, 1_002), 3 * ((1.5f64 * 230.0) as i32));
+
+        // Window expired while the car still draws less than its target: no phantom load.
+        assert_eq!(run(&s, 1_046), 10_800);
     }
 
     #[test]

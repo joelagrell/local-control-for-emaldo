@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PORT: &str = "/dev/ttyCH9344USB4";
 pub const DEFAULT_BAUD: u32 = 9600;
 pub const MIN_AMPS: u8 = 6;
+
+/// Slack added to `ramp_up_secs` while the balancer still reserves the car's
+/// not-yet-flowing current for the battery.
+pub const RAMP_RESERVE_MARGIN_SECS: u64 = 15;
 pub const MAX_AMPS: u8 = 16;
 
 const CMD_READ_STATE: &[u8] = &[0x01, 0x04, 0x00, 0x0A];
@@ -701,6 +705,9 @@ fn run_loop(
     let mut last_online = false;
     let mut known_max_ampere: u8 = 0;
     let mut last_block_stop = Instant::now() - Duration::from_secs(3600);
+    let mut prev_charging = false;
+    let mut prev_target_a: u8 = 0;
+    let mut ramp_until: u64 = 0;
     let timeout = Duration::from_millis(450);
 
     loop {
@@ -993,6 +1000,14 @@ fn run_loop(
             }
         }
 
+        if !charging {
+            ramp_until = 0;
+        } else if !prev_charging || decision.target_a > prev_target_a {
+            ramp_until = now_unix + ev_cfg.ramp_up_secs + RAMP_RESERVE_MARGIN_SECS;
+        }
+        prev_charging = charging;
+        prev_target_a = decision.target_a;
+
         let ev_state = EvState {
             enabled: true,
             online: true,
@@ -1013,6 +1028,7 @@ fn run_loop(
             mode: ev_cfg.mode.clone(),
             reason: decision.reason,
             updated_at: now_unix,
+            ramp_until,
         };
 
         telem.update(|s| {
