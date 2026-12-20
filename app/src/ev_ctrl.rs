@@ -439,7 +439,7 @@ impl Ctx {
             let ramp_until = if !status.is_ready() {
                 0
             } else if !st.ev.ready || view.target_current_a > st.ev.target_current_a {
-                now + ev::RAMP_RESERVE_SECS
+                now + hw.ev_ramp_reserve_secs.min(600)
             } else {
                 st.ev.ramp_until
             };

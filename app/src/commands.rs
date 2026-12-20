@@ -49,6 +49,7 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
     let key = match cmd {
         "set_reserve" => "percent",
         "set_charge_limit" | "set_discharge_limit" | "set_grid_limit" => "watts",
+        "set_fuse_limit" => "amps",
         "ev_set_current" => "amps",
         "ev_mode" => "mode",
         "ev_switch" => "action",
@@ -263,6 +264,14 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             }
             update_config(ctx, |c| c.policy.grid_limit_w = w as i32)?;
             Ok(format!("grid (anti-reflux) limit set to {w} W"))
+        }
+        "set_fuse_limit" => {
+            let a = args["amps"].as_f64().ok_or("missing amps")?;
+            if !(0.0..=63.0).contains(&a) {
+                return Err("amps out of range 0..63".into());
+            }
+            update_config(ctx, |c| c.policy.fuse_limit_a = a)?;
+            Ok(format!("main fuse limit set to {a} A"))
         }
         "set_override" => {
             let slots: Vec<u8> = match args["slots"].as_array() {

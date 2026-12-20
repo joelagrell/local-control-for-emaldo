@@ -1071,6 +1071,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <div class="help">Cheapest hours: be ready by this time with this much energy added to the car.</div></div>
         <div class="srow"><label for="ev_max_a">Max current cap (A, 0 = charger/fuse)</label><div class="f"><input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:80px"></div>
           <div class="help">The most the car may draw; 0 lets the charger and the main fuse decide.</div></div>
+        <div class="srow"><label for="ev_ramp_reserve">Ramp reserve (s)</label><div class="f"><input id="ev_ramp_reserve" type="number" min="0" max="600" step="5" value="45" style="width:80px"></div>
+          <div class="help">After the car starts or its target rises, the battery leaves room for the car's unmet current this long. Afterwards the measured grid current already includes the car. 0 = never reserve.</div></div>
         <div class="srow"><label for="ev_iot_button">IoT button (front panel)</label><div class="f">
           <select id="ev_iot_button">
             <option value="off">Off — ignore the button</option>

@@ -91,6 +91,7 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("policy/reserve_percent", policy.reserve_percent.into());
     p("policy/charge_limit_w", policy.charge_limit_w.into());
     p("policy/discharge_limit_w", policy.discharge_limit_w.into());
+    p("policy/fuse_limit_a", policy.fuse_limit_a.into());
     p("policy/grid_limit_w", policy.grid_limit_w.into());
     p(
         "ev/state",
@@ -199,6 +200,12 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         p("grid/export_w", st.meter.export_w.into());
         p("grid/import_today_kwh", st.meter.import_kwh.into());
         p("grid/export_today_kwh", st.meter.export_kwh.into());
+        for (i, phase) in ["l1", "l2", "l3"].iter().enumerate() {
+            p(
+                &format!("meter/current_{phase}_a"),
+                st.meter.current_a[i].into(),
+            );
+        }
         p("meter/day", st.meter.day.clone().into());
     }
     if st.solar.enabled {
@@ -223,6 +230,14 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         if let Some(raw) = inv.fan_raw {
             p(&format!("inverter/{}/fan", inv.index), (raw == 1).into());
             p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
+        }
+    }
+    for pack in &st.can.batteries {
+        if let Some(t) = pack_temp_c(pack) {
+            p(
+                &format!("pack/{}_{}/temp_c", pack.cabinet, pack.position),
+                t.into(),
+            );
         }
     }
     // MCU sysfs snapshot (raw; encoding still being validated).
@@ -437,6 +452,16 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/policy/grid_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 20000, "step": 100,
         "mode": "box", "entity_category": "config"}),
+    );
+    add(
+        "number",
+        "fuse_limit",
+        "Main fuse limit",
+        serde_json::json!({
+        "cmd_t": format!("{base}/cmd/set_fuse_limit"),
+        "stat_t": format!("{base}/policy/fuse_limit_a"),
+        "unit_of_meas": "A", "min": 0, "max": 63, "step": 0.5,
+        "mode": "box", "entity_category": "config", "icon": "mdi:fuse"}),
     );
     if st.ev.available {
         add(
@@ -657,6 +682,16 @@ pub fn publish_discovery(
             "stat_t": format!("{base}/grid/export_today_kwh"), "unit_of_meas": "kWh",
             "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-export"}),
         );
+        for (idx, phase) in [(1, "l1"), (2, "l2"), (3, "l3")] {
+            add(
+                "sensor",
+                &format!("grid_current_{phase}"),
+                &format!("Grid current L{idx}"),
+                serde_json::json!({
+                "stat_t": format!("{base}/meter/current_{phase}_a"), "unit_of_meas": "A",
+                "dev_cla": "current", "stat_cla": "measurement", "icon": "mdi:current-ac"}),
+            );
+        }
     }
     if st.solar.enabled {
         add(
@@ -714,6 +749,22 @@ pub fn publish_discovery(
             );
         }
     }
+    for pack in &st.can.batteries {
+        if pack_temp_c(pack).is_some() {
+            add(
+                "sensor",
+                &format!("battery_pack_{}_{}_temp", pack.cabinet, pack.position),
+                &format!(
+                    "Battery pack {}.{} temperature",
+                    pack.cabinet, pack.position
+                ),
+                serde_json::json!({
+                    "stat_t": format!("{base}/pack/{}_{}/temp_c", pack.cabinet, pack.position),
+                    "unit_of_meas": "°C", "dev_cla": "temperature",
+                    "stat_cla": "measurement", "icon": "mdi:thermometer"}),
+            );
+        }
+    }
     // Every other snapshot value gets a diagnostic entity. Values that a
     // hand-written entity already reads are skipped, so nothing appears twice.
     let covered: std::collections::HashSet<String> = ents
@@ -743,6 +794,13 @@ pub fn publish_discovery(
     n
 }
 
+/// Mean of a pack's min/max temperature, 0.1 °C; `None` before the pack has
+/// reported a plausible value (so no dead sensor is announced).
+fn pack_temp_c(pack: &crate::telemetry::CanBattery) -> Option<f64> {
+    (pack.temp_min_c.is_finite() && pack.temp_max_c.is_finite() && pack.temp_max_c > 0.0)
+        .then(|| ((pack.temp_min_c + pack.temp_max_c) / 2.0 * 10.0).round() / 10.0)
+}
+
 /// Home Assistant unique id for one entity. The prefix is configurable
 /// ([`crate::config::MqttConfig::unique_prefix`]) because Home Assistant keeps
 /// the unique ids of entities deleted in its UI and then ignores their discovery
@@ -753,8 +811,19 @@ pub(crate) fn uniq_id(prefix: &str, device_id: &str, object_id: &str) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{mode_label, mode_payload, optimizer_values, uniq_id, MODE_TOPIC};
+    use super::{mode_label, mode_payload, optimizer_values, pack_temp_c, uniq_id, MODE_TOPIC};
     use crate::telemetry::State;
+
+    #[test]
+    fn pack_temp_is_the_rounded_mean_and_skipped_before_first_report() {
+        let mut pack = crate::telemetry::CanBattery::default();
+        assert_eq!(pack_temp_c(&pack), None);
+        pack.temp_min_c = 20.0;
+        pack.temp_max_c = 21.3;
+        assert_eq!(pack_temp_c(&pack), Some(20.7));
+        pack.temp_max_c = f64::NAN;
+        assert_eq!(pack_temp_c(&pack), None);
+    }
 
     #[test]
     fn mode_label_distinguishes_planners() {

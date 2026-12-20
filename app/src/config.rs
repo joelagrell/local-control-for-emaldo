@@ -306,6 +306,11 @@ pub struct HardwareConfig {
     /// no extra cap (charger/fuse limit applies).
     #[serde(default)]
     pub ev_max_current_a: u32,
+    /// Seconds after the car starts (or its target rises) during which the
+    /// fuse balancer still reserves the car's unmet current for the battery.
+    /// 0 = never reserve; the measured grid current already contains the car.
+    #[serde(default = "default_ev_ramp_reserve")]
+    pub ev_ramp_reserve_secs: u64,
     /// Optional 96-slot (15-min local time) EV charging schedule used when
     /// `ev_charge_mode == "schedule"`. Empty = no scheduled EV slots.
     #[serde(default)]
@@ -1554,6 +1559,9 @@ fn default_ev_iot_button() -> String {
 fn default_ev_iot_hold() -> f64 {
     1.0
 }
+fn default_ev_ramp_reserve() -> u64 {
+    crate::ev::RAMP_RESERVE_SECS
+}
 fn default_topic_prefix() -> String {
     "emaldo/powercore".into()
 }
@@ -1867,6 +1875,7 @@ impl Default for HardwareConfig {
             ev_ready_by: String::new(),
             ev_target_kwh: 0.0,
             ev_max_current_a: 0,
+            ev_ramp_reserve_secs: default_ev_ramp_reserve(),
             ev_schedule_slots: Vec::new(),
             framebuffer: default_fb(),
             display_enabled: true,

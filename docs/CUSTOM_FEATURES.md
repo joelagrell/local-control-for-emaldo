@@ -102,7 +102,7 @@ Forces a `100 %` BMS top-balance window when `pack_soc_spread >= 8 %`.
 
 ### 4.2 EV reservation only while the car ramps — PR ✅ (bug fix)
 Bug: the fuse balancer reserved the full target current (16 A/phase) for a full/unplugged car, throttling battery charge to ~1.5 kW in overlapping EV+charge slots.
-Fix: reserve only the **unmet** part (`target − measured`) while the car is really active (gun state `0x02`) **and** inside the ramp window (`ramp_until`: v0.11 `ramp_up_secs + 15 s`, v0.27 `ev::RAMP_RESERVE_SECS = 45 s`), armed on the rising edge or on a raised target. After the window the measured grid current already contains the car.
+Fix: reserve only the **unmet** part (`target − measured`) while the car is really active (gun state `0x02`) **and** inside the ramp window (`ramp_until`: v0.11 `ramp_up_secs + 15 s`, v0.27 config `hardware.ev_ramp_reserve_secs`, default 45 s, editable in the EV settings), armed on the rising edge or on a raised target. After the window the measured grid current already contains the car.
 New serde-skipped `EvState.ramp_until`; test `ev_reservation_only_while_car_is_ramping`.
 
 ### 4.3 Joint EV + battery balancing — PR 🟡
@@ -122,7 +122,8 @@ Today card with daily kWh; hero flow with the EV node; Solar/EV info cards; dyna
 ---
 
 ## 6. Home Assistant / MQTT — PR 🟡
-- EV entities (enabled, mode, max current, status, current, relay temperature), per-phase grid currents L1–L3, `fuse_limit` number, per-pack temperature sensors, `inverter_sleep` as plain ON/OFF.
+- EV entities (enabled, mode, max current, status, current, relay temperature), per-phase grid currents L1–L3, `fuse_limit` number (`set_fuse_limit` command), per-pack temperature sensors, `inverter_sleep` as plain ON/OFF.
+- EV command names differ on purpose: `main` uses `set_ev_*`, v0.27 keeps upstream's `ev_switch` / `ev_set_current` / `ev_mode`.
 - MQTT publish throttled to 0.5 Hz; limit entities max 10 800 W.
 - Gotcha: when switching between forks, HA keeps the other fork's retained discovery topics. Clear them (unique-ID prefix `emaldo-local`) or the UI shows dead entities and unknown commands.
 

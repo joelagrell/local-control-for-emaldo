@@ -1574,6 +1574,7 @@ async function loadEvConfig() {
   if ($("ev_ready_by")) $("ev_ready_by").value = hw.ev_ready_by || "07:00";
   if ($("ev_target_kwh")) $("ev_target_kwh").value = hw.ev_target_kwh || 0;
   if ($("ev_max_a")) $("ev_max_a").value = hw.ev_max_current_a || 0;
+  if ($("ev_ramp_reserve")) $("ev_ramp_reserve").value = hw.ev_ramp_reserve_secs ?? 45;
   if ($("ev_iot_button")) $("ev_iot_button").value = hw.ev_iot_button || "off";
   if ($("ev_iot_hold")) $("ev_iot_hold").value = (hw.ev_iot_hold_s ?? 1.0);
   applyEvUi(mode);
@@ -1597,6 +1598,7 @@ async function evSaveConfig() {
     ev_ready_by: $("ev_ready_by").value || "",
     ev_target_kwh: +$("ev_target_kwh").value || 0,
     ev_max_current_a: +$("ev_max_a").value || 0,
+    ev_ramp_reserve_secs: $("ev_ramp_reserve") ? Math.max(0, Math.round(+$("ev_ramp_reserve").value || 0)) : 45,
     ev_iot_button: $("ev_iot_button") ? $("ev_iot_button").value : "off",
     ev_iot_hold_s: $("ev_iot_hold") ? (+$("ev_iot_hold").value || 1.0) : 1.0,
   });
