@@ -56,6 +56,31 @@ async function call(path, body) {
   return { status: r.status, ok: r.ok, j };
 }
 
+/// Save only what this page changed. A whole-document save from a page that
+/// has been open for hours silently reverts everything edited elsewhere in the
+/// meantime (schedule, EV mode, markers). The changed leaves are sent as
+/// dotted-key patches, which the server merges into its live config.
+/// `base` is the document `c` was derived from (defaults to the page's CFG).
+function diffLeaves(base, cur, path, out) {
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (isObj(cur)) {
+    for (const k of Object.keys(cur)) {
+      diffLeaves(isObj(base) ? base[k] : undefined, cur[k], path ? path + "." + k : k, out);
+    }
+  } else if (cur !== undefined && JSON.stringify(base) !== JSON.stringify(cur)) {
+    out[path] = cur;
+  }
+}
+
+async function putConfig(c, base) {
+  const patch = {};
+  diffLeaves(base || CFG || {}, c, "", patch);
+  const keys = Object.keys(patch);
+  if (!keys.length) return call("/api/v1/config");
+  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", { config: c });
+  return call("/api/v1/config", patch);
+}
+
 function msg(id, text, cls) {
   const e = $(id);
   if (!e) return;
@@ -1575,7 +1600,7 @@ async function evSaveConfig() {
     ev_iot_button: $("ev_iot_button") ? $("ev_iot_button").value : "off",
     ev_iot_hold_s: $("ev_iot_hold") ? (+$("ev_iot_hold").value || 1.0) : 1.0,
   });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, r0.j);
   const j = r.j || {};
   msg("ev_settings_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   if (r.ok) applyEvUi($("ev_mode").value);
@@ -3676,15 +3701,6 @@ async function saveSettings() {
   if (!CFG) return;
   readPlannerSettings();
   const c = JSON.parse(JSON.stringify(CFG));
-  // The schedule and the mode may have changed since this page loaded the
-  // settings; keep the engine's current ones instead of the old copy.
-  const fresh = await call("/api/v1/config");
-  if (fresh.ok && fresh.j && fresh.j.policy) {
-    for (const k of ["mode", "manual_schedule", "override_slots", "override_repeat", "override_until", "override_high",
-      "override_low", "override_default", "override_set_by", "override_set_at"]) {
-      if (k in fresh.j.policy) c.policy[k] = fresh.j.policy[k];
-    }
-  }
   const b = (id) => $(id).value === "true";
   const n = (id, d) => { const v = parseFloat($(id).value); return isNaN(v) ? d : v; };
   c.mqtt = Object.assign(c.mqtt || {}, {
@@ -3861,7 +3877,7 @@ async function saveSettings() {
       unit_id: Math.max(1, Math.min(247, Math.round(n("cfg_extpv_unit", 1)))),
     };
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); fillSettingsFields(j); }
@@ -4191,7 +4207,7 @@ async function wzApply() {
   if (WZ.broker) {
     c.mqtt = Object.assign(c.mqtt || {}, $("wz_ha").checked ? { broker_url: WZ.broker, ha_discovery: true } : { broker_url: "" });
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, fresh.j);
   if (!r.ok) { msg("wz_msg", "failed: " + ((r.j && r.j.error) || r.status), "warn"); return; }
   let note = "done";
   if (dk && $("wz_owner").value && (!OWNERS || OWNERS.includes($("wz_owner").value.trim()))) {
@@ -4427,7 +4443,7 @@ async function applyPolicy() {
   if (clearTable) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
   if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   msg("p-msg", r.ok ? "applied — " + (manualSchedule ? "Manual schedule" : mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
   planAppying = false;

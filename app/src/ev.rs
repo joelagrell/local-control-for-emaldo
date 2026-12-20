@@ -23,6 +23,9 @@ pub const REG_START: u8 = 0x30;
 pub const REG_STOP: u8 = 0x31;
 pub const REG_MAX_CURRENT: u8 = 0x32;
 pub const MIN_CURRENT_A: u8 = 6;
+/// How long the fuse balancer keeps the car's not-yet-flowing current reserved
+/// after the car starts drawing (or its target is raised).
+pub const RAMP_RESERVE_SECS: u64 = 45;
 pub const MAX_CURRENT_A: u8 = 16;
 const TEXT_RECORD_LEN: usize = 13;
 

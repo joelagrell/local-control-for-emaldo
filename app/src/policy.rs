@@ -1469,7 +1469,12 @@ fn balance_charge_per_phase(
 
     let mut voltages = [230.0f64; 3];
     let mut house_a = [0.0f64; 3];
+    // Only reserve while the car has really started (or just been given a higher
+    // target): a plugged-in but full car, or one not yet plugged in, draws nothing
+    // and must not shrink the battery's headroom.
     let ev_reserved_a = if st.ev.enabled
+        && st.ev.ready
+        && now <= st.ev.ramp_until
         && (st.ev.session == "charging" || st.ev.session == "starting")
         && st.ev.target_current_a >= crate::ev::MIN_CURRENT_A
     {
@@ -5419,6 +5424,38 @@ Connection: close
             with_grace[0] > no_grace[0],
             "post-wake grace should preserve headroom: with={with_grace:?} vs without={no_grace:?}"
         );
+    }
+
+    #[test]
+    fn ev_reservation_only_while_car_is_ramping() {
+        let mut st = State::default();
+        st.meter.available = true;
+        st.meter.updated_at = 1_040;
+        st.meter.voltage_v = [230.0; 3];
+        st.meter.current_a = [2.0; 3];
+        st.meter.power_w = [460; 3];
+        st.ev.enabled = true;
+        st.ev.session = "charging".into();
+        st.ev.target_current_a = 16;
+        let run = |s: &State, now: u64| {
+            balance_charge_per_phase(19.5, 24.6, [0, 1, 2], s, now, 10_800, [0, 0, 0], false)
+                .1
+                .iter()
+                .sum::<i32>()
+        };
+
+        // Gun not reporting an active car (full / not plugged): nothing reserved.
+        st.ev.ready = false;
+        st.ev.ramp_until = 0;
+        assert_eq!(run(&st, 1_002), 10_800);
+
+        // Car just started: its 16 A are reserved (17.5 - 16 = 1.5 A/phase left).
+        st.ev.ready = true;
+        st.ev.ramp_until = 1_045;
+        assert_eq!(run(&st, 1_002), 3 * ((1.5f64 * 230.0) as i32));
+
+        // Window expired while the car still draws less than its target.
+        assert_eq!(run(&st, 1_046), 10_800);
     }
 
     #[test]

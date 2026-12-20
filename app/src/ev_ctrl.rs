@@ -435,7 +435,16 @@ impl Ctx {
                 false
             };
             let (voltage_v, current_a) = status.phase_vi();
+            let now = telemetry::now_unix();
+            let ramp_until = if !status.is_ready() {
+                0
+            } else if !st.ev.ready || view.target_current_a > st.ev.target_current_a {
+                now + ev::RAMP_RESERVE_SECS
+            } else {
+                st.ev.ramp_until
+            };
             st.ev = telemetry::EvState {
+                ramp_until,
                 available: true,
                 updated_at: reading.at,
                 online: reading.error.is_none(),

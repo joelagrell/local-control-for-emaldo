@@ -434,6 +434,11 @@ pub struct EvState {
     /// Charge mode: manual | pv_excess | cheapest.
     pub mode: String,
     pub session_started_at: u64,
+    /// Unix time until which the unmet part of `target_current_a` is reserved
+    /// for the battery balancer. Armed when the gun reports the car active (or
+    /// the target is raised meanwhile); never by a start command alone.
+    #[serde(skip)]
+    pub ramp_until: u64,
     /// `hardware.ev_enabled`: whether the driver polls an EV gun at all.
     /// Lets the UI hide the EV tab when no charger is configured.
     pub enabled: bool,

@@ -3,9 +3,14 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.27.0`** (`e0ebe7c`), with our custom control, metering and EV changes ported on top.
 The stable v0.11 line lives on `main` — see `CHANGELOG_v0.11.md` there.
 
-**Status:** built and tested (`575/575` tests, `cargo fmt --check` OK, ARMv7 binary builds), **not in production and NOT deployed**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root causes found and fixed 2026-12-18 (see `docs/FORK_INCIDENT_2026-12-17.md`); needs a supervised live window before it replaces `main`.
+**Status:** built and tested (`578/578` tests, `cargo fmt --check` OK, ARMv7 binary builds), **not in production and NOT deployed**. Deployed live `2026-12-16`, rolled back to `main` on `2026-12-17` after heavy back-and-forth oscillation. Root causes found and fixed 2026-12-18 (see `docs/FORK_INCIDENT_2026-12-17.md`); needs a supervised live window before it replaces `main`.
 
 ---
+
+## 2026-12-21 — Parity with `main` fixes (not deployed)
+- **EV reservation** (`policy.rs`, `ev_ctrl.rs`, `telemetry.rs`, `ev.rs`; from `main` `1ce47cf`): the fuse balancer reserved the full `ev.target_current_a` per phase whenever the session was `starting`/`charging`, even if the car was full/unplugged and drew nothing → battery charge throttled to ~1.5 kW during EV slots. Now it needs the gun to report the car active (`ev.ready`, state `0x02`) and `now <= ev.ramp_until`. `publish_reading` arms `ramp_until = now + 45 s` (`ev::RAMP_RESERVE_SECS`) on the rising edge of ready or when the target is raised; cleared when not ready. New `EvState.ramp_until` (serde-skipped). +1 test `ev_reservation_only_while_car_is_ramping`.
+- **Upstream PR #54** (cherry-pick of `main` `ab8a643`, clean): bank SOC from BAK hundredths, capacity-weighted, divided once (`can.rs`, `can_poll.rs`, `CanBattery.soc_hundredths`). +2 tests.
+- **Web UI lost-update fix** (`web/app.js`; from `main` `275e8af`): new `putConfig(c, base)` sends only the changed leaves as dotted-key patches (`web.rs` already merges them into the live config). Used by Settings, EV settings, Plan apply and the setup wizard, so a page opened hours ago can no longer revert schedule/EV mode/markers. The old "copy a few policy keys from fresh" workaround in `saveSettings` was removed (superseded).
 
 ## 2026-12-18 — Oscillation root causes fixed (not deployed)
 - **Poll-thread deadlock** (upstream `v0.27.0` bug): `read_once` re-locked `family` while the match guard was alive, freezing the poll thread after the first auto-probe → no re-probe of a silent inverter, no read cycles. Fixed + regression test.
