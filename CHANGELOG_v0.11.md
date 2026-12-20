@@ -4,7 +4,15 @@ Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswil
 Target hardware: Emaldo Power Core 2.0 (`PC1-BAK15-HS10`), 3 × inverter, 20 A main fuse.
 The v0.27 port lives on branch `feat/upstream-0.27-port` — see `CHANGELOG_v0.27.md` there.
 
-**Status:** live on the battery (`lce-driver.service`) · `319/319` tests · latest code commit `ab8a643` (static ARMv7 build from `build_lce.py`).
+**Status:** live on the battery (`lce-driver.service`) · `320/320` tests · latest code commit `1ce47cf` (static ARMv7 build from `build_lce.py`).
+
+---
+
+## 2026-12-20 — EV fake load throttled battery charging (`1ce47cf`)
+- Symptom: with an EV slot and a battery charge slot at the same time, the battery only charged at ~1–1.7 kW (night 19→20 dec, 23:45–02:00) although the car was full and drew 0 A; it jumped to 7.5 kW when the EV slot ended.
+- Root cause: `fuse_balance` in `policy.rs` reserved the full `ev.target_ampere` (16 A/phase) whenever the EV gun was enabled and `target_ampere >= 6`, subtracting only measured current if `ev.charging`. A full/unplugged car never reaches `raw_state == 2` (the gun was re-sent "charging started at 16 A" ~3 570 times), so 16 A/phase of phantom load ate the 21 A headroom.
+- Fix: the reservation now requires `ev.charging` (`raw_state == 2`) and `now <= ev.ramp_until`. `evgun.rs` arms `ramp_until = now + ramp_up_secs + 15 s` on the rising edge of charging and when the target is raised while charging; it is cleared when charging stops. Anchored to the car really starting (not to the slot start or start commands), so plugging in mid-slot works and a car drawing less than its target no longer holds a permanent reservation. New field `EvState.ramp_until` (serde-skipped). +1 test `ev_reservation_only_while_car_is_ramping`, `320/320` pass.
+- Deployed; previous binary backed up as `lce-v011-ab8a643`, config as `config.json.pre-evreserve`. Not yet verified against a real EV+battery overlap.
 
 ---
 
