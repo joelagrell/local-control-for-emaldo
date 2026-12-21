@@ -7,6 +7,15 @@ Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = 
 
 ---
 
+## 2026-12-21 (16:10) — follower plant model (pulse compensation)
+
+- **Plant measured live** (`scratch/mqtt_events.py` + `plant_id.py`, 15 min of natural steps, 3 inverters): the bank follows the setpoint with a gain of about 1.0 and an offset of about -200 W (inverter losses, which the grid loop absorbs), dead time about 2 s and time constant about 1 s (as seen through MQTT with 1 Hz batching, so a little too slow).
+- **`FollowProfile.lag_delay_ms` / `lag_tau_ms`** (3 inverters: 1200 / 900 ms; 0 = off, and for 2 and 1 inverters): at each correction the loop subtracts the undelivered part of its own last step from the grid error (`HouseFollower::track`, `LoopParams::delivered`). A short load pulse is then not corrected twice. The cautious end of the measured values was chosen on the simulation (`plant_bench/sim_pulses.py`): on a plant as slow as measured it improves rms 435 → 418 W and within ±50 W 60 → 64 %; on a plant that is slow by 3 s / 1.5 s 28 → 38 %; on a faster plant (1 s) it costs about 9 points; real trace neutral. HIL steps unchanged (rms 3-4 W). Test `the_plant_model_discounts_the_part_of_the_last_step_not_yet_delivered`.
+- Live config needs `lag_delay_ms`/`lag_tau_ms` in `policy.follow.inverters_3` (the section is stored in full, so the new defaults do not reach it); set by the deploy. Baseline before: grid rms 184 W, 92.4 % within ±50 W over 15 min (`scratch/ev_plant_1.csv`, 14 load steps > 300 W/s).
+- Web: EV settings save, max-current cap and the always-visible EV schedule card are in the section below.
+
+---
+
 ## 2026-12-21 (15:30) — EV settings save, max-current cap, schedule card always visible
 
 - **Web: "Save built-in charger settings" saved nothing (found live).** `evSaveConfig` edited the object it then diffed against, so `putConfig` saw no change and the page still said "saved". It now works on a copy. This is why *Max current cap* seemed not to bite.

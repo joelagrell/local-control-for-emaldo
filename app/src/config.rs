@@ -649,6 +649,16 @@ pub struct FollowProfile {
     /// Shorter wait while the grid error is above 300 W, ms (0 = none; off
     /// by default: it rang on the HIL plant).
     pub fast_settle_ms: u32,
+    /// Plant model for the follower, ms (0 = off): dead time and time
+    /// constant of the inverters' answer to a step, as measured live
+    /// 2026-12-21 (about 2 s / 1 s through MQTT; 1.2 s / 0.9 s is used, the
+    /// cautious end, because a model that is too slow costs more on a fast
+    /// plant than it gains). With both set, the loop
+    /// subtracts the part of its own last step that the plant has not
+    /// delivered yet from the grid error, so a short load pulse is not
+    /// corrected twice.
+    pub lag_delay_ms: u32,
+    pub lag_tau_ms: u32,
 }
 
 impl Default for FollowProfile {
@@ -658,6 +668,8 @@ impl Default for FollowProfile {
             gain: 0.6,
             settle_ms: 4000,
             fast_settle_ms: 0,
+            lag_delay_ms: 0,
+            lag_tau_ms: 0,
         }
     }
 }
@@ -684,6 +696,8 @@ impl Default for FollowConfig {
                 gain: 0.85,
                 settle_ms: 3000,
                 fast_settle_ms: 0,
+                lag_delay_ms: 1200,
+                lag_tau_ms: 900,
             },
             inverters_2: FollowProfile::default(),
             inverters_1: FollowProfile {
@@ -691,6 +705,8 @@ impl Default for FollowConfig {
                 gain: 0.35,
                 settle_ms: 6000,
                 fast_settle_ms: 0,
+                lag_delay_ms: 0,
+                lag_tau_ms: 0,
             },
         }
     }
@@ -709,6 +725,8 @@ impl FollowConfig {
             gain: p.gain.clamp(0.05, 1.0),
             settle_ms: p.settle_ms.min(15_000),
             fast_settle_ms: p.fast_settle_ms.min(p.settle_ms),
+            lag_delay_ms: p.lag_delay_ms.min(10_000),
+            lag_tau_ms: p.lag_tau_ms.min(10_000),
         }
     }
 }

@@ -315,6 +315,8 @@ impl Engine {
             gain: profile.gain,
             settle_secs: i64::from(profile.settle_ms.div_ceil(1000)),
             fast_settle_secs: i64::from(profile.fast_settle_ms.div_ceil(1000)),
+            lag_delay_s: f64::from(profile.lag_delay_ms) / 1000.0,
+            lag_tau_s: f64::from(profile.lag_tau_ms) / 1000.0,
         });
         state
             .charge_room
@@ -2011,6 +2013,8 @@ struct HouseFollower {
     at: i64,
     /// Time of the last step that moved the setpoint (fork loop only).
     moved_at: i64,
+    /// Size of that step, W (the prediction discounts its undelivered part).
+    last_delta: f64,
     /// Fork loop parameters; None = the plain damped loop (`FOLLOW_GAIN`).
     params: Option<LoopParams>,
 }
@@ -2027,8 +2031,25 @@ struct LoopParams {
     settle_secs: i64,
     /// Shorter wait while the grid error is above `LOOP_FAST_W` (0 = none).
     fast_settle_secs: i64,
+    /// Plant dead time and time constant, s (0 = no prediction).
+    lag_delay_s: f64,
+    lag_tau_s: f64,
 }
 
+impl LoopParams {
+    /// Share of a step made `secs` ago that the plant has delivered.
+    fn delivered(&self, secs: i64) -> f64 {
+        if self.lag_tau_s <= 0.0 {
+            return 1.0;
+        }
+        let x = secs as f64 - self.lag_delay_s;
+        if x <= 0.0 {
+            0.0
+        } else {
+            1.0 - (-x / self.lag_tau_s).exp()
+        }
+    }
+}
 /// Grid error (W) below which the fork loop leaves the setpoint alone.
 const LOOP_DEADBAND_W: f64 = 7.0;
 /// Grid error (W) above which the shorter wait applies.
@@ -2083,16 +2104,25 @@ impl HouseFollower {
                 if now - self.moved_at < wait || grid_w.abs() <= LOOP_DEADBAND_W {
                     cmd
                 } else {
+                    // The grid still shows the part of the last step the
+                    // plant has not delivered; count it as already done.
+                    let err = grid_w + self.last_delta * (1.0 - p.delivered(now - self.moved_at));
                     self.moved_at = now;
-                    cmd - p.gain * grid_w
+                    cmd - p.gain * err
                 }
             }
             _ => {
                 self.moved_at = now;
+                self.last_delta = 0.0;
                 f64::from(estimate) * LOOP_START_SHARE
             }
         }
         .clamp(lo, hi);
+        if let Some(cmd) = self.cmd {
+            if now == self.moved_at && next != cmd {
+                self.last_delta = next - cmd;
+            }
+        }
         self.cmd = Some(next);
         self.at = now;
         next.round() as i32
@@ -5209,6 +5239,8 @@ mod tests {
                 gain: 0.85,
                 settle_secs: 3,
                 fast_settle_secs: 0,
+                lag_delay_s: 0.0,
+                lag_tau_s: 0.0,
             }),
             ..Default::default()
         };
@@ -5223,6 +5255,33 @@ mod tests {
         // A cut made downstream (derate, fuse guard) is the new starting point.
         f.clamp_to(-300);
         assert_eq!(f.step(110, -1000, 100.0, -10_000, 0), -385);
+    }
+
+    #[test]
+    fn the_plant_model_discounts_the_part_of_the_last_step_not_yet_delivered() {
+        let run = |delay: f64, tau: f64| {
+            let mut f = HouseFollower {
+                params: Some(LoopParams {
+                    gain: 0.85,
+                    settle_secs: 3,
+                    fast_settle_secs: 0,
+                    lag_delay_s: delay,
+                    lag_tau_s: tau,
+                }),
+                ..Default::default()
+            };
+            f.step(100, -1000, 1000.0, -10_000, 0);
+            f.step(103, -1000, 100.0, -10_000, 0); // a step of -85 W
+            f.step(106, -1000, 50.0, -10_000, 0)
+        };
+        let plain = run(0.0, 0.0);
+        let modelled = run(1.0, 1.0);
+        assert!(
+            modelled > plain,
+            "less extra discharge when part of the last step is still on its way: {modelled} vs {plain}"
+        );
+        // A slower plant discounts more.
+        assert!(run(2.0, 2.0) > modelled);
     }
 
     #[test]
@@ -5244,6 +5303,8 @@ mod tests {
             gain: 0.85,
             settle_secs: 3,
             fast_settle_secs: 0,
+            lag_delay_s: 0.0,
+            lag_tau_s: 0.0,
         });
         let (mut applied, mut last) = (0, Vec::new());
         for t in 0..60 {
