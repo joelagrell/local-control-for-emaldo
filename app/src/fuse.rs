@@ -144,8 +144,15 @@ impl FuseGuard {
                 }
             };
             if allowed < self.cap_w {
-                // Overload protection: down at once, never gradually.
-                self.cap_w = allowed;
+                // Overload protection: down at once, never gradually. With a
+                // per-phase split `allowed` leans on the battery's own
+                // (lagging, DC) reading and reads low while charging ramps
+                // up; there the cap is lowered only when a phase really is
+                // above the limit, else it saws up and down around the limit.
+                let overloaded = st.meter.current_a.iter().any(|a| *a > cfg.limit_a());
+                if per_phase.is_none() || overloaded {
+                    self.cap_w = allowed;
+                }
             } else if now.saturating_sub(self.raised_at) >= RAMP_UP_INTERVAL_SECS {
                 self.cap_w = allowed.min(self.cap_w.saturating_add(RAMP_UP_W));
                 self.raised_at = now;
@@ -422,6 +429,38 @@ mod tests {
         let st = state([2.0, 2.0, 15.0], NOW + 5);
         guard.limit_phases(&cfg(), &st, 5000, NOW + 5, None);
         assert_eq!(guard.phase_caps(), None);
+    }
+
+    #[test]
+    fn with_a_per_phase_split_the_cap_drops_only_on_a_real_overload() {
+        // 16 A limit. The charge runs at 6 kW; a low battery reading makes
+        // `allowed` smaller than the cap while no phase is above the limit.
+        let mut guard = FuseGuard::default();
+        let mut st = state([5.0; 3], NOW);
+        st.battery.power_w = 3000.0;
+        for n in 0..10 {
+            st.meter.updated_at = NOW + n * 5;
+            guard.limit_phases(&cfg(), &st, 6000, NOW + n * 5, Some([2000; 3]));
+        }
+        st.meter.updated_at = NOW + 100;
+        let held = guard.limit_phases(&cfg(), &st, 6000, NOW + 100, Some([2000; 3]));
+        assert_eq!(held.0, 6000);
+        // Some of the reading's room goes away but no phase is over 16 A.
+        st.meter.updated_at = NOW + 105;
+        st.meter.current_a = [15.0, 15.0, 15.0];
+        assert_eq!(
+            guard
+                .limit_phases(&cfg(), &st, 6000, NOW + 105, Some([2000; 3]))
+                .0,
+            6000
+        );
+        // A phase over the limit cuts it at once.
+        st.meter.updated_at = NOW + 106;
+        st.meter.current_a = [15.0, 15.0, 17.0];
+        let cut = guard
+            .limit_phases(&cfg(), &st, 6000, NOW + 106, Some([2000; 3]))
+            .0;
+        assert!(cut < 6000, "cut {cut}");
     }
 
     #[test]
