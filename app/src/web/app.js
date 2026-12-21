@@ -1683,7 +1683,7 @@ function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
   window.LASTSTATE = st;
-  applyDevices(st.devices);
+  if (st.devices) applyDevices(st.devices);
   // "price now" for the cost unit: the first of the next slots is the current one.
   const slot0 = st.prices && st.prices.next_slots && st.prices.next_slots[0];
   HERO_PRICE = slot0 ? { eur_kwh: slot0.eur_kwh, currency: st.prices.currency || "EUR" } : null;

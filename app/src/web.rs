@@ -1745,6 +1745,10 @@ impl WebServer {
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert("kind".into(), serde_json::json!("state"));
                         obj.insert("role".into(), serde_json::json!("driver"));
+                        // Without it the page took "no devices" from every
+                        // frame and hid the EV node whenever the car was
+                        // not drawing power.
+                        obj.insert("devices".into(), live_api::devices_json(&self.cfg.get()));
                     }
                     if let Ok(b) = serde_json::to_vec(&v) {
                         let mut frame = b"data: ".to_vec();

@@ -1001,6 +1001,12 @@ impl Engine {
             return;
         }
         let reg = setpoint_w;
+        // What the fuse guard or a hard limit cut below the followed value
+        // must not be integrated against: continue from the cut value.
+        if reg != followed_w {
+            state.follower.clamp_to(reg);
+        }
+        let reg_before_derate = reg;
         // Protection derating: temperature/cell-voltage/SOC limits are
         // applied to every setpoint that would actually be written.
         // Sleep and auto write nothing and skip this block.
@@ -1032,9 +1038,12 @@ impl Engine {
             );
         }
         let reg = applied;
-        // Whatever cut the setpoint below what the loop asked for must not
-        // be integrated against: continue from the cut value.
-        if reg != followed_w {
+        // A derate factor is a gain on the setpoint: the loop's grid error
+        // makes up for it. Feeding the scaled value back shrank the setpoint
+        // by the factor again on every tick (seen live: a 2 % low-cell derate
+        // sawtoothed the discharge, +20 W per tick and a -50 W jump every
+        // 3 s). Only blocks and absolute caps are fed back.
+        if derate_feeds_back(reg_before_derate, &verdict) {
             state.follower.clamp_to(reg);
         }
         // The decision itself is the liveness signal: a steady setpoint
@@ -2118,6 +2127,23 @@ const WRITE_DEADBAND_W: i32 = 10;
 
 fn within_write_deadband(a: i32, b: i32) -> bool {
     a != 0 && b != 0 && a.signum() == b.signum() && (a - b).abs() < WRITE_DEADBAND_W
+}
+
+/// Whether the follower should continue from the derated setpoint: after a
+/// block (0 W) or an absolute cap yes, so it does not wind up behind it; after
+/// a derate factor no, because the factor is a gain on the setpoint that the
+/// loop's grid error makes up for, and feeding the scaled value back shrinks
+/// it by the factor again on every tick.
+fn derate_feeds_back(requested: i32, v: &crate::derate::Verdict) -> bool {
+    if v.watts == requested {
+        return false;
+    }
+    let factor = if requested < 0 {
+        v.discharge_factor
+    } else {
+        v.charge_factor
+    };
+    factor >= 0.999 || v.watts == 0
 }
 
 // Use the very same protection calculation for the estimate and final order.
@@ -5197,6 +5223,82 @@ mod tests {
         // A cut made downstream (derate, fuse guard) is the new starting point.
         f.clamp_to(-300);
         assert_eq!(f.step(110, -1000, 100.0, -10_000, 0), -385);
+    }
+
+    #[test]
+    fn a_derate_factor_does_not_shrink_the_follower_setpoint_every_tick() {
+        // Live 2026-12-21: 3292 mV against `cell_derate_high_mv` 3300 derated
+        // the discharge by 2 %. Feeding the derated value back into the loop
+        // shrank the setpoint by 2 % on every tick (a sawtooth with a -50 W
+        // jump every 3 s). With the factor left to the loop, the grid settles
+        // and the setpoint holds.
+        let cfg = crate::config::DerateConfig {
+            enabled: true,
+            cell_derate_high_mv: 3300,
+            cell_empty_mv: 2900,
+            ..Default::default()
+        };
+        let house = 1000.0;
+        let mut f = HouseFollower::default();
+        f.params = Some(LoopParams {
+            gain: 0.85,
+            settle_secs: 3,
+            fast_settle_secs: 0,
+        });
+        let (mut applied, mut last) = (0, Vec::new());
+        for t in 0..60 {
+            let grid = house + f64::from(applied);
+            let reg = f.step(
+                1000 + t,
+                -1000,
+                if t == 0 { 1000.0 } else { grid },
+                -10_800,
+                0,
+            );
+            let v = crate::derate::apply(
+                &cfg,
+                reg,
+                70.0,
+                15.0,
+                20.0,
+                3292,
+                false,
+                &crate::derate::DerateSource::Policy,
+            );
+            assert!(v.watts > reg, "the test needs an active derate");
+            if derate_feeds_back(reg, &v) {
+                f.clamp_to(v.watts);
+            }
+            applied = v.watts;
+            last.push((reg, applied, grid));
+        }
+        let (reg, applied, grid) = *last.last().unwrap();
+        assert!(
+            grid.abs() < 30.0,
+            "grid {grid} W, setpoint {reg} -> {applied}"
+        );
+        let tail: Vec<i32> = last[40..].iter().map(|(r, _, _)| *r).collect();
+        assert!(
+            tail.windows(2).all(|w| (w[0] - w[1]).abs() <= 25),
+            "setpoint wanders: {tail:?}"
+        );
+        // A block (0 W) or an absolute cap is still fed back.
+        let blocked = crate::derate::Verdict {
+            watts: 0,
+            charge_factor: 1.0,
+            discharge_factor: 0.0,
+            charge_blocked: false,
+            discharge_blocked: true,
+            reasons: Vec::new(),
+            clamped: true,
+        };
+        assert!(derate_feeds_back(-900, &blocked));
+        let capped = crate::derate::Verdict {
+            watts: -500,
+            discharge_factor: 1.0,
+            ..blocked.clone()
+        };
+        assert!(derate_feeds_back(-900, &capped));
     }
 
     #[test]

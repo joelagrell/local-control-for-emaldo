@@ -418,7 +418,17 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 } else {
                     let goal =
                         (cap_wh * f64::from(256 - u32::from(code)) / 100.0).max(floor_wh_const);
-                    let to = (e_base - inp.discharge_limit_w * slot_h / eta).max(goal);
+                    // With selling off the host covers the house (it follows
+                    // the grid meter) instead of running at full power, so
+                    // the pack drains at the house's pace: planning the full
+                    // limit emptied it in one slot on paper and made the
+                    // plan charge for a hole that never opens.
+                    let out_w = if inp.sell_from_battery {
+                        inp.discharge_limit_w
+                    } else {
+                        house_w.min(inp.discharge_limit_w)
+                    };
+                    let to = (e_base - out_w * slot_h / eta).max(goal);
                     if to < e_base - 0.5 {
                         let jt = index_of(to);
                         (jt, -(e_base - energy_of(jt)).max(0.0) * eta / slot_h)
@@ -791,6 +801,35 @@ mod tests {
             sleep_min_slots: 0,
             idle_cost_w: 0.0,
             running_w: None,
+        }
+    }
+
+    #[test]
+    fn dpp_discharge_override_drains_at_the_house_pace_unless_selling() {
+        // A "discharge to 4 %" slot is run by the host as house cover when
+        // selling is off, so the plan must not empty the pack at the full
+        // 10.8 kW limit in the first quarter.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i * 900, 0.30, 0.05)).collect();
+        let forced: Vec<(i64, u8)> = (0..16).map(|k| (now + k * 900, 252u8)).collect();
+        for (sell, expect_house_pace) in [(false, true), (true, false)] {
+            let mut i = inp(now, &prices, &[]);
+            i.load_w = 1000.0;
+            i.soc = 80.0;
+            i.discharge_limit_w = 10_800.0;
+            i.forced = &forced;
+            i.sell_from_battery = sell;
+            let p = plan(&i).expect("plan");
+            let first = p.slots[0].power_w;
+            if expect_house_pace {
+                assert!(
+                    (-1100.0..=-900.0).contains(&first),
+                    "house pace, got {first}"
+                );
+                assert!(p.slots[4].power_w < -500.0, "still draining at slot 4");
+            } else {
+                assert!(first < -5000.0, "full power when selling, got {first}");
+            }
         }
     }
 
@@ -1478,9 +1517,11 @@ mod tests {
         i.forced = &forced;
         let p = plan(&i).expect("plan");
         assert_eq!(p.slots[0].intent, Intent::Discharge);
+        // Selling is off: the override covers the house (500 W here) rather
+        // than running at full power.
         assert!(
-            p.slots[0].power_w <= -2900.0,
-            "full power: {}",
+            (-600.0..=-400.0).contains(&p.slots[0].power_w),
+            "house pace: {}",
             p.slots[0].power_w
         );
         assert_eq!(p.slots[1].intent, Intent::Discharge);
