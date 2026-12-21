@@ -152,7 +152,7 @@ Today card with daily kWh; hero flow with the EV node; Solar/EV info cards; dyna
 | 2.5 Top-balance on spread | Ported (`policy.rs`) |
 | 3.1 / 3.2 Metering, bus | Ported; merged with upstream front-of-meter car netting and fast-only sweep |
 | 3.3 SOC hundredths | Upstream |
-| 4.1 EV driver and modes | Upstream modes + Charge now; fork's `off/now/schedule` dropped. Verified `max_current` + wake-on-auto-start kept |
+| 4.1 EV driver and modes | Upstream modes + Charge now. Fork's manual quarter-hour schedule re-added as mode `slots` (config `hardware.ev_schedule_slots/_repeat/_until`, grid editor on the EV charging tab); `off/now` dropped (Manual / Charge now cover them). Verified `max_current` + wake-on-auto-start kept |
 | 4.2 EV ramp reservation | Ported into `fuse::allowed_charge_w` |
 | 5.1 Save only changed fields | Ported (`putConfig`) |
 | 6 HA | Grid currents, `fuse_limit`, pack temps ported; EV select = upstream's |

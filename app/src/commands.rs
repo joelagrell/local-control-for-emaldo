@@ -255,15 +255,16 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "ev_mode" => {
             let mode = args["mode"]
                 .as_str()
-                .ok_or("missing mode (manual|pv_excess|cheapest|scheduled)")?;
+                .ok_or("missing mode (manual|pv_excess|cheapest|scheduled|slots)")?;
             let normalized = match mode {
                 "auto" | "pv_excess" | "surplus" | "solar" => "pv_excess",
                 "manual" => "manual",
                 "cheapest" => "cheapest",
                 "scheduled" | "schedule" => "scheduled",
+                "slots" | "quarters" => "slots",
                 other => {
                     return Err(format!(
-                        "invalid ev mode {other:?} (manual|pv_excess|cheapest|scheduled)"
+                        "invalid ev mode {other:?} (manual|pv_excess|cheapest|scheduled|slots)"
                     ))
                 }
             };

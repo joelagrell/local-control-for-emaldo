@@ -851,8 +851,26 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             );
             (gate.allowed() && cap >= floor, cap)
         }
+        "slots" => (
+            schedule_slot_active(hw, tz, telemetry::now_unix()) && cap >= floor,
+            cap,
+        ),
         _ => (false, 0),
     }
+}
+
+/// The manual quarter-hour schedule (`slots` mode): is the local quarter
+/// hour containing `now` flagged? A one-shot schedule stops applying at
+/// `ev_schedule_until`; an empty one allows nothing.
+fn schedule_slot_active(hw: &crate::config::HardwareConfig, tz: i32, now: u64) -> bool {
+    if hw.ev_schedule_slots.is_empty() {
+        return false;
+    }
+    if !hw.ev_schedule_repeat && hw.ev_schedule_until != 0 && now >= hw.ev_schedule_until {
+        return false;
+    }
+    let quarter = ((now as i64 + i64::from(tz)).rem_euclid(86_400) / 900) as usize;
+    hw.ev_schedule_slots.get(quarter).copied().unwrap_or(false)
 }
 
 /// "HH:MM-HH:MM" into minutes of day; empty or malformed = no window (all day).
@@ -958,6 +976,8 @@ fn auto_step(
                     "cheapest-hours charging"
                 } else if mode == "scheduled" {
                     "scheduled charging"
+                } else if mode == "slots" {
+                    "quarter-hour schedule charging"
                 } else {
                     "PV-excess charging"
                 },
@@ -1321,6 +1341,30 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn slots_mode_charges_only_in_flagged_quarters_in_local_time() {
+        let mut h = hw();
+        h.ev_charge_mode = "slots".into();
+        // Flag 01:00-01:45 local; tz +1 h so 00:xx UTC is 01:xx local.
+        let mut slots = vec![false; 96];
+        slots[4..8].fill(true);
+        h.ev_schedule_slots = slots;
+        let tz = 3_600;
+        let day = 1_800_000_000 - 1_800_000_000 % 86_400;
+        assert!(schedule_slot_active(&h, tz, day + 10 * 60));
+        assert!(schedule_slot_active(&h, tz, day + 59 * 60));
+        assert!(!schedule_slot_active(&h, tz, day + 3_600));
+        assert!(!schedule_slot_active(&h, tz, day - 60));
+        // One-shot: no longer allowed once `ev_schedule_until` has passed.
+        h.ev_schedule_repeat = false;
+        h.ev_schedule_until = day + 30 * 60;
+        assert!(schedule_slot_active(&h, tz, day + 10 * 60));
+        assert!(!schedule_slot_active(&h, tz, day + 40 * 60));
+        // No slots at all: nothing allowed.
+        h.ev_schedule_slots.clear();
+        assert!(!schedule_slot_active(&h, tz, day + 10 * 60));
     }
 
     #[test]

@@ -1983,7 +1983,7 @@ function renderEv(ev) {
     ? (ev.ready ? "ready" : "idle") + " · state 0x" + (ev.state || 0).toString(16).padStart(2, "0")
     : offLabel === "off" ? "off"
     : "offline" + (ev.last_error ? " (" + esc(ev.last_error) + ")" : "");
-  const modes = { manual: "manual", pv_excess: "PV excess", cheapest: "cheapest hours", scheduled: "scheduled" };
+  const modes = { manual: "manual", pv_excess: "PV excess", cheapest: "cheapest hours", scheduled: "scheduled", slots: "quarter-hour schedule" };
   body.innerHTML = kv([
     ["session", esc(sess) + (ev.manual ? " (manual)" : "")],
     ["status", esc(stTxt)],
@@ -2024,9 +2024,53 @@ async function loadEvConfig() {
   if ($("ev_iot_button")) $("ev_iot_button").value = hw.ev_iot_button || "off";
   if ($("ev_iot_hold")) $("ev_iot_hold").value = (hw.ev_iot_hold_s ?? 1.0);
   applyEvUi(mode);
+  EV_SLOTS = Array.isArray(hw.ev_schedule_slots) && hw.ev_schedule_slots.length === 96
+    ? hw.ev_schedule_slots.map(Boolean)
+    : new Array(96).fill(false);
+  if ($("ev_sched_repeat")) $("ev_sched_repeat").checked = hw.ev_schedule_repeat !== false;
+  renderEvSlots();
+}
+
+// Quarter-hour EV schedule (the fork's manual EV schedule, mode "slots").
+let EV_SLOTS = new Array(96).fill(false);
+
+function renderEvSlots() {
+  const host = $("ev_slots");
+  if (!host) return;
+  host.innerHTML = "";
+  for (let i = 0; i < 96; i++) {
+    const label = String(Math.floor(i / 4)).padStart(2, "0") + ":" + String((i % 4) * 15).padStart(2, "0");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.style.padding = "4px 2px";
+    btn.style.fontSize = "11px";
+    const paint = () => {
+      btn.className = EV_SLOTS[i] ? "primary" : "ghost";
+      btn.textContent = label + (EV_SLOTS[i] ? " on" : "");
+    };
+    paint();
+    btn.addEventListener("click", () => { EV_SLOTS[i] = !EV_SLOTS[i]; paint(); });
+    host.appendChild(btn);
+  }
+}
+
+async function evSchedSave() {
+  const r0 = await call("/api/v1/config");
+  const c = JSON.parse(JSON.stringify(r0.j || {}));
+  const repeat = $("ev_sched_repeat").checked;
+  c.hardware = Object.assign(c.hardware || {}, {
+    ev_schedule_slots: EV_SLOTS.slice(0, 96),
+    ev_schedule_repeat: repeat,
+    ev_schedule_until: repeat ? 0 : Math.floor(Date.now() / 1000) + 86400,
+  });
+  const r = await putConfig(c, r0.j);
+  const j = r.j || {};
+  msg("ev_sched_msg", r.ok ? "EV schedule saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+  if (r.ok) CFG = c;
 }
 
 function applyEvUi(mode) {
+  if ($("ev_slots_card")) $("ev_slots_card").hidden = mode !== "slots";
   if ($("ev_target_box")) $("ev_target_box").style.display = (mode === "cheapest") ? "" : "none";
   if ($("ev_sched_box")) $("ev_sched_box").style.display = (mode === "scheduled") ? "" : "none";
   // Manual is the only mode you start by hand; the auto modes start
@@ -2110,6 +2154,11 @@ function wireEv() {
     $("ev_amps").addEventListener("change", () => evCmd({ cmd: "current", amps: +$("ev_amps").value || 0 }, $("ev_amps").value + " A — used when charging"));
   }
   if ($("ev_save_settings")) $("ev_save_settings").addEventListener("click", evSaveConfig);
+  if ($("ev_sched_save")) $("ev_sched_save").addEventListener("click", evSchedSave);
+  const evSlotsSet = (fn) => { EV_SLOTS = EV_SLOTS.map(fn); renderEvSlots(); };
+  if ($("ev_sched_night")) $("ev_sched_night").addEventListener("click", () => evSlotsSet((_, i) => i < 24));
+  if ($("ev_sched_all")) $("ev_sched_all").addEventListener("click", () => evSlotsSet(() => true));
+  if ($("ev_sched_clear")) $("ev_sched_clear").addEventListener("click", () => evSlotsSet(() => false));
   if ($("ev_mode")) $("ev_mode").addEventListener("change", () => applyEvUi($("ev_mode").value));
   if ($("cfg_ocpp_mode")) $("cfg_ocpp_mode").addEventListener("change", () => applyOcppUi($("cfg_ocpp_mode").value));
   if ($("cfg_ev_allow_both")) $("cfg_ev_allow_both").addEventListener("change", evAllowBothSave);

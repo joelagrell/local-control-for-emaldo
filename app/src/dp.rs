@@ -502,7 +502,12 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             };
             let mut best = value_next[j_rest] + rest_cost;
             let mut best_to = j_rest as u16;
-            let mut best_w = if j_rest == index_of(e_base) {
+            // A resting slot carries 0 W. Inside a sleep run the state stays
+            // at `j` while `e_base` has the bleed taken off, so the difference
+            // is not a charge: it used to show up as a "Charge" of exactly the
+            // bleed (243 W) in every idle quarter, and the inverters stayed
+            // awake to run it.
+            let mut best_w = if can_sleep[k] || j_rest == index_of(e_base) {
                 0
             } else {
                 ((energy_of(j_rest) - e_base) / slot_h) as i32
@@ -668,7 +673,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // is unchanged (sleep slots carry 0 W).
     if inp.sleep_min_slots > 0 {
         let eligible = |s: &PlanSlot| {
-            matches!(s.intent, Intent::Idle)
+            // A rest slot under a trace of forecast PV is labelled SelfUse
+            // but is as sleepable as an Idle one (`can_sleep` has no intent).
+            (matches!(s.intent, Intent::Idle) || (s.intent == Intent::SelfUse && s.power_w == 0.0))
                 && s.pv_w < 50.0
                 && !inp.forced_idle.contains(&s.start)
                 && s.reserved_up_w.is_none()
@@ -784,6 +791,36 @@ mod tests {
             sleep_min_slots: 0,
             idle_cost_w: 0.0,
             running_w: None,
+        }
+    }
+
+    #[test]
+    fn dpp_resting_inside_a_sleep_run_is_sleep_not_a_bleed_sized_charge() {
+        // Live 2026-12-21: with the measured 243 W bleed every idle quarter
+        // was planned as "Charge 243 W" at the day's top price. The pack never
+        // moved (soc_end == soc) but the inverters stayed awake to run it.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i * 900, 0.20, 0.05)).collect();
+        // A trace of forecast PV (as in December) must not block the sleep.
+        let pv: Vec<(i64, f64)> = (0..96).map(|k| (now + k * 900, 5.0)).collect();
+        for pv in [&[][..], &pv[..]] {
+            let mut i = inp(now, &prices, pv);
+            i.load_w = 800.0;
+            i.self_consumption_w = 243.0;
+            i.sleep_min_slots = 1;
+            i.idle_cost_w = 150.0;
+            let p = plan(&i).expect("plan");
+            assert!(
+                p.slots
+                    .iter()
+                    .all(|s| s.intent == Intent::Sleep && s.power_w == 0.0),
+                "{:?}",
+                p.slots
+                    .iter()
+                    .map(|s| (s.intent, s.power_w))
+                    .take(3)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 

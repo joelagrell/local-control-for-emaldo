@@ -293,6 +293,8 @@ pub struct HardwareConfig {
     ///   (`ev_sched_mode` inside, `ev_outside_mode` outside), like the
     ///   external OCPP charger's Scheduled mode. Empty window: the price
     ///   rule applies at all times.
+    /// - `slots`: charge only inside the flagged quarter hours of
+    ///   `ev_schedule_slots` (the fork's manual EV schedule).
     #[serde(default = "default_ev_charge_mode")]
     pub ev_charge_mode: String,
     /// `scheduled` mode: which prices may charge inside the window
@@ -303,6 +305,19 @@ pub struct HardwareConfig {
     /// (low | not_high | off).
     #[serde(default = "default_ev_outside_mode")]
     pub ev_outside_mode: String,
+    /// `slots` mode: one flag per quarter hour of the local day (96 entries,
+    /// 00:00 first). Charge only inside flagged quarters; outside them an
+    /// automatic session is stopped. Empty = nothing allowed.
+    #[serde(default)]
+    pub ev_schedule_slots: Vec<bool>,
+    /// `slots` mode: true repeats the day's slots daily; false uses them until
+    /// `ev_schedule_until`, then nothing is allowed.
+    #[serde(default = "default_true")]
+    pub ev_schedule_repeat: bool,
+    /// `slots` mode, one-shot (`ev_schedule_repeat` off): unix time the slots
+    /// stop applying. 0 = no end.
+    #[serde(default)]
+    pub ev_schedule_until: u64,
     /// Start automatically once a car is plugged in and the mode allows,
     /// versus waiting for the operator to press Start in the web UI.
     #[serde(default = "default_true")]
@@ -2275,6 +2290,9 @@ impl Default for HardwareConfig {
             ev_charge_mode: default_ev_charge_mode(),
             ev_sched_mode: default_ev_sched_mode(),
             ev_outside_mode: default_ev_outside_mode(),
+            ev_schedule_slots: Vec::new(),
+            ev_schedule_repeat: true,
+            ev_schedule_until: 0,
             ev_auto_start: true,
             ev_iot_button: default_ev_iot_button(),
             ev_iot_hold_s: default_ev_iot_hold(),

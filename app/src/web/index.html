@@ -617,6 +617,23 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <p class="muted small" id="ev_msg" style="margin:12px 0 0"></p>
     </div>
 
+    <div class="card" id="ev_slots_card" hidden>
+      <h2>EV charging schedule (quarter hours)</h2>
+      <p class="muted small">Used when the EV mode is <b>Quarter-hour schedule</b> (set it in the EV charger tab). The car charges only inside the flagged quarter hours; outside them an automatic session is stopped even with the car plugged in. Local time, 00:00 first.</p>
+      <div class="row">
+        <label class="cb"><input id="ev_sched_repeat" type="checkbox" checked> Repeat daily</label>
+        <div>
+          <button id="ev_sched_night" type="button" class="ghost">Night 00–06</button>
+          <button id="ev_sched_all" type="button" class="ghost">All on</button>
+          <button id="ev_sched_clear" type="button" class="ghost">Clear all</button>
+        </div>
+      </div>
+      <div id="ev_slots" class="slots"></div>
+      <p class="muted small">Unticked, the schedule is valid for 24 hours from saving, then nothing is allowed until you save a new one.</p>
+      <p><button id="ev_sched_save" class="primary">Save EV schedule</button>
+        <span id="ev_sched_msg" class="muted small"></span></p>
+    </div>
+
     <div class="card">
       <h2>How the built-in gun works</h2>
       <p class="small muted" style="margin:0">The battery controls the built-in gun directly over its serial
@@ -1511,8 +1528,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
           <option value="cheapest">Cheapest hours — be ready by a time</option>
           <option value="scheduled">Scheduled — window and price rules</option>
+          <option value="slots">Quarter-hour schedule — I pick the hours</option>
         </select></div>
-        <div class="help">Manual charges only after you press Start; the other modes start by themselves when their condition is met. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
+        <div class="help">Manual charges only after you press Start; the other modes start by themselves when their condition is met. In Quarter-hour schedule the car charges only inside the quarter hours you flag on the EV charging tab. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
       <div class="srow" id="ev_target_box" style="display:none"><label>Ready by (local time)</label><div class="f">
         <input id="ev_ready_by" type="time" value="07:00">
         <label class="cb" style="margin-left:12px">Energy to add (kWh) <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px"></label></div>
