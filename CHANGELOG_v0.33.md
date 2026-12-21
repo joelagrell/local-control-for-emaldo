@@ -96,3 +96,12 @@ Generated from the live v0.11 file by `scratch/make_v033_config.py` (EV keys mov
 - Derate is applied after the follower (scales its output). Fine while derate is idle; revisit if the cell voltage derate fires.
 - The fork's 1.2x hard-spike cutoff is gone; charging is protected per phase by `FuseGuard` (reductions at once on every meter sample).
 - `ev_mode` in HA is upstream's `auto|manual` select; Charge now / Scheduled live in the web UI. The EV controller starts only on command (`ev_charge_mode = manual`).
+- **Contactor wear (proposal only, nothing implemented — look at it in a later phase):**
+  - *Today:* sleep opens the contactors only after a verified 0,0,0 setpoint and `|battery.power_w| <= 300 W`. Wake writes 0 W until all inverters answer Modbus. The EV wake bypasses the 30 s toggle cooldown, and the gun starts after a fixed 5 s (`WAKING_SETTLE_SECS`) plus the `gate()` health check. Nothing verifies that the inverters carry no current before the car starts drawing 16 A.
+  - *Proposal 1 — verified zero before the car starts:* in `Phase::Waking`, start the gun only when (a) `sleep.ready_for_setpoints()` (3/3 inverters on Modbus, so the contactors are closed), (b) the verified setpoint is 0,0,0, and (c) inverter/battery power and the phase currents have stayed at the idle bleed level (a threshold above the ~170-210 W bleed, not literally 0) for 5 s in a row. Give up after the existing 60 s.
+  - *Proposal 2 — fewer cycles in flapping modes (`pv_excess`, passing clouds):*
+    - raise `min_toggle_cooldown_secs` from 30 s to 300-600 s (config only);
+    - keep the inverters awake for a hold time (about 10-15 min) after the last EV session, so a stop/start does not go through sleep;
+    - on/off hysteresis for the `pv_excess` session itself (surplus >= floor for 60 s to start, below for ~5 min to stop);
+    - a cap on sleep cycles per hour with a cycle counter in HA/telemetry, so an unexpected loop is visible.
+  - *Proposal 3 — contactors open only at no load:* before sleep, also require the EV session to be stopped and the car's current to read 0. `power_cycle` (self-heal, silent inverters) cannot verify zero current; keep it rare (now at most once per 240 s).
