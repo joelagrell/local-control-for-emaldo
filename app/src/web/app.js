@@ -2070,7 +2070,7 @@ async function evSchedSave() {
 }
 
 function applyEvUi(mode) {
-  if ($("ev_slots_card")) $("ev_slots_card").hidden = mode !== "slots";
+  if ($("ev_slots_inactive")) $("ev_slots_inactive").hidden = mode === "slots";
   if ($("ev_target_box")) $("ev_target_box").style.display = (mode === "cheapest") ? "" : "none";
   if ($("ev_sched_box")) $("ev_sched_box").style.display = (mode === "scheduled") ? "" : "none";
   // Manual is the only mode you start by hand; the auto modes start
@@ -2091,7 +2091,8 @@ function applyOcppUi(mode) {
 async function evSaveConfig() {
   if (!CFG || !CFG.hardware) await loadEvConfig();
   const r0 = await call("/api/v1/config");
-  const c = (r0.j || {});
+  // A copy: putConfig diffs against r0.j, so editing r0.j itself saved nothing.
+  const c = JSON.parse(JSON.stringify(r0.j || {}));
   c.hardware = Object.assign(c.hardware || {}, {
     ev_charge_mode: $("ev_mode").value,
     // Auto modes start by themselves; Manual is started with the button.

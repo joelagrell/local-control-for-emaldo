@@ -779,7 +779,10 @@ mod tests {
         assert!(wake_retry_due(2, 3, false));
         assert!(!wake_retry_due(1, 3, true), "only once per wake");
         assert!(!wake_retry_due(3, 3, false), "a healthy bank is left alone");
-        assert!(!wake_retry_due(0, 3, false), "all silent has its own self-heal");
+        assert!(
+            !wake_retry_due(0, 3, false),
+            "all silent has its own self-heal"
+        );
     }
 
     fn fixture(tag: &str) -> (PathBuf, Arc<ConfigStore>, Arc<TelemStore>) {

@@ -3,9 +3,16 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.33.1`** (`fbd5d1d`, 2026-12-20), with only the custom features that upstream still lacks.
 Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = v0.27 (`CHANGELOG_v0.27.md`). Function list for further re-ports: `docs/CUSTOM_FEATURES.md`.
 
-**Status:** `871/871` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 builds. HIL quick run OK (rms 4/3/2 W). The battery runs v0.33 `b817d62` (deployed 2026-12-21 14:52, derate `cell_derate_high_mv` 3150); the wake-retry commit at the end of the newest section is **not deployed**.
+**Status:** `872/872` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 builds. HIL quick run OK (rms 4/3/2 W). The newest section below ("15:30") is deployed together with the wake retry; see `GEMINI.md` for the deployed commit.
 
 ---
+
+## 2026-12-21 (15:30) — EV settings save, max-current cap, schedule card always visible
+
+- **Web: "Save built-in charger settings" saved nothing (found live).** `evSaveConfig` edited the object it then diffed against, so `putConfig` saw no change and the page still said "saved". It now works on a copy. This is why *Max current cap* seemed not to bite.
+- **`ev_max_current_a` now caps every EV current.** It was applied only to the auto modes' start decision; manual Start, Charge now, the slider, and the running-session tick used only the fuse headroom. New `amps_ceiling` (fuse headroom and cap, also without a fuse) is used by `desired_amps`, manual start/set-current, the start after wake and the manual tick. Never below `ev_min_current_a`. Test `the_max_current_cap_limits_every_ceiling_even_without_a_fuse`.
+- **Web: the EV quarter-hour schedule card is always shown** on the EV charging tab (with a note when the mode is not "Quarter-hour schedule"); before it appeared only after selecting and saving that mode, which looked like a missing feature.
+- Wake retry (`49bc5fd`) deployed in the same build.
 
 ## 2026-12-21 (14:30) — derate sawtooth, override planning, EV node, wake retry
 

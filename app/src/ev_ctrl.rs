@@ -237,6 +237,21 @@ pub fn fuse_headroom_amps(hw: &crate::config::HardwareConfig, st: &telemetry::St
     Some(amps.clamp(0.0, cap) as u8)
 }
 
+/// The user's absolute current cap (`ev_max_current_a`, 0 = no cap), never
+/// below the minimum current the car can charge at.
+fn user_cap_amps(hw: &crate::config::HardwareConfig) -> Option<u8> {
+    (hw.ev_max_current_a > 0).then(|| (hw.ev_max_current_a.min(16) as u8).max(min_amps(hw)))
+}
+
+/// Everything that limits the car's current: the fuse headroom and the user's
+/// cap. `None` when neither applies.
+pub fn amps_ceiling(hw: &crate::config::HardwareConfig, st: &telemetry::State) -> Option<u8> {
+    match (fuse_headroom_amps(hw, st), user_cap_amps(hw)) {
+        (Some(head), Some(cap)) => Some(head.min(cap)),
+        (head, cap) => head.or(cap),
+    }
+}
+
 /// Auto-mode current: charge from PV/grid surplus, then cap to the fuse
 /// headroom so house + EV never exceeds the main fuse. If the house alone is
 /// already near the fuse, this returns 0 (the caller stops the session).
@@ -247,7 +262,7 @@ pub fn desired_amps(hw: &crate::config::HardwareConfig, st: &telemetry::State) -
     } else {
         ((surplus / watts_per_amp(hw)).floor() as u8).min(ev::MAX_CURRENT_A)
     };
-    match fuse_headroom_amps(hw, st) {
+    match amps_ceiling(hw, st) {
         Some(head) => from_surplus.min(head),
         None => from_surplus,
     }
@@ -733,7 +748,7 @@ fn handle_command(
                         s.deadline =
                             Some(telemetry::now_unix() + u64::from(hw.ev_charge_now_hours) * 3600);
                     }
-                    let send_amps = match fuse_headroom_amps(&hw, &st) {
+                    let send_amps = match amps_ceiling(&hw, &st) {
                         Some(head) => amps.min(head).max(min_amps(&hw)),
                         None => amps,
                     };
@@ -1117,7 +1132,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 } else if settled {
                     match gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false) {
                         Ok(()) => {
-                            let start_amps = match fuse_headroom_amps(&hw, &st) {
+                            let start_amps = match amps_ceiling(&hw, &st) {
                                 Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
                                 None => s.requested_amps,
                             };
@@ -1154,7 +1169,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // when the house load rises, back up to the requested current
                 // when it drops — and stops only when no room is left. (Auto
                 // sessions are handled in auto_step, tracking surplus/headroom.)
-                if let Some(head) = fuse_headroom_amps(&hw, &st) {
+                if let Some(head) = amps_ceiling(&hw, &st) {
                     if head < min_amps(&hw) {
                         let sent = ctx.send_stop(&hw);
                         journal_send(
@@ -1179,7 +1194,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                                 "policy",
                                 &sent,
                                 if want < s.requested_amps {
-                                    "main-fuse throttle"
+                                    "current limit (fuse headroom or max cap)"
                                 } else {
                                     "back to requested current"
                                 },
@@ -1423,6 +1438,23 @@ mod tests {
         // No fuse configured -> not limited.
         h.ev_grid_fuse_a = 0;
         assert_eq!(fuse_headroom_amps(&h, &s), None);
+    }
+
+    #[test]
+    fn the_max_current_cap_limits_every_ceiling_even_without_a_fuse() {
+        let mut h = hw();
+        let s = st();
+        assert_eq!(amps_ceiling(&h, &s), None);
+        h.ev_max_current_a = 10;
+        assert_eq!(amps_ceiling(&h, &s), Some(10));
+        h.ev_max_current_a = 3; // below the minimum current: never below it
+        assert_eq!(amps_ceiling(&h, &s), Some(6));
+        h.ev_max_current_a = 10;
+        h.ev_grid_fuse_a = 16;
+        h.ev_fuse_reserve_a = 0;
+        let mut s = st();
+        s.grid.net_w = -4600.0;
+        assert_eq!(desired_amps(&h, &s), 10);
     }
 
     #[test]

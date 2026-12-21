@@ -617,8 +617,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <p class="muted small" id="ev_msg" style="margin:12px 0 0"></p>
     </div>
 
-    <div class="card" id="ev_slots_card" hidden>
+    <div class="card" id="ev_slots_card">
       <h2>EV charging schedule (quarter hours)</h2>
+      <p class="small warn" id="ev_slots_inactive" hidden>Not active: the EV mode is not <b>Quarter-hour schedule</b>. Select it in the EV charger tab and save to use this schedule.</p>
       <p class="muted small">Used when the EV mode is <b>Quarter-hour schedule</b> (set it in the EV charger tab). The car charges only inside the flagged quarter hours; outside them an automatic session is stopped even with the car plugged in. Local time, 00:00 first.</p>
       <div class="row">
         <label class="cb"><input id="ev_sched_repeat" type="checkbox" checked> Repeat daily</label>
