@@ -3,7 +3,7 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.33.1`** (`fbd5d1d`, 2026-12-20), with only the custom features that upstream still lacks.
 Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = v0.27 (`CHANGELOG_v0.27.md`). Function list for further re-ports: `docs/CUSTOM_FEATURES.md`.
 
-**Status:** `864/864` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds. HIL bench run against the v0.11 / v0.27 fork binaries (see below). Hardware state: see the end of this file.
+**Status:** `866/866` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds. HIL bench and a supervised live test window done (see the end of the newest section). The battery runs v0.11; v0.33 is staged on the device.
 
 ---
 
@@ -38,6 +38,22 @@ Gain 1.0 or settle 2 s rings (peaks −1000…−2900 W); 0.85 / 3 s was the bes
 - `phase_balance` gain (now default 1.0) is the share of the change toward the measured split taken per sample.
 - Known limit: the fork's hard 1.2x spike cutoff is gone; the guard reacts per meter sample instead, per phase.
 
+### Live verification (2026-12-21 night, 192.168.50.247, build `62a9b05`)
+Run over MQTT commands (`scratch/live_mqtt.py`) with the schedule temporarily replaced by one-shot tables and restored byte-for-byte afterwards. **The battery is back on the v0.11 binary**; v0.33 + its config are staged in `/root/emaldo-local/staging/` (`lce-v033`, `config.v033.json`).
+
+| Test | Result |
+|---|---|
+| Discharge, house only (4.1) | grid mean 0 W, rms 6 W (−14…+13 W) over 120 s; battery covers 640 W; per-phase split follows the phase loads (131/156/103 W) |
+| Discharge while the car charges 10.6 kW | battery −1.06 kW = the house only, the car is excluded (`ev_no_discharge`) |
+| Battery charge to 10.8 kW (4.2) | ramps 1 kW / 3 s, no sawtooth after the fix, max 13.4 A per phase (limit 20.2 A); at 90 % SoC the BMS itself limits to ~6 kW |
+| EV 10 A alone, battery idle (4.3) | inverters woken by the EV start (ready in 3 s), car 6.5 kW, 9.4–9.7 A per phase, battery 0 |
+| EV 10 A + battery 10.8 kW (4.4) | grid 11.1 kW, max 16.4 / 16.4 / 17.8 A; EV raised to 16 A: battery yields to 0.4 kW, max 16.8 / 19.2 / 18.1 A (never above 20.2 A) |
+
+Found live and fixed: (1) the fuse cap sawed ±1 kW while charging ramped (it leaned on the lagging DC battery reading); with a per-phase split it now drops only on a real overload. (2) **After the first planned sleep the inverters stayed silent for 10 minutes** although the MCU switches read "on" (v0.33 and, started afterwards, also v0.11 failed to attach); toggling the switches by hand (`echo 0/1 > /sys/class/mcu/mcu1/inverter_N` **with the driver running**: the MCU ignores writes without an open `/dev/mcu1`) brought them back. Not reproduced in two later controlled sleep/wake cycles (ready in 2–3 s). The poller now power-cycles the switches after 75 s of silence (`SleepController::power_cycle`, at most every 4 min) — **untested on hardware**. (3) A malformed MQTT payload (`set_override` with broken JSON) is treated as an empty table and **clears the schedule**: always send payloads from a file (`live_mqtt.py cmd <name> @file.json`, which refuses invalid JSON).
+
+To switch the battery to v0.33 (backups exist: `backups/lce-v011-live-20261221`, `backups/config.json.pre-v033-444c693`):
+`systemctl stop lce-driver; cp staging/lce-v033 lce; cp staging/config.v033.json config.json; systemctl start lce-driver`. Back: copy the two backups back the same way.
+
 ---
 
 ## 2026-12-21 — First port onto v0.33.1
@@ -47,9 +63,9 @@ Method: `git merge` of the v0.27 branch onto the tag (true merge base = `v0.27.0
 ### Dropped — upstream now covers it
 | Fork feature | Upstream replacement |
 |---|---|
-| `FollowLoop` + 2 s discharge loop, anti-windup, derate-as-cap | `HouseFollower` (PR #47) with the fork's `policy.follow` profiles (2 s / 0.4 with 3 inverters); the 5 s / 0.3 default was too slow on the HIL plant |
-| Asymmetric per-phase discharge/charge allocation | `phasebal.rs` (`policy.phase_balance`) |
-| Per-phase fuse protection + spike hold | `fuse::FuseGuard` (per phase, down at once, ramp up 1 kW / 10 s, stale meter = no charge) |
+| `FollowLoop` + 2 s discharge loop, anti-windup, derate-as-cap | re-implemented as the v0.11 sample-and-hold loop in upstream's `HouseFollower` (see the newest section); upstream's 5 s / 0.3 was too slow on the HIL plant |
+| Asymmetric per-phase discharge/charge allocation | `phasebal.rs` rewritten to the fork method (`policy.phase_balance`) |
+| Per-phase fuse protection + spike hold | `fuse::FuseGuard` made per phase (caps per phase, down at once, ramp 1 kW / 3 s, stale meter = no charge) |
 | BAK SOC hundredths | PR #54 (merged upstream) |
 | Verified zero after wake/reattach | PR #50 / #63 (`confirmed`, `ZeroCheck`) — fork's `verified_per_phase` kept in step with it |
 | EV `off` / `now` / `schedule` / `solar` modes, 96-slot EV schedule | upstream `manual` / `pv_excess` / `cheapest` / `scheduled` + Charge now (timed) + dual charger |
@@ -72,12 +88,11 @@ Method: `git merge` of the v0.27 branch onto the tag (true merge base = `v0.27.0
 - Duplicate PR #54 tests removed.
 - New: `fuse::the_car_is_reserved_only_while_it_ramps`, `idle_sleep::*` (latch, taper, rebound, slot 101).
 
-### Needed live config (unchanged from v0.27)
-`hardware.ev_phases = 3`, `policy.fuse_guard = {enabled, main_fuse_a = 21, limit_percent = 96}` (≈ 20.2 A; the guard takes whole amps, so 20.5 A is not expressible), `policy.fuse_limit_a = 20.5`, `policy.phase_balance = {enabled: true, gain: 0.7, inverter_phases: [0,1,2]}` (off by default!), `policy.sleep.enabled = true`, `hardlimits.json`, `derate.proactive_current_limit = false`.
+### Needed live config
+Generated from the live v0.11 file by `scratch/make_v033_config.py` (EV keys moved into `hardware.*`, `ev_charge_mode = "manual"`): `hardware.ev_phases = 3`, `policy.fuse_guard = {enabled, main_fuse_a = 21, limit_percent = 96}` (≈ 20.2 A; the guard takes whole amps, so 20.5 A is not expressible), `policy.fuse_limit_a = 20.5`, `policy.phase_balance` on (default now), `policy.sleep.enabled = true`, `control.max_writes_per_minute = 40` (the 1 s loop needs more than 20), `hardlimits.json`, `derate` from the v0.27 deployment (`proactive_current_limit = false`).
 
-### Open before a live window
-- The loop profile (`policy.follow`) is tuned on the HIL plant only; watch the first live hours (events "control loop tuned for …").
+### Open
+- Run it for a day supervised: the power-cycle self-heal and the daily sleep/wake are the parts not yet proven on hardware.
 - Derate is applied after the follower (scales its output). Fine while derate is idle; revisit if the cell voltage derate fires.
-- Policy tick is 5 s (was 2 s). Charging is still protected per phase by `FuseGuard` (reductions at once on every meter sample); the fork's 1.2x hard-spike cutoff is gone.
-- Check the live values of `policy.phase_balance` and `policy.fuse_guard` after the first start; upstream defaults differ (`main_fuse_a = 16`, `limit_percent = 80`).
-- `ev_mode` in HA is upstream's `auto|manual` select; Charge now / Scheduled live in the web UI.
+- The fork's 1.2x hard-spike cutoff is gone; charging is protected per phase by `FuseGuard` (reductions at once on every meter sample).
+- `ev_mode` in HA is upstream's `auto|manual` select; Charge now / Scheduled live in the web UI. The EV controller starts only on command (`ev_charge_mode = manual`).
