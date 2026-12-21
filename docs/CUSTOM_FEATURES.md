@@ -7,8 +7,8 @@ Function-focused list of everything we added on top of upstream `local-control-f
 Hardware: Emaldo Power Core 2.0 (`PC1-BAK15-HS10`), 3 inverters (one per phase), 3-phase 20 A main
 fuse, EV gun on the inverter RS485 bus, Tibber/B-sensor grid meter, Home Assistant over MQTT.
 
-Where it lives: `main` = v0.11 (`evgun.rs`), `feat/upstream-0.27-port` = v0.27 (`ev_ctrl.rs`).
-Per-fork history: `CHANGELOG_v0.11.md`, `CHANGELOG_v0.27.md`.
+Where it lives: `main` = v0.11 (`evgun.rs`), `feat/upstream-0.27-port` = v0.27 (`ev_ctrl.rs`), `feat/upstream-0.33.1-port` = v0.33.1 (see "Status on v0.33.1" below).
+Per-fork history: `CHANGELOG_v0.11.md`, `CHANGELOG_v0.27.md`, `CHANGELOG_v0.33.md`.
 
 Legend — **PR**: ✅ good small upstream PR · 🟡 needs design discussion · ⛔ fork-specific.
 **Check upstream**: an upstream PR since `v0.27.0` may already cover part of it — diff before porting.
@@ -136,6 +136,29 @@ Today card with daily kWh; hero flow with the EV node; Solar/EV info cards; dyna
 | Poll-thread deadlock in `poll.rs::read_once` (`family` re-locked while the guard was alive → poll thread frozen after first auto-probe) | ✅ | Upstream `v0.27.0` bug; check whether still present in `v0.33.1`. One-line fix: `let cached = *self.family.lock().unwrap();` |
 | Degraded bank (silent inverter) reported after 60 s and every 10 min | ✅ | Log-only |
 | Readiness gate no longer waits 45 s (opens in 2 s) | ✅ | |
+
+---
+
+## Status on v0.33.1 (branch `feat/upstream-0.33.1-port`, 2026-12-21)
+
+| Section | On v0.33.1 |
+|---|---|
+| 1.1 House following | Upstream `HouseFollower` (PR #47) used; fork's `FollowLoop` dropped. **Unproven on the plant** — run the bench first |
+| 1.2 Per-phase asymmetric | Upstream `phasebal.rs` used; fork allocation dropped |
+| 1.3 Main-fuse protection | Upstream `FuseGuard` used; fork's 1.2x spike cutoff dropped; EV reservation re-added in `fuse.rs` (4.2) |
+| 1.4 Derate as cap | Not ported (derate scales the follower output) |
+| 2.1 / 2.2 Graceful sleep/wake + grace | Ported (`sleep.rs`), works with upstream `inhibit()` |
+| 2.3 / 2.4 Idle sleep, target latch | Ported as `idle_sleep.rs` (upstream never sleeps in schedule overrides) |
+| 2.5 Top-balance on spread | Ported (`policy.rs`) |
+| 3.1 / 3.2 Metering, bus | Ported; merged with upstream front-of-meter car netting and fast-only sweep |
+| 3.3 SOC hundredths | Upstream |
+| 4.1 EV driver and modes | Upstream modes + Charge now; fork's `off/now/schedule` dropped. Verified `max_current` + wake-on-auto-start kept |
+| 4.2 EV ramp reservation | Ported into `fuse::allowed_charge_w` |
+| 5.1 Save only changed fields | Ported (`putConfig`) |
+| 6 HA | Grid currents, `fuse_limit`, pack temps ported; EV select = upstream's |
+| 7 Robustness | Poll deadlock fix still needed on v0.33.1 (ported); degraded-bank notes ported |
+
+PR candidates that stand alone against upstream: poll deadlock one-liner, `putConfig` diff, graceful sleep/wake (+ readiness gate), `idle_sleep.rs`, EV ramp reservation, spread top-balance.
 
 ---
 
