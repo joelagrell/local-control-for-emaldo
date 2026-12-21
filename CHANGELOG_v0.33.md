@@ -3,7 +3,17 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.33.1`** (`fbd5d1d`, 2026-12-20), with only the custom features that upstream still lacks.
 Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = v0.27 (`CHANGELOG_v0.27.md`). Function list for further re-ports: `docs/CUSTOM_FEATURES.md`.
 
-**Status:** `868/868` tests pass, `cargo fmt --check` OK, no compiler warnings (ARMv7 build not re-run since the planner and EV-schedule changes). HIL bench and a supervised live test window done (see the end of the newest sections). The battery runs v0.33 `62a9b05` (deployed 2026-12-21 05:39); the 2026-12-21 afternoon changes below are committed but **not deployed**.
+**Status:** `871/871` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 builds. HIL quick run OK (rms 4/3/2 W). The battery runs v0.33 `b817d62` (deployed 2026-12-21 14:52, derate `cell_derate_high_mv` 3150); the wake-retry commit at the end of the newest section is **not deployed**.
+
+---
+
+## 2026-12-21 (14:30) — derate sawtooth, override planning, EV node, wake retry
+
+- **Follower sawtooth from the derate (found live, fixed, deployed).** A 2 % low-cell derate (`cell_derate_high_mv` 3300, cell 3292 mV) was fed back into the follower by `clamp_to`, so the setpoint shrank by 2 % every tick (+20 W/tick) until the 3 s correction jumped it back -50 W: grid error ±50-100 W instead of ~10 W, hundreds of rate-limited writes (`min interval 1500 ms`). A derate factor is now left to the loop (`derate_feeds_back`: only blocks and absolute caps are fed back); fuse guard / hard-limit cuts are still fed back before the derate. Test `a_derate_factor_does_not_shrink_the_follower_setpoint_every_tick` (fails with the old behaviour). Live after deploy: `derate: no limit`, setpoint steady (-509, -515, -502 W), grid -9 W. Config: `cell_derate_high_mv` 3300 → 3150 (LFP; v0.11 had no derate section at all).
+- **Planner: "discharge to N %" overrides drain at the house pace unless selling** (see `docs/PLANNER_CHANGES.md`, item 3). The plan assumed the full 10.8 kW and "emptied" the pack in a quarter. Test `dpp_discharge_override_drains_at_the_house_pace_unless_selling`; `dpp_plans_around_forced_charge_and_discharge` now expects house pace.
+- **Web: the EV node vanished from the Overview when the car was idle.** The SSE state frames had no `devices`, so every frame set "no EV". `handle_sse` now adds `devices`; `renderDriverState` ignores a frame without them.
+- **Wake retry (committed after the deploy, not deployed).** If after the 45 s wait only part of the bank answers (seen 09:13: 1/3 for 16 min, gain 0.35), the switches are power-cycled once per wake before settling for the degraded bank; the setpoint gate is still closed then, so no current flows through the contactors. `wake_retry_due`, test `a_partly_silent_bank_is_power_cycled_once_per_wake`. Not tried on hardware.
+- **The 13:25 dead-man was the hands-off `auto` mode:** with `mode = auto`, empty override table and `override_default = 0x80` the policy writes nothing (by design), so the dead-man zeroes the latched setpoint after 120 s. For `auto` to follow the house set `override_default` to 101 ("cover the house").
 
 ---
 

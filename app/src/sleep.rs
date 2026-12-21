@@ -77,6 +77,9 @@ pub struct SleepController {
     /// diagnostics) can hold them on. Expires after `DEADMAN_SECS` without a
     /// refresh so a wedged caller can never keep the bleed running forever.
     hold_awake: Mutex<Option<(Instant, String)>>,
+    /// The switches were already power-cycled once during this wake because
+    /// part of the bank stayed silent (cleared when the gate opens).
+    wake_cycled: AtomicBool,
 }
 
 impl SleepController {
@@ -124,6 +127,7 @@ impl SleepController {
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            wake_cycled: AtomicBool::new(false),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -232,6 +236,7 @@ impl SleepController {
             return;
         }
         if !self.inverters_ready.swap(true, Ordering::AcqRel) {
+            self.wake_cycled.store(false, Ordering::Release);
             let elapsed = self
                 .waking_since
                 .lock()
@@ -646,7 +651,24 @@ impl SleepController {
                         .map(|b| (b.len(), b.slot_count()))
                         .unwrap_or((0, 0));
                     if connected.0 > 0 {
+                        // Part of the bank still silent: switch the inverters
+                        // off and on once before settling for a degraded bank
+                        // (seen live 2026-12-21 09:13: two of three stayed
+                        // silent after a wake and only recovered later). The
+                        // setpoint gate is still closed, so nothing flows
+                        // through the contactors while they open.
+                        let retry = writes
+                            && wake_retry_due(
+                                connected.0,
+                                connected.1,
+                                self.wake_cycled.load(Ordering::Acquire),
+                            );
                         drop(sleeping);
+                        if retry {
+                            self.wake_cycled.store(true, Ordering::Release);
+                            self.power_cycle();
+                            return;
+                        }
                         self.mark_inverters_ready(connected.0, connected.1.max(connected.0));
                         return;
                     }
@@ -725,6 +747,7 @@ impl SleepController {
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            wake_cycled: AtomicBool::new(false),
         })
     }
 
@@ -740,9 +763,24 @@ impl SleepController {
     }
 }
 
+/// A wake whose bank is only partly answering after the wait gets one
+/// power-cycle of the switches; the second time it settles for what answers.
+fn wake_retry_due(online: usize, total: usize, already_cycled: bool) -> bool {
+    !already_cycled && online > 0 && online < total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partly_silent_bank_is_power_cycled_once_per_wake() {
+        assert!(wake_retry_due(1, 3, false));
+        assert!(wake_retry_due(2, 3, false));
+        assert!(!wake_retry_due(1, 3, true), "only once per wake");
+        assert!(!wake_retry_due(3, 3, false), "a healthy bank is left alone");
+        assert!(!wake_retry_due(0, 3, false), "all silent has its own self-heal");
+    }
 
     fn fixture(tag: &str) -> (PathBuf, Arc<ConfigStore>, Arc<TelemStore>) {
         let dir = std::env::temp_dir().join(format!("emaldo-sleep-{tag}-{}", std::process::id()));
@@ -793,6 +831,7 @@ mod tests {
             last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            wake_cycled: AtomicBool::new(false),
         }
     }
 
