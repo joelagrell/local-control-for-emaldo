@@ -58,6 +58,10 @@ pub struct Poller {
 
 /// How often a port that was silent at connect time is probed again.
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// All inverters silent for this long while awake: power-cycle the switches,
+/// at most once per `SILENT_CYCLE_EVERY`.
+const SILENT_CYCLE_AFTER: Duration = Duration::from_secs(75);
+const SILENT_CYCLE_EVERY: Duration = Duration::from_secs(240);
 /// A bank missing an inverter is reported after this long, then every
 /// `DEGRADED_NOTE_EVERY`.
 const DEGRADED_NOTE_AFTER: Duration = Duration::from_secs(60);
@@ -98,6 +102,10 @@ impl Poller {
     fn run(me: &Arc<Poller>, rx: std::sync::mpsc::Receiver<Cmd>) {
         let this: &Poller = me;
         let _ = this;
+        // No inverter answering although they should be awake: since when,
+        // and when the switches were last power-cycled to get them back.
+        let mut silent_since: Option<std::time::Instant> = None;
+        let mut last_cycle: Option<std::time::Instant> = None;
         loop {
             let cfg = me.cfg.get();
             if cfg.hardware.simulate {
@@ -225,11 +233,21 @@ impl Poller {
             }
             if opened.is_empty() {
                 Poller::ensure_mcu_thread(me);
+                let since = *silent_since.get_or_insert_with(std::time::Instant::now);
+                if !boot_quiet
+                    && since.elapsed() >= SILENT_CYCLE_AFTER
+                    && last_cycle.is_none_or(|t| t.elapsed() >= SILENT_CYCLE_EVERY)
+                {
+                    last_cycle = Some(std::time::Instant::now());
+                    me.sleep.power_cycle();
+                    silent_since = Some(std::time::Instant::now());
+                }
                 // Reconnect promptly (~2-5 s) after waking from sleep instead
                 // of waiting 30 s.
                 std::thread::sleep(Duration::from_secs(if boot_quiet { 2 } else { 5 }));
                 continue;
             }
+            silent_since = None;
             let connected = opened.len();
             Poller::ensure_mcu_thread(me);
             me.telem.add_event(

@@ -307,6 +307,39 @@ impl SleepController {
         ok
     }
 
+    /// Self-heal for inverters that stay silent although their switches read
+    /// "on" (seen live 2026-12-21 after a wake: no answer for 10 minutes until
+    /// the switches were toggled by hand): switch them off, wait, switch them
+    /// on and treat it as a fresh wake. Not while sleeping or draining.
+    /// Blocks the caller for ~5 s, so it belongs on the poll thread, which has
+    /// no bus to serve at that point.
+    pub fn power_cycle(&self) -> bool {
+        if self.sleeping() || self.is_draining() {
+            return false;
+        }
+        let cfg = self.cfg.get();
+        let dir = cfg.policy.sleep.mcu_dir.clone();
+        if !cfg.control.writes_enabled || Self::nodes(&dir).is_empty() {
+            return false;
+        }
+        self.telem.add_event(
+            "warn",
+            "sleep",
+            "inverters silent although switched on: power-cycling the switches",
+        );
+        self.detach_bus_and_clear_verified();
+        if !self.drive(&dir, false) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        let on = self.drive(&dir, true);
+        self.inverters_ready.store(false, Ordering::Release);
+        *self.waking_since.lock().unwrap() = Some(Instant::now());
+        *self.last_toggle.lock().unwrap() = Some(Instant::now());
+        self.telem.update(|s| s.sleep.waking = true);
+        on
+    }
+
     /// Clear pre-sleep drain tracking state.
     fn clear_drain(&self) {
         *self.draining_since.lock().unwrap() = None;
@@ -799,6 +832,24 @@ mod tests {
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
         assert!(!telem.current().sleep.sleeping);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_inverters_are_power_cycled_and_treated_as_a_fresh_wake() {
+        let (dir, cfg, telem) = fixture("powercycle");
+        let mcu = dir.join("mcu");
+        let c = test_ctrl(cfg, telem.clone(), false);
+        assert!(c.power_cycle());
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        assert!(c.is_waking());
+        assert!(telem
+            .events()
+            .iter()
+            .any(|e| e.message.contains("power-cycling")));
+        // Not while the unit sleeps on purpose.
+        let c = test_ctrl(c.cfg.clone(), telem, true);
+        assert!(!c.power_cycle());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
