@@ -5386,7 +5386,7 @@ mod bank_tests {
             std::fs::write(
                 &cfg_path,
                 format!(
-                    r#"{{"driver": {{"control": {{"writes_enabled": {writes_enabled}}}, "policy": {{"sleep": {{"mcu_dir": "{}"}}}}}}}}"#,
+                    r#"{{"driver": {{"control": {{"writes_enabled": {writes_enabled}}}, "policy": {{"sleep": {{"mcu_dir": "{}", "min_toggle_cooldown_secs": 0}}}}}}}}"#,
                     mcu.display()
                 ),
             )

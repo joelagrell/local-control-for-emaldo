@@ -195,6 +195,11 @@ pub struct HardwareConfig {
     /// single `serial_port`. On HiSolar live: USB3, USB0, USB2.
     #[serde(default)]
     pub inverter_ports: Vec<String>,
+    /// Legacy fork compatibility: optional inverter->meter phase mapping
+    /// (`[0, 1, 2]` = inv0->L1, inv1->L2, inv2->L3). When set, used as the
+    /// fallback if `policy.phase_balance.inverter_phases` is at default.
+    #[serde(default)]
+    pub phase_map: Option<[u8; 3]>,
     /// Read-only Bmtp polling over the housekeeping MCU
     /// (`/dev/mcu1` on live, `/dev/ttymxc2` on the emulator). Off by
     /// default: the MCU is single-master and the vendor app owns it while
@@ -335,6 +340,11 @@ pub struct HardwareConfig {
     /// same time. Off by default: only one runs at a time.
     #[serde(default)]
     pub ev_allow_both: bool,
+    /// Seconds after the car starts (or its target rises) during which the
+    /// fuse balancer still reserves the car's unmet current for the battery.
+    /// 0 = never reserve; the measured grid current already contains the car.
+    #[serde(default = "default_ev_ramp_reserve")]
+    pub ev_ramp_reserve_secs: u64,
     #[serde(default = "default_fb")]
     pub framebuffer: String,
     #[serde(default = "default_true")]
@@ -669,8 +679,9 @@ impl Default for SlotBalanceConfig {
 pub const MAIN_FUSE_A_RANGE: std::ops::RangeInclusive<u32> = 6..=125;
 pub const FUSE_LIMIT_PERCENT_RANGE: std::ops::RangeInclusive<u32> = 50..=100;
 /// Highest battery charge or discharge power the system can handle (whole
-/// bank, all phases together). The hard safety limits never allow more.
-pub const MAX_BATTERY_POWER_W: i32 = 10_000;
+/// bank, all phases together: 3 × 3600 W HiSolar inverters). The hard safety
+/// limits never allow more.
+pub const MAX_BATTERY_POWER_W: i32 = 10_800;
 
 // (The fuse guard, external PV and hard-limit config shapes below are ported
 // from Hannes Westman's fork: github.com/klaparp/local-control-for-emaldo.)
@@ -925,8 +936,8 @@ impl Default for DerateConfig {
             discharge_derate_temp_high_c: 50.0,
             soc_taper_start_percent: 95.0,
             soc_full_percent: 100.0,
-            // The raw per-pack BMS SOC stalls at ~99%; treat 99.5 as "full".
-            soc_hard_stop_percent: 99.5,
+            // Allow charging all the way to 100.0%; TargetLatch + taper handles clean stop.
+            soc_hard_stop_percent: 100.0,
             soc_taper_discharge_start_percent: 10.0,
             soc_empty_percent: 3.0,
             // LFP cells sit at 3.20-3.25 V under a few kW of load even
@@ -938,7 +949,9 @@ impl Default for DerateConfig {
             // Three inverters at 3.6 kW each: the whole-bank ceiling.
             max_charge_w: 10800,
             max_discharge_w: 10800,
-            proactive_current_limit: true,
+            // Disabled by default: the 45 A bank-wide trip causes an open-MOS loop
+            // on 3-pack 15 kWh systems charging > 2.3 kW; opt-in only.
+            proactive_current_limit: false,
             current_limit_trip_a: 45.0,
             current_limit_release_a: 25.0,
             current_limit_holdoff_s: 60,
@@ -1052,6 +1065,17 @@ pub struct SleepConfig {
     /// the pre-wake window of the next non-sleep slot.
     pub doze_pv_w: f64,
     pub doze_delay_secs: u64,
+    /// Minimum seconds between inverter sleep/wake relay toggles (default
+    /// 30 s, matching the inverter startup/contactor cycle time) to prevent
+    /// rapid contactor chatter. `TargetLatch` + the 99.67 % taper already stop
+    /// 100 % SoC block flutter. Bypassed for emergency sleep (SoC <= 3 %),
+    /// dead-man, sleep disabled, boost, and active EV charging.
+    #[serde(default = "default_min_toggle_cooldown")]
+    pub min_toggle_cooldown_secs: u64,
+}
+
+fn default_min_toggle_cooldown() -> u64 {
+    30
 }
 
 impl Default for SleepConfig {
@@ -1067,6 +1091,7 @@ impl Default for SleepConfig {
             probe_secs: 120,
             doze_pv_w: 150.0,
             doze_delay_secs: 300,
+            min_toggle_cooldown_secs: default_min_toggle_cooldown(),
         }
     }
 }
@@ -1352,10 +1377,10 @@ fn default_power_scale() -> i32 {
     1
 }
 fn default_min_write_ms() -> u64 {
-    5000
+    1500
 }
 fn default_max_writes() -> u32 {
-    12
+    20
 }
 fn default_fast_verify_secs() -> u64 {
     10
@@ -1784,6 +1809,9 @@ fn default_ev_iot_button() -> String {
 fn default_ev_iot_hold() -> f64 {
     1.0
 }
+fn default_ev_ramp_reserve() -> u64 {
+    crate::ev::RAMP_RESERVE_SECS
+}
 fn default_topic_prefix() -> String {
     "emaldo/powercore".into()
 }
@@ -1860,7 +1888,7 @@ fn default_fuse_margin() -> f64 {
     1.0
 }
 fn default_meter_interval() -> u64 {
-    2
+    1
 }
 fn default_ev_port() -> String {
     "/dev/ttyCH9344USB4".into()
@@ -2131,6 +2159,7 @@ impl Default for HardwareConfig {
             mcu_sysfs: default_mcu_sysfs(),
             inverter_switches: false,
             inverter_ports: Vec::new(),
+            phase_map: None,
             mcu_protocol: false,
             mcu_port: default_mcu_port(),
             mcu_baud: default_mcu_baud(),
@@ -2169,6 +2198,7 @@ impl Default for HardwareConfig {
             ev_min_current_a: default_ev_min_current(),
             ev_charge_now_hours: default_ev_charge_now_hours(),
             ev_allow_both: false,
+            ev_ramp_reserve_secs: default_ev_ramp_reserve(),
             framebuffer: default_fb(),
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
@@ -2183,6 +2213,20 @@ impl Default for HardwareConfig {
         };
         hw.resolve();
         hw
+    }
+}
+
+impl Config {
+    /// Effective inverter-port -> meter-phase mapping (`0=L1, 1=L2, 2=L3`).
+    /// Honours `policy.phase_balance.inverter_phases` when customized, falling
+    /// back to legacy `hardware.phase_map` if present.
+    pub fn effective_inverter_phases(&self) -> [u8; 3] {
+        let pb = self.policy.phase_balance.inverter_phases;
+        if pb != [0, 1, 2] {
+            pb
+        } else {
+            self.hardware.phase_map.unwrap_or(pb)
+        }
     }
 }
 
@@ -3176,8 +3220,8 @@ mod shared_doc_tests {
     #[test]
     fn derate_and_deadman_defaults_and_parse() {
         let d = DerateConfig::default();
-        assert!(d.enabled && d.proactive_current_limit);
-        assert_eq!(d.soc_hard_stop_percent, 99.5);
+        assert!(d.enabled && !d.proactive_current_limit);
+        assert_eq!(d.soc_hard_stop_percent, 100.0);
         assert_eq!(d.max_charge_w, 10800);
         // A partial section keeps the rest of the defaults.
         let p: PolicyConfig = serde_json::from_value(

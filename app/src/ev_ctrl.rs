@@ -170,27 +170,63 @@ pub fn fuse_headroom_amps(hw: &crate::config::HardwareConfig, st: &telemetry::St
     // push the total over the fuse. The EV is capped at `fuse − reserve`.
     let usable = hw.ev_grid_fuse_a.saturating_sub(hw.ev_fuse_reserve_a);
     let cap = usable.min(ev::MAX_CURRENT_A as u32) as f64;
+
+    // 3-phase per-phase fuse protection: check the worst-loaded individual phase
+    // rather than 3-phase total watts (a single 17 A phase on a 20 A fuse must
+    // immediately throttle EV symmetrically on all 3 phases), and enforce a
+    // 1.20x hard melting-fuse spike cutoff.
+    if hw.ev_phases == 3 && st.meter.available && st.meter.current_a.iter().any(|&a| a > 0.01) {
+        let hard_spike_a = hw.ev_grid_fuse_a as f64 * 1.20;
+        let mut worst_house_a = 0.0f64;
+        for p in 0..3 {
+            let v = if st.meter.voltage_v[p] > 180.0 {
+                st.meter.voltage_v[p]
+            } else {
+                hw.ev_voltage_v.max(180) as f64
+            };
+            let grid_a = if st.meter.power_w[p] >= 0 {
+                st.meter.current_a[p].max(st.meter.power_w[p] as f64 / v)
+            } else {
+                st.meter.power_w[p] as f64 / v
+            };
+            if grid_a > hard_spike_a {
+                return Some(0);
+            }
+            let ev_a = if st.ev.current_a[p] > 0.05 {
+                st.ev.current_a[p]
+            } else if st.ev.charging_w > 50.0 {
+                st.ev.charging_w / (3.0 * v)
+            } else {
+                0.0
+            };
+            // Subtract per-phase battery charging (which yields to EV) when known.
+            let bat_w_p = if st.policy.phase_setpoints_w.len() == 3 {
+                st.policy.phase_setpoints_w[p].max(0) as f64
+            } else {
+                (st.battery.power_w.max(0.0)) / 3.0
+            };
+            let bat_a = bat_w_p / v;
+            let house_a = (grid_a - ev_a - bat_a).max(0.0);
+            if house_a > worst_house_a {
+                worst_house_a = house_a;
+            }
+        }
+        let avail_a = (usable as f64 - worst_house_a).max(0.0);
+        return Some(avail_a.floor().clamp(0.0, cap) as u8);
+    }
+
     let fuse_w = usable as f64 * watts_per_amp(hw);
-    // The household load is total consumption minus the EV's own draw. Use the
-    // derived `load` (PV + grid − battery), NOT `grid − ev`: when the battery
-    // discharges, grid import drops below the EV's draw and `grid − ev` goes
-    // negative, which would wrongly look like free headroom. `load` includes
-    // the EV, so subtracting the EV gives the rest of the house.
-    //
-    // When the B-sensor is fresh use its smoothed `net_w_avg` as the grid term
-    // (less jitter -> steadier current; the 300 W step reset keeps real jumps
-    // sharp). Falls back to the raw derived load.
-    let total = if st.load.derived {
-        st.load.net_w
+    let grid_term = if st.meter.available && st.meter.net_w_avg != 0.0 {
+        st.meter.net_w_avg
     } else {
         st.grid.net_w
     };
-    let total = if st.meter.available && st.meter.net_w_avg != 0.0 {
-        // meter.net_w_avg is the grid term; rebuild the load total around it.
-        let other = total - st.grid.net_w;
-        st.meter.net_w_avg + other
+    // Reconstruct total consumption (including EV) from the energy balance so
+    // `house_w` is independent of whether `st.load.net_w` excludes `vehicle_w`.
+    let total = if st.load.derived {
+        (st.pv.power_w + grid_term - st.battery.power_w).max(st.load.net_w + st.vehicle_w.max(0.0))
     } else {
-        total
+        grid_term
     };
     let house_w = (total - st.ev.charging_w).max(0.0);
     let headroom_w = fuse_w - house_w;
@@ -299,7 +335,8 @@ fn gate(
             return Err("no grid meter reading".into());
         }
         let total = if st.load.derived {
-            st.load.net_w
+            (st.pv.power_w + st.grid.net_w - st.battery.power_w)
+                .max(st.load.net_w + st.vehicle_w.max(0.0))
         } else {
             st.grid.net_w
         };
@@ -356,7 +393,18 @@ struct View {
 
 impl Ctx {
     fn hw(&self) -> crate::config::HardwareConfig {
-        self.cfg.get().hardware.clone()
+        let cfg = self.cfg.get();
+        let mut hw = cfg.hardware.clone();
+        // Inherit policy.fuse_limit_a / fuse_margin_a on 3-phase installations
+        // when ev_grid_fuse_a is left unset (0).
+        if hw.ev_grid_fuse_a == 0 && cfg.policy.fuse_limit_a > 0.0 {
+            hw.ev_grid_fuse_a = cfg.policy.fuse_limit_a.floor() as u32;
+            hw.ev_fuse_reserve_a = cfg.policy.fuse_margin_a.ceil().max(0.0) as u32;
+            if hw.inverter_ports.len() >= 3 && hw.ev_phases == 1 {
+                hw.ev_phases = 3;
+            }
+        }
+        hw
     }
 
     fn tz(&self) -> i32 {
@@ -412,18 +460,30 @@ impl Ctx {
             let identity_present = reading.identity.is_some();
             let present = if identity_present {
                 true
-            } else if st.sleep.sleeping {
+            } else if st.sleep.sleeping || st.sleep.waking || st.sleep.draining {
                 st.ev.present
             } else {
                 false
             };
+            let (voltage_v, current_a) = status.phase_vi();
+            let now = telemetry::now_unix();
+            let ramp_until = if !status.is_ready() {
+                0
+            } else if !st.ev.ready || view.target_current_a > st.ev.target_current_a {
+                now + hw.ev_ramp_reserve_secs.min(600)
+            } else {
+                st.ev.ramp_until
+            };
             st.ev = telemetry::EvState {
+                ramp_until,
                 available: true,
                 updated_at: reading.at,
                 online: reading.error.is_none(),
                 state: status.state,
                 ready: status.is_ready(),
                 charging_w,
+                voltage_v,
+                current_a,
                 fuse_headroom_a: 0,
                 max_current_a: status.max_current_a().unwrap_or(0),
                 serial: id.serial,
@@ -454,6 +514,8 @@ impl Ctx {
             // (see `display_car_w`).
             if hw.ev_enabled {
                 st.vehicle_w = vehicle_draw_w(charging_w, st.ocpp_ev.charging, st.ocpp_ev.power_w);
+                st.dirty_signals |= telemetry::SIG_VEH;
+                telemetry::derive_load(st);
                 // Surface the main-fuse headroom in every mode so the operator
                 // (and the UI) can see how much the fuse allows right now, not
                 // just in auto mode via `desired_current_a`.
@@ -512,6 +574,12 @@ impl Ctx {
     fn send_start(&self, hw: &crate::config::HardwareConfig, amps: u8) -> Result<(), String> {
         self.with_gun(hw, |gun| {
             gun.set_max_current(amps)?;
+            // Verify the gun latched our current limit before closing the
+            // contactor so the car can never start at a stale 16 A limit.
+            let got = gun.read_max_current_a()?;
+            if got != amps {
+                return Err(EvError::UnexpectedState(got));
+            }
             gun.start_charging()?;
             Ok(())
         })
@@ -783,7 +851,7 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             );
             (gate.allowed() && cap >= floor, cap)
         }
-        _ => (false, 0), // manual
+        _ => (false, 0),
     }
 }
 
@@ -870,6 +938,13 @@ fn auto_step(
             if let Err(reason) = check_other_charger(&hw, st)
                 .and_then(|_| gate(&hw, ctx.tz(), st, ctx.vendor_app(), true))
             {
+                if reason == "inverters not healthy" && hw.ev_require_inverters {
+                    ctx.ev_enable_sysfs(&hw);
+                    let mut s = Session::new(Phase::Waking, desired, false);
+                    s.requested_amps = desired;
+                    *session = Some(s);
+                    return Some("waking inverters for EV session".to_string());
+                }
                 return Some(reason);
             }
             let sent = ctx.send_start(&hw, desired);
@@ -909,6 +984,19 @@ fn watchdog_stop(ctx: &Ctx, session: &mut Session, reason: &str, source: &str) -
 
 fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let hw = ctx.hw();
+    let st_pre = ctx.telem.current();
+    // Skip polling the EV-gun UART while the inverters are sleeping, draining
+    // into sleep or still booting after a wake, and no EV session is active —
+    // the gun board is unpowered until the inverters are up and AC output is
+    // enabled, so polling would only log a false offline warning.
+    if (st_pre.sleep.sleeping
+        || st_pre.sleep.waking
+        || st_pre.sleep.draining
+        || st_pre.policy.reason.starts_with("sleep:"))
+        && session.is_none()
+    {
+        return;
+    }
     let reading = ev::read_once(
         &hw.ev_port,
         hw.ev_baud,
@@ -917,10 +1005,11 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let st = ctx.telem.current();
     let mode = hw.ev_charge_mode.clone();
     let (auto_charge, auto_amps) = auto_target(&hw, ctx.tz(), &st);
-    // `desired` is what the UI shows as the target the policy wants. In auto
-    // modes it is the mode's current; in manual it is the surplus view.
+    // `desired` is what the UI shows as the target the policy wants. In
+    // `manual` mode keep `desired = 0` so `sleep.rs` doesn't keep the
+    // inverters awake when no EV session is wanted.
     let desired = if mode == "manual" {
-        desired_amps(&hw, &st)
+        0
     } else if auto_charge {
         auto_amps
     } else {
@@ -993,34 +1082,45 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // Bring the rail + EV LEDs up the vendor way (sysfs) and keep
                 // re-asserting it (sleep may still be dropping it until the
                 // EV-busy signal is seen). Once the inverters are healthy,
-                // start the gun. Give up after a minute.
-                ctx.ev_enable_sysfs(&hw);
+                // start the gun. Give up after a minute. Only assert inverter
+                // sysfs + 0x0FD3=1 while the gun is still unreachable; once it
+                // answers serial, stop spamming the inverter Modbus bus.
+                if reading.error.is_some() {
+                    ctx.ev_enable_sysfs(&hw);
+                }
                 let settled =
                     telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
                 if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
                     s.phase = Phase::Stopping;
                     s.target_amps = 0;
                     blocked = Some("gave up waiting for inverters to power the EV gun".to_string());
-                } else if settled && gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok() {
-                    let start_amps = match fuse_headroom_amps(&hw, &st) {
-                        Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
-                        None => s.requested_amps,
-                    };
-                    let sent = ctx.send_start(&hw, start_amps);
-                    journal_send(
-                        ctx,
-                        "ev_gun_start",
-                        start_amps as i32,
-                        "policy",
-                        &sent,
-                        "inverters awake",
-                    );
-                    if sent.is_ok() {
-                        s.phase = Phase::Starting;
-                        s.target_amps = start_amps;
-                        s.started_at = telemetry::now_unix();
-                    } else if let Err(e) = sent {
-                        blocked = Some(format!("start after wake failed: {e}"));
+                } else if settled {
+                    match gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false) {
+                        Ok(()) => {
+                            let start_amps = match fuse_headroom_amps(&hw, &st) {
+                                Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
+                                None => s.requested_amps,
+                            };
+                            let sent = ctx.send_start(&hw, start_amps);
+                            journal_send(
+                                ctx,
+                                "ev_gun_start",
+                                start_amps as i32,
+                                "policy",
+                                &sent,
+                                "inverters awake",
+                            );
+                            if sent.is_ok() {
+                                s.phase = Phase::Starting;
+                                s.target_amps = start_amps;
+                                s.started_at = telemetry::now_unix();
+                            } else if let Err(e) = sent {
+                                blocked = Some(format!("start after wake failed: {e}"));
+                            }
+                        }
+                        Err(why) => {
+                            blocked = Some(format!("waking: {why}"));
+                        }
                     }
                 }
             } else if *error_streak >= WATCHDOG_MISSES {

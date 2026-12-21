@@ -23,6 +23,9 @@ pub const REG_START: u8 = 0x30;
 pub const REG_STOP: u8 = 0x31;
 pub const REG_MAX_CURRENT: u8 = 0x32;
 pub const MIN_CURRENT_A: u8 = 6;
+/// How long the fuse balancer keeps the car's not-yet-flowing current reserved
+/// after the car starts drawing (or its target is raised).
+pub const RAMP_RESERVE_SECS: u64 = 45;
 pub const MAX_CURRENT_A: u8 = 16;
 const TEXT_RECORD_LEN: usize = 13;
 
@@ -269,6 +272,31 @@ impl GunStatus {
         }
         Some(p)
     }
+
+    /// Per-phase voltages and currents `([V1, V2, V3], [I1, I2, I3])` decoded
+    /// from the six measurement records, or zeros when idle / invalid.
+    pub fn phase_vi(&self) -> ([f64; 3], [f64; 3]) {
+        if !self.measurements_valid {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let f = |r: [u8; 4]| f32::from_be_bytes(r) as f64;
+        let m = &self.measurements;
+        let mut vv = [0.0; 3];
+        let mut ii = [0.0; 3];
+        for phase in 0..3 {
+            let v = f(m[phase * 2]);
+            let i = f(m[phase * 2 + 1]);
+            if v.is_finite()
+                && i.is_finite()
+                && (0.0..=400.0).contains(&v)
+                && (0.0..=80.0).contains(&i)
+            {
+                vv[phase] = v;
+                ii[phase] = i;
+            }
+        }
+        (vv, ii)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -392,6 +420,12 @@ impl EvGun {
 
     pub fn set_max_current(&mut self, amps: u8) -> Result<Response, EvError> {
         self.transact(&set_max_current(amps)?)
+    }
+
+    /// Read back the gun's configured maximum current register (`0x32`).
+    pub fn read_max_current_a(&mut self) -> Result<u8, EvError> {
+        let resp = self.transact(&read_max_current())?;
+        resp.data.first().copied().ok_or(EvError::BadLength)
     }
 
     pub fn start_charging(&mut self) -> Result<Response, EvError> {

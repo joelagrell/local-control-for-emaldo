@@ -65,8 +65,10 @@ pub fn decode_block(at: u64, regs: &[u16]) -> Option<MeterReading> {
         r.power_w[i] = s16(regs[6 + i]);
     }
     r.total_w = r.power_w.iter().sum();
-    r.import_w = r.power_w.iter().map(|p| (*p).max(0)).sum();
-    r.export_w = r.power_w.iter().map(|p| (-*p).max(0)).sum();
+    // 3-phase vector-sum net metering: matches utility billing / Tibber Pulse
+    // and eliminates phantom simultaneous import+export across phases.
+    r.import_w = r.total_w.max(0);
+    r.export_w = (-r.total_w).max(0);
     Some(r)
 }
 
@@ -94,6 +96,10 @@ pub fn read_once(port: &str, baud: u32, slave: u8, timeout_ms: u64) -> Option<Me
     // TotalPower at 0x6A -> index 9; GridFrequency at 0x77 -> index 22.
     if words.len() >= 10 {
         r.total_reg_w = s16(words[9]);
+        if r.total_reg_w != 0 || r.total_w == 0 {
+            r.import_w = r.total_reg_w.max(0);
+            r.export_w = (-r.total_reg_w).max(0);
+        }
     }
     if words.len() >= 23 {
         r.freq_hz = words[22] as f64 / 100.0;
@@ -108,6 +114,18 @@ pub struct Counters {
     pub day: String,
     pub import_wh: f64,
     pub export_wh: f64,
+    #[serde(default)]
+    pub house_wh: f64,
+    #[serde(default)]
+    pub ev_wh: f64,
+    #[serde(default)]
+    pub bat_charge_wh: f64,
+    #[serde(default)]
+    pub bat_discharge_wh: f64,
+    #[serde(default)]
+    pub pv_wh: f64,
+    #[serde(default)]
+    pub seeded_flows: bool,
     pub last_at: u64,
     /// Most recent reading (also shown in the UI / MQTT).
     pub reading: MeterReading,
@@ -120,6 +138,13 @@ impl Counters {
             self.day = d;
             self.import_wh = 0.0;
             self.export_wh = 0.0;
+            self.house_wh = 0.0;
+            self.ev_wh = 0.0;
+            self.bat_charge_wh = 0.0;
+            self.bat_discharge_wh = 0.0;
+            self.pv_wh = 0.0;
+            self.seeded_flows = true;
+            self.last_at = 0;
         }
     }
 
@@ -127,7 +152,23 @@ impl Counters {
     /// `extra_car_w` is the average draw of a wallbox wired in front of the
     /// meter: real upstream import the meter cannot see, so it nets against
     /// the export first and any remainder counts as import.
+    #[allow(dead_code)]
     pub fn integrate(&mut self, r: &MeterReading, offset: i64, extra_car_w: f64) {
+        self.integrate_with_flows(r, offset, 0.0, 0.0, 0.0, 0.0, extra_car_w);
+    }
+
+    /// Integrate grid reading plus live house/EV/battery/PV flows (W).
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_with_flows(
+        &mut self,
+        r: &MeterReading,
+        offset: i64,
+        house_w: f64,
+        ev_w: f64,
+        bat_w: f64,
+        pv_w: f64,
+        extra_car_w: f64,
+    ) {
         self.roll_if_needed(r.at, offset);
         if self.last_at > 0 && r.at > self.last_at {
             let dt_h = (r.at - self.last_at) as f64 / 3600.0;
@@ -140,9 +181,49 @@ impl Counters {
             let offset_export = exp.min(car);
             self.import_wh += (imp + car - offset_export) * dt_h;
             self.export_wh += (exp - offset_export) * dt_h;
+            self.house_wh += house_w.max(0.0) * dt_h;
+            self.ev_wh += ev_w.max(0.0) * dt_h;
+            self.bat_charge_wh += bat_w.max(0.0) * dt_h;
+            self.bat_discharge_wh += (-bat_w).max(0.0) * dt_h;
+            self.pv_wh += pv_w.max(0.0) * dt_h;
         }
         self.last_at = r.at;
         self.reading = r.clone();
+    }
+
+    /// One-time seed of today's flow counters from `history.jsonl` if we
+    /// upgraded mid-day with existing grid counters but zero flow totals.
+    pub fn seed_flows_from_history(&mut self, dir: &Path, now: u64, offset: i64) {
+        let today = crate::timectl::date_string(now as i64, offset);
+        if self.day != today {
+            self.roll_if_needed(now, offset);
+            return;
+        }
+        if self.seeded_flows {
+            return;
+        }
+        self.seeded_flows = true;
+        if self.house_wh > 0.0 || self.bat_charge_wh > 0.0 || self.bat_discharge_wh > 0.0 {
+            return;
+        }
+        let samples = crate::history::load(dir);
+        let today_samples: Vec<_> = samples
+            .into_iter()
+            .filter(|s| crate::timectl::date_string(s.t, offset) == today)
+            .collect();
+        for w in today_samples.windows(2) {
+            let dt_h = ((w[1].t - w[0].t).max(0) as f64 / 3600.0).min(0.25);
+            let h = ((w[0].load - w[0].veh).max(0.0) + (w[1].load - w[1].veh).max(0.0)) / 2.0;
+            let ev = (w[0].veh.max(0.0) + w[1].veh.max(0.0)) / 2.0;
+            let bc = (w[0].bat.max(0.0) + w[1].bat.max(0.0)) / 2.0;
+            let bd = ((-w[0].bat).max(0.0) + (-w[1].bat).max(0.0)) / 2.0;
+            let pv = (w[0].pv.max(0.0) + w[1].pv.max(0.0)) / 2.0;
+            self.house_wh += h * dt_h;
+            self.ev_wh += ev * dt_h;
+            self.bat_charge_wh += bc * dt_h;
+            self.bat_discharge_wh += bd * dt_h;
+            self.pv_wh += pv * dt_h;
+        }
     }
 
     fn path(dir: &Path) -> std::path::PathBuf {
@@ -163,14 +244,13 @@ impl Counters {
     }
 }
 
-/// Pace of the meter reads. The fuse guard needs fresh per-phase samples;
-/// the counter file keeps the configured pace to spare the flash.
-/// (5 s sampling ported from Hannes Westman's fork.)
-const SAMPLE_SECS: u64 = 5;
+/// Minimum interval between persisting `meter-counters.json` to eMMC flash,
+/// so 1 s B-sensor polling never wears out flash storage.
+const STORE_MIN_SECS: u64 = 30;
 
-/// Background sampler: reads the meter every `SAMPLE_SECS`, integrates
-/// energy, publishes grid/load + counters into telemetry, and saves the
-/// counters to disk every `interval_secs`.
+/// Background sampler: reads the meter every `interval_secs.clamp(1, 60)` s,
+/// integrates energy, publishes grid/load + counters into telemetry, and saves
+/// `meter-counters.json` at most every `STORE_MIN_SECS` (or on midnight rollover).
 pub fn start(
     dir: std::path::PathBuf,
     port: String,
@@ -180,49 +260,70 @@ pub fn start(
     tz_offset: i64,
     telem: std::sync::Arc<crate::telemetry::Store>,
 ) {
+    let sample_secs = interval_secs.clamp(1, 60);
+    let store_secs = interval_secs.max(STORE_MIN_SECS);
     std::thread::Builder::new()
         .name("meter".into())
         .spawn(move || {
             let mut counters = Counters::load(&dir);
+            counters.seed_flows_from_history(&dir, crate::telemetry::now_unix(), tz_offset);
             crate::slotnet::init(&dir);
             let mut misses = 0u32;
             let mut stored_at = 0u64;
             // Rolling window for net_w_avg (median-of-3 + 3-sample mean) with a
-            // fast reset on large real steps (Joel Agrell's fork approach).
+            // fast reset on real steps, plus single-layer 3-sample per-phase avg.
             let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
             let mut smooth = 0.0f64;
             let mut prev_car = 0.0f64;
+            let mut phase_buf: [std::collections::VecDeque<f64>; 3] = Default::default();
+            let mut phase_avg = [0.0f64; 3];
             loop {
+                let t0 = std::time::Instant::now();
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
                         if misses >= 3 {
                             telem.add_event("info", "meter", format!("{port} available again"));
                         }
                         misses = 0;
+                        let st_now = telem.current();
                         // A wallbox wired in front of the meter draws real
                         // grid energy the meter cannot see: it nets into the
                         // bought/sold ledgers (trapezoid over the car too).
-                        let car_w = {
-                            let st = telem.current();
-                            crate::telemetry::display_car_w(&st)
-                        };
-                        counters.integrate(&r, tz_offset, (prev_car + car_w) / 2.0);
+                        let car_w = crate::telemetry::display_car_w(&st_now);
+                        let prev_day = counters.day.clone();
+                        counters.integrate_with_flows(
+                            &r,
+                            tz_offset,
+                            st_now.load.net_w,
+                            st_now.vehicle_w,
+                            st_now.battery.power_w,
+                            st_now.pv.power_w,
+                            (prev_car + car_w) / 2.0,
+                        );
                         prev_car = car_w;
-                        if r.at.saturating_sub(stored_at) >= interval_secs {
+                        if counters.day != prev_day
+                            || r.at.saturating_sub(stored_at) >= store_secs
+                        {
                             counters.store(&dir);
                             stored_at = r.at;
                         }
-                        let net = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+                        let net = if r.total_reg_w != 0 {
+                            r.total_reg_w as f64
+                        } else {
+                            r.total_w as f64
+                        };
                         smooth = smooth_net(&mut recent, net, smooth);
+                        for p in 0..3 {
+                            phase_avg[p] =
+                                smooth_phase(&mut phase_buf[p], r.power_w[p] as f64, phase_avg[p]);
+                        }
                         // Quarter-hour table: the phase-summed net, split
                         // into import and export inside each slot. The car's
                         // own draw nets in the same way.
-                        let (aim, spot) = {
-                            let st = telem.current();
-                            (st.policy.zero_aim, crate::history::spot_now(&st, r.at as i64))
-                        };
+                        let aim = st_now.policy.zero_aim;
+                        let spot = crate::history::spot_now(&st_now, r.at as i64);
                         let slot = crate::slotnet::note(&dir, r.at, net + car_w, aim, spot);
-                        publish(&telem, &counters, &r, smooth, slot.as_ref());
+                        publish(&telem, &counters, &r, smooth, phase_avg, slot.as_ref());
                     }
                     None => {
                         misses += 1;
@@ -235,27 +336,30 @@ pub fn start(
                         }
                     }
                 }
-                // [gridrewards] seam: a real-time rehearsal on the inverter
-                // bus asks for 1 s AC grid-power resolution on this separate
-                // meter UART; counter flash writes still honour interval_secs.
+                // [gridrewards] seam: a real-time rehearsal asks for 1 s AC
+                // grid-power resolution; counter flash writes still honour
+                // store_secs.
                 let pace = if telem.current().control.fast_meter_poll {
                     1
                 } else {
-                    SAMPLE_SECS
+                    sample_secs
                 };
-                std::thread::sleep(Duration::from_secs(pace));
+                let target = Duration::from_secs(pace);
+                let wait = target
+                    .saturating_sub(t0.elapsed())
+                    .max(Duration::from_millis(200));
+                std::thread::sleep(wait);
             }
         })
         .expect("spawn meter sampler");
 }
 
 /// Rolling net smoothing: keep the last 3 raw samples, take their median (to
-/// drop a single spike/dropout) then blend with the newest sample. A large
-/// real step (>300 W away from the current smoothed value) resets the window
-/// so we react immediately to genuine load changes while ignoring one-off
-/// glitches. (Ported from Joel Agrell's fork.)
+/// drop a single spike/dropout) then blend with the newest sample. A real step
+/// (>180 W away from the current smoothed value) resets the window so 1 s
+/// sampling reacts immediately to genuine load changes while rejecting glitches.
 fn smooth_net(recent: &mut std::collections::VecDeque<f64>, net: f64, prev_avg: f64) -> f64 {
-    const STEP_RESET_W: f64 = 300.0;
+    const STEP_RESET_W: f64 = 180.0;
     if (net - prev_avg).abs() > STEP_RESET_W {
         recent.clear();
     }
@@ -269,11 +373,26 @@ fn smooth_net(recent: &mut std::collections::VecDeque<f64>, net: f64, prev_avg: 
     (median + net) / 2.0
 }
 
+/// Single-layer 3-sample rolling average per phase for asymmetric discharge
+/// allocation, with a >250 W single-phase step reset (no double filtering).
+fn smooth_phase(buf: &mut std::collections::VecDeque<f64>, val: f64, prev_avg: f64) -> f64 {
+    const PHASE_STEP_W: f64 = 250.0;
+    if !buf.is_empty() && (val - prev_avg).abs() > PHASE_STEP_W {
+        buf.clear();
+    }
+    buf.push_back(val);
+    while buf.len() > 3 {
+        buf.pop_front();
+    }
+    buf.iter().sum::<f64>() / buf.len() as f64
+}
+
 fn publish(
     telem: &crate::telemetry::Store,
     c: &Counters,
     r: &MeterReading,
     net_w_avg: f64,
+    power_w_avg: [f64; 3],
     slot: Option<&crate::slotnet::Slot>,
 ) {
     telem.update(|st| {
@@ -291,6 +410,8 @@ fn publish(
                 r.total_w as f64
             },
             net_w_avg,
+            power_w_avg,
+            power_w_avg_ready: true,
             freq_hz: r.freq_hz,
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
@@ -300,13 +421,18 @@ fn publish(
             slot_export_wh: slot.map(|s| s.export_wh).unwrap_or(0.0),
             slot_net_wh: slot.map(|s| s.net_wh()).unwrap_or(0.0),
         };
+        st.today_energy = crate::telemetry::TodayEnergy {
+            day: c.day.clone(),
+            house_kwh: c.house_wh / 1000.0,
+            ev_kwh: c.ev_wh / 1000.0,
+            grid_import_kwh: c.import_wh / 1000.0,
+            grid_export_kwh: c.export_wh / 1000.0,
+            bat_charge_kwh: c.bat_charge_wh / 1000.0,
+            bat_discharge_kwh: c.bat_discharge_wh / 1000.0,
+            pv_kwh: c.pv_wh / 1000.0,
+        };
         // Mirror the meter into the main grid view while no fresher
-        // MCU/inverter power reading exists. This used to be gated on
-        // "import == 0 && export == 0", which froze st.grid at the FIRST
-        // mirrored value forever — the optimizer then steered with
-        // hours-old grid/load data (live 2026-11-30: grid pinned at 545 W
-        // through an 8 kW charge). Source-aware instead: the MCU path
-        // wins only while it is actually delivering.
+        // MCU/inverter power reading exists.
         let mcu_fresh = st.grid.source == "mcu" && r.at.saturating_sub(st.grid.updated_at) < 60;
         if !mcu_fresh {
             st.grid.import_w = r.import_w as f64;
@@ -318,6 +444,7 @@ fn publish(
             };
             st.grid.source = "meter".into();
             st.grid.updated_at = r.at;
+            st.dirty_signals |= crate::telemetry::SIG_GRID;
         }
         crate::telemetry::derive_load(st);
     });
@@ -337,9 +464,33 @@ mod tests {
         assert!((r.voltage_v[0] - 232.7).abs() < 0.01);
         assert!((r.current_a[2] - 3.08).abs() < 0.01);
         assert_eq!(r.power_w, [-35, -43, 586]);
-        assert_eq!(r.import_w, 586);
-        assert_eq!(r.export_w, 78);
+        // 3-phase vector-sum net metering: (-35 - 43 + 586) = +508 W import, 0 W export.
+        assert_eq!(r.import_w, 508);
+        assert_eq!(r.export_w, 0);
         assert_eq!(r.total_w, 508);
+    }
+
+    #[test]
+    fn vector_sum_eliminates_phantom_cross_phase_energy() {
+        // Skewed house load compensated by symmetric battery discharge: net = 0 W.
+        let regs = [
+            2300u16,
+            2300,
+            2300,
+            100,
+            100,
+            200,
+            (-300i16) as u16,
+            (-300i16) as u16,
+            600,
+            0,
+            0,
+            0,
+        ];
+        let r = decode_block(2000, &regs).unwrap();
+        assert_eq!(r.total_w, 0);
+        assert_eq!(r.import_w, 0);
+        assert_eq!(r.export_w, 0);
     }
 
     #[test]

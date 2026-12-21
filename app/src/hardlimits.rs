@@ -69,8 +69,8 @@ impl HardLimits {
     pub fn validate(&self) -> Result<(), String> {
         let check = |ok: bool, message: &str| if ok { Ok(()) } else { Err(message.to_string()) };
         check(
-            (5.0..=50.0).contains(&self.min_soc_percent),
-            "minimum battery level must be 5..50 %",
+            (2.0..=50.0).contains(&self.min_soc_percent),
+            "minimum battery level must be 2..50 %",
         )?;
         check(
             (50.0..=100.0).contains(&self.max_soc_percent),
@@ -90,7 +90,7 @@ impl HardLimits {
         )?;
         check(
             (0..=MAX_BATTERY_POWER_W).contains(&self.max_power_w),
-            "maximum power must be 0..10000 W",
+            "maximum power must be 0..10800 W",
         )
     }
 
@@ -453,8 +453,8 @@ mod tests {
         assert_eq!(l.gate(-3000, Some(95.0)).0, -3000);
         assert_eq!(l.gate(-3000, Some(10.0)).0, 0);
         assert_eq!(l.gate(3000, Some(10.0)).0, 3000);
-        assert_eq!(l.gate(20_000, Some(50.0)).0, 10_000);
-        assert_eq!(l.gate(-20_000, Some(50.0)).0, -10_000);
+        assert_eq!(l.gate(20_000, Some(50.0)).0, 10_800);
+        assert_eq!(l.gate(-20_000, Some(50.0)).0, -10_800);
         assert_eq!(l.gate(3000, None).0, 0);
         assert_eq!(l.gate(0, None), (0, None));
     }
@@ -480,7 +480,7 @@ mod tests {
             (10.0, 95.0)
         );
         assert_eq!(p.optimizer.full_charge_interval_days, 0);
-        assert_eq!(p.charge_limit_w, 10_000);
+        assert_eq!(p.charge_limit_w, 10_800);
         assert!(p.fuse_guard.enabled);
         assert_eq!(
             (p.fuse_guard.limit_percent, p.fuse_guard.main_fuse_a),

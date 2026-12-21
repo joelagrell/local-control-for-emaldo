@@ -56,6 +56,31 @@ async function call(path, body) {
   return { status: r.status, ok: r.ok, j };
 }
 
+/// Save only what this page changed. A whole-document save from a page that
+/// has been open for hours silently reverts everything edited elsewhere in the
+/// meantime (schedule, EV mode, markers). The changed leaves are sent as
+/// dotted-key patches, which the server merges into its live config.
+/// `base` is the document `c` was derived from (defaults to the page's CFG).
+function diffLeaves(base, cur, path, out) {
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (isObj(cur)) {
+    for (const k of Object.keys(cur)) {
+      diffLeaves(isObj(base) ? base[k] : undefined, cur[k], path ? path + "." + k : k, out);
+    }
+  } else if (cur !== undefined && JSON.stringify(base) !== JSON.stringify(cur)) {
+    out[path] = cur;
+  }
+}
+
+async function putConfig(c, base) {
+  const patch = {};
+  diffLeaves(base || CFG || {}, c, "", patch);
+  const keys = Object.keys(patch);
+  if (!keys.length) return call("/api/v1/config");
+  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", { config: c });
+  return call("/api/v1/config", patch);
+}
+
 function msg(id, text, cls) {
   const e = $(id);
   if (!e) return;
@@ -1710,11 +1735,24 @@ function renderDriverState(st) {
   refreshRate();
   refreshSavings();
   renderBoost(pol);
+  const te = st.today_energy || {};
+  const gIn = te.grid_import_kwh ?? (st.meter && st.meter.import_kwh) ?? 0;
+  const gOut = te.grid_export_kwh ?? (st.meter && st.meter.export_kwh) ?? 0;
+  const gDiff = gIn - gOut;
+  const bChg = te.bat_charge_kwh || 0;
+  const bDis = te.bat_discharge_kwh || 0;
+  const bDiff = bChg - bDis;
+  const pvToday = te.pv_kwh || 0;
+  const pvFc = st.solar && st.solar.kwp ? " (forecast " + (st.solar.today_kwh || 0).toFixed(1) + " kWh)" : "";
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
       ? fmtPrice(st.prices.next_slots[0].eur_kwh) : "–"],
-    ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
+    ["house", (te.house_kwh || 0).toFixed(2) + " kWh"],
+    ["EV charger", (te.ev_kwh || 0).toFixed(2) + " kWh"],
+    ["grid (in / out / diff)", gIn.toFixed(2) + " / " + gOut.toFixed(2) + " (" + (gDiff >= 0 ? "+" : "") + gDiff.toFixed(2) + ") kWh"],
+    ["battery (chg / dis / diff)", bChg.toFixed(2) + " / " + bDis.toFixed(2) + " (" + (bDiff >= 0 ? "+" : "") + bDiff.toFixed(2) + ") kWh"],
+    ["solar", pvToday.toFixed(2) + " kWh" + pvFc],
   ]);
   $("conn").innerHTML = kv([
     ["MCU", (st.mcu && st.mcu.present) ? "present" : "absent"],
@@ -1982,6 +2020,7 @@ async function loadEvConfig() {
   if ($("ev_sched_mode")) $("ev_sched_mode").value = hw.ev_sched_mode || "follow_schedule";
   if ($("ev_outside_mode")) $("ev_outside_mode").value = hw.ev_outside_mode || "not_high";
   if ($("ev_charge_now_h")) $("ev_charge_now_h").value = hw.ev_charge_now_hours ?? 4;
+  if ($("ev_ramp_reserve")) $("ev_ramp_reserve").value = hw.ev_ramp_reserve_secs ?? 45;
   if ($("ev_iot_button")) $("ev_iot_button").value = hw.ev_iot_button || "off";
   if ($("ev_iot_hold")) $("ev_iot_hold").value = (hw.ev_iot_hold_s ?? 1.0);
   applyEvUi(mode);
@@ -2024,10 +2063,11 @@ async function evSaveConfig() {
     ev_sched_mode: $("ev_sched_mode") ? $("ev_sched_mode").value : "follow_schedule",
     ev_outside_mode: $("ev_outside_mode") ? $("ev_outside_mode").value : "not_high",
     ev_charge_now_hours: Math.max(1, Math.min(24, +$("ev_charge_now_h").value || 4)),
+    ev_ramp_reserve_secs: $("ev_ramp_reserve") ? Math.max(0, Math.round(+$("ev_ramp_reserve").value || 0)) : 45,
     ev_iot_button: $("ev_iot_button") ? $("ev_iot_button").value : "off",
     ev_iot_hold_s: $("ev_iot_hold") ? (+$("ev_iot_hold").value || 1.0) : 1.0,
   });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, r0.j);
   const j = r.j || {};
   msg("ev_settings_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   if (r.ok) { CFG = c; applyEvUi($("ev_mode").value); loadStatus(); }
@@ -3546,7 +3586,17 @@ async function loadSchedule() {
     lab.textContent = hhmm(i) + "–" + hhmm(i + 1);
     const sel = document.createElement("select");
     ACTIONS.forEach((a) => { const o = document.createElement("option"); o.value = a; o.textContent = ACTION_LABEL[a] || a; sel.appendChild(o); });
-    sel.value = (j.labels || [])[i] || "none";
+    const rawLabel = (j.labels || [])[i] || "none";
+    const key = rawLabel.split(" ")[0];
+    if (ACTIONS.includes(key)) {
+      sel.value = key;
+    } else {
+      const custom = document.createElement("option");
+      custom.value = String(code);
+      custom.textContent = rawLabel;
+      sel.appendChild(custom);
+      sel.value = String(code);
+    }
     sel.title = `slot ${i} (${hhmm(i)}–${hhmm(i + 1)}) code 0x${code.toString(16)}`;
     cell.appendChild(lab);
     cell.appendChild(sel);
@@ -3561,7 +3611,7 @@ async function loadSchedule() {
 }
 
 async function saveSchedule() {
-  const slots = slotSelects().map((s) => s.value);
+  const slots = slotSelects().map((s) => (/^\d+$/.test(s.value) ? Number(s.value) : s.value));
   if (!slots.length) { msg("sched-msg", "no slots loaded", "warn"); return; }
   msg("sched-msg", "writing…");
   // Driver role: the table is on when any quarter-hour is set; an override
@@ -4215,15 +4265,6 @@ async function saveSettings() {
   if (!CFG) return;
   readPlannerSettings();
   const c = JSON.parse(JSON.stringify(CFG));
-  // The schedule and the mode may have changed since this page loaded the
-  // settings; keep the engine's current ones instead of the old copy.
-  const fresh = await call("/api/v1/config");
-  if (fresh.ok && fresh.j && fresh.j.policy) {
-    for (const k of ["mode", "manual_schedule", "override_slots", "override_repeat", "override_until", "override_high",
-      "override_low", "override_default", "override_set_by", "override_set_at"]) {
-      if (k in fresh.j.policy) c.policy[k] = fresh.j.policy[k];
-    }
-  }
   const b = (id) => $(id).value === "true";
   const n = (id, d) => { const v = parseFloat($(id).value); return isNaN(v) ? d : v; };
   c.mqtt = Object.assign(c.mqtt || {}, {
@@ -4420,7 +4461,7 @@ async function saveSettings() {
       unit_id: Math.max(1, Math.min(247, Math.round(n("cfg_extpv_unit", 1)))),
     };
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   // The OCPP settings are saved by their own endpoint and read back from the
@@ -4790,7 +4831,7 @@ async function wzApply() {
   if (WZ.broker) {
     c.mqtt = Object.assign(c.mqtt || {}, $("wz_ha").checked ? { broker_url: WZ.broker, ha_discovery: true } : { broker_url: "" });
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, fresh.j);
   if (!r.ok) { msg("wz_msg", "failed: " + ((r.j && r.j.error) || r.status), "warn"); return; }
   let note = "done";
   if (dk && $("wz_owner").value && (!OWNERS || OWNERS.includes($("wz_owner").value.trim()))) {
@@ -5037,7 +5078,7 @@ async function applyPolicy() {
   if (clearTable) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
   if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   msg("p-msg", r.ok ? "applied — " + (manualSchedule ? "Manual schedule" : mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
   planAppying = false;

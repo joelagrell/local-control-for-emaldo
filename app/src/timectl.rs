@@ -60,7 +60,24 @@ pub fn ymd_to_unix_days_from_str(s: &str) -> Option<i64> {
     Some(ymd_to_unix_days(y, m, d))
 }
 
+/// Sentinel offset instructing `date_string` to resolve local midnight via
+/// OS `localtime_r` (DST-safe across CET/CEST transitions).
+pub const USE_OS_LOCALTIME: i64 = i64::MIN;
+
 pub fn date_string(ts: i64, local_offset_secs: i64) -> String {
+    if local_offset_secs == USE_OS_LOCALTIME {
+        unsafe {
+            let tt = ts as libc::time_t;
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&tt, &mut tm);
+            return format!(
+                "{:04}-{:02}-{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday
+            );
+        }
+    }
     let (y, m, d) = unix_to_ymd(ts + local_offset_secs);
     format!("{y:04}-{m:02}-{d:02}")
 }

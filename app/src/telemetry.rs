@@ -252,6 +252,15 @@ pub struct SleepInfo {
     pub enabled: bool,
     /// Inverters are currently asserted off.
     pub sleeping: bool,
+    /// Inverters have been switched on and are booting / waiting for Modbus ready.
+    #[serde(default)]
+    pub waking: bool,
+    /// Pre-sleep drain: clamping setpoint to 0 W and waiting for confirmation before opening contactors.
+    #[serde(default)]
+    pub draining: bool,
+    /// Remaining seconds in the anti-pendling grace period when a toggle is deferred (0 = none).
+    #[serde(default)]
+    pub grace_remaining_secs: u64,
     pub reason: String,
     pub since: u64,
 }
@@ -434,11 +443,17 @@ pub struct MeterState {
     pub export_w: f64,
     /// Signed net (+ = import).
     pub net_w: f64,
-    /// Smoothed signed net over the last few 2 s samples (+ = import), with a
+    /// Smoothed signed net over the last few 1-2 s samples (+ = import), with a
     /// fast reset on large real steps. Use this for control decisions; the raw
     /// `net_w` is kept for fast spike detection. (Smoothing from Joel Agrell's
     /// fork.)
     pub net_w_avg: f64,
+    /// Single-layer 3-sample rolling average of signed per-phase power [L1, L2, L3] (W).
+    #[serde(default)]
+    pub power_w_avg: [f64; 3],
+    /// True once `power_w_avg` has received at least one meter sample.
+    #[serde(default)]
+    pub power_w_avg_ready: bool,
     pub freq_hz: f64,
     /// Local day the counters cover.
     pub day: String,
@@ -468,6 +483,12 @@ pub struct EvState {
     pub ready: bool,
     /// Charging power measured by the gun (Σ phase V·I), 0 when not charging.
     pub charging_w: f64,
+    /// Per-phase EV voltage [L1, L2, L3] (V), 0 when idle.
+    #[serde(default)]
+    pub voltage_v: [f64; 3],
+    /// Per-phase EV current [L1, L2, L3] (A), 0 when idle.
+    #[serde(default)]
+    pub current_a: [f64; 3],
     /// Amperes the main-fuse limiter allows right now (house load already
     /// subtracted), independent of mode. `None`/0 when no fuse is configured.
     pub fuse_headroom_a: u8,
@@ -489,6 +510,11 @@ pub struct EvState {
     /// Charge mode: manual | pv_excess | cheapest | scheduled.
     pub mode: String,
     pub session_started_at: u64,
+    /// Unix time until which the unmet part of `target_current_a` is reserved
+    /// for the battery balancer. Armed when the gun reports the car active (or
+    /// the target is raised meanwhile); never by a start command alone.
+    #[serde(skip)]
+    pub ramp_until: u64,
     /// `hardware.ev_enabled`: whether the driver polls an EV gun at all.
     /// Lets the UI hide the EV tab when no charger is configured.
     pub enabled: bool,
@@ -626,6 +652,26 @@ pub fn house_phase_amps(st: &State) -> Option<f64> {
         .fold(0.0_f64, f64::max);
     Some(max_a)
 }
+/// Daily 1 s-integrated energy totals (kWh) for the Overview "Today" card.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TodayEnergy {
+    pub day: String,
+    pub house_kwh: f64,
+    pub ev_kwh: f64,
+    pub grid_import_kwh: f64,
+    pub grid_export_kwh: f64,
+    pub bat_charge_kwh: f64,
+    pub bat_discharge_kwh: f64,
+    pub pv_kwh: f64,
+}
+
+/// Bitmask flags set by telemetry producers before `Store::update` exits so
+/// `SignalFilter` processes fresh readings even when `new_raw == prev_filtered`.
+pub const SIG_BAT: u8 = 1 << 0;
+pub const SIG_GRID: u8 = 1 << 1;
+pub const SIG_PV: u8 = 1 << 2;
+pub const SIG_LOAD: u8 = 1 << 3;
+pub const SIG_VEH: u8 = 1 << 4;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct State {
@@ -681,9 +727,14 @@ pub struct State {
     pub sleep: SleepInfo,
     #[serde(default)]
     pub derate: DerateInfo,
+    #[serde(default)]
+    pub today_energy: TodayEnergy,
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,
+    /// Internal bitmask cleared after each `Store::update`.
+    #[serde(skip)]
+    pub dirty_signals: u8,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -724,7 +775,7 @@ pub fn derive_load(st: &mut State) {
     if !st.load.derived && st.load.net_w != 0.0 {
         return;
     }
-    let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w.max(0.0);
     // Sanity: the balance can only go this wrong when one input is stale or
     // misdecoded (a frozen grid value plus an 8 kW charge spike produced
     // -7.6 kW "load" live). Keep the previous value instead of publishing
@@ -848,8 +899,28 @@ impl SignalFilter {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SignalFilters {
+    battery_w: SignalFilter,
+    grid_w: SignalFilter,
+    load_w: SignalFilter,
+    pv_w: SignalFilter,
+}
+
+impl Default for SignalFilters {
+    fn default() -> Self {
+        Self {
+            battery_w: SignalFilter::new(true),
+            grid_w: SignalFilter::new(true),
+            load_w: SignalFilter::new(false),
+            pv_w: SignalFilter::new(true),
+        }
+    }
+}
+
 struct Inner {
     state: State,
+    filters: SignalFilters,
     events: Vec<Event>,
     subs: Vec<SyncSender<State>>,
 }
@@ -863,6 +934,7 @@ impl Store {
         Arc::new(Store {
             inner: Mutex::new(Inner {
                 state: State::default(),
+                filters: SignalFilters::default(),
                 events: Vec::new(),
                 subs: Vec::new(),
             }),
@@ -876,7 +948,52 @@ impl Store {
     pub fn update(&self, f: impl FnOnce(&mut State)) {
         let (st, subs) = {
             let mut g = self.inner.lock().unwrap();
+            let prev_bat = g.state.battery.power_w;
+            let prev_grid = g.state.grid.net_w;
+            let prev_load = g.state.load.net_w;
+            let prev_pv = g.state.pv.power_w;
+            let prev_veh = g.state.vehicle_w;
+            g.state.dirty_signals = 0;
             f(&mut g.state);
+            let dirty = g.state.dirty_signals;
+            g.state.dirty_signals = 0;
+
+            let bat_updated =
+                (dirty & SIG_BAT != 0) || (g.state.battery.power_w - prev_bat).abs() > 1e-6;
+            let grid_updated =
+                (dirty & SIG_GRID != 0) || (g.state.grid.net_w - prev_grid).abs() > 1e-6;
+            let pv_updated = (dirty & SIG_PV != 0) || (g.state.pv.power_w - prev_pv).abs() > 1e-6;
+            let veh_updated = (dirty & SIG_VEH != 0) || (g.state.vehicle_w - prev_veh).abs() > 1e-6;
+
+            // Filter primary signals BEFORE deriving household load so a single
+            // rejected 0 W dropout never leaks into `load.net_w`, and genuine
+            // repeated samples flush old dropouts out of the 3-sample median.
+            if bat_updated {
+                let raw = g.state.battery.power_w;
+                g.state.battery.power_w = g.filters.battery_w.push(raw);
+            }
+            if grid_updated {
+                let raw = g.state.grid.net_w;
+                g.state.grid.net_w = g.filters.grid_w.push(raw);
+            }
+            if pv_updated {
+                let raw = g.state.pv.power_w;
+                g.state.pv.power_w = g.filters.pv_w.push(raw);
+            }
+
+            let direct_load_updated = (dirty & SIG_LOAD != 0)
+                || (!g.state.load.derived && (g.state.load.net_w - prev_load).abs() > 1e-6);
+            if direct_load_updated {
+                let raw = g.state.load.net_w;
+                g.state.load.net_w = g.filters.load_w.push(raw);
+            } else if g.state.load.derived
+                && (bat_updated || grid_updated || pv_updated || veh_updated)
+            {
+                derive_load(&mut g.state);
+                let raw = g.state.load.net_w;
+                g.state.load.net_w = g.filters.load_w.push(raw);
+            }
+
             g.state.updated_at = now_unix();
             g.state.grid_freq_hz = g.state.best_grid_frequency_hz().unwrap_or(0.0);
             if g.subs.is_empty() {

@@ -14,6 +14,7 @@
 
 use crate::modbus::{self, ModbusError};
 use crate::serial::SerialPort;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,10 @@ pub struct Bus {
     // Lock before ports. Keep attachment changes out of a setpoint transaction.
     mapping: Mutex<u64>,
     ports: Mutex<Vec<Option<SerialPort>>>,
+    /// Set once a HiSolar sweep confirms all responding inverters time out on
+    /// the optional fast block (`0x0FAF`), cutting poll lock time from ~6 s to
+    /// ~0.2 s. Reset on attach/detach.
+    skip_fast_block: AtomicBool,
 }
 
 impl Bus {
@@ -31,6 +36,7 @@ impl Bus {
         Arc::new(Bus {
             mapping: Mutex::new(0),
             ports: Mutex::new(Vec::new()),
+            skip_fast_block: AtomicBool::new(false),
         })
     }
 
@@ -46,6 +52,7 @@ impl Bus {
     pub fn attach(&self, port: SerialPort) {
         let mut generation = self.pin_mapping();
         *generation = generation.wrapping_add(1);
+        self.skip_fast_block.store(false, Ordering::Relaxed);
         *self.ports.lock().unwrap() = vec![Some(port)];
     }
 
@@ -54,6 +61,7 @@ impl Bus {
     pub fn attach_all(&self, ports: Vec<SerialPort>) {
         let mut generation = self.pin_mapping();
         *generation = generation.wrapping_add(1);
+        self.skip_fast_block.store(false, Ordering::Relaxed);
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
     }
 
@@ -67,9 +75,15 @@ impl Bus {
         guard.len()
     }
 
+    /// Number of port slots (open or not).
+    pub fn slot_count(&self) -> usize {
+        self.ports.lock().unwrap().len()
+    }
+
     pub fn detach(&self) {
         let mut generation = self.pin_mapping();
         *generation = generation.wrapping_add(1);
+        self.skip_fast_block.store(false, Ordering::Relaxed);
         self.ports.lock().unwrap().clear();
     }
 
@@ -91,17 +105,39 @@ impl Bus {
     ) -> (usize, Vec<(usize, String)>) {
         const REG_TOGGLE_AC: u16 = crate::regs::hs_control::AC_ON_OFF;
         let mut guard = self.ports.lock().unwrap();
+        let results: Vec<(usize, Result<(), String>)> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                handles.push((
+                    i,
+                    s.spawn(move || {
+                        retry_stale_port(port, |p| {
+                            modbus::write_multiple_registers(
+                                p,
+                                slave,
+                                REG_TOGGLE_AC,
+                                &[1u16],
+                                timeout,
+                            )
+                        })
+                        .map_err(|e| format!("{e:?}"))
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err("thread panic".into()))))
+                .collect()
+        });
         let mut ok = 0usize;
         let mut errs = Vec::new();
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            match retry_stale_port(port, |p| {
-                modbus::write_multiple_registers(p, slave, REG_TOGGLE_AC, &[1u16], timeout)
-            }) {
+        for (i, res) in results {
+            match res {
                 Ok(()) => ok += 1,
-                Err(e) => errs.push((i, format!("{e:?}"))),
+                Err(e) => errs.push((i, e)),
             }
         }
         (ok, errs)
@@ -203,9 +239,9 @@ impl Bus {
         self.with_port(|p| modbus::write_multiple_registers(p, slave, addr, values, timeout))
     }
 
-    /// Read the slow + fast input blocks on EVERY attached inverter.
-    /// Returns one `(slow, fast)` hex pair per port index, and a list of
-    /// per-port errors (port index, message).
+    /// Read the slow + fast input blocks on EVERY attached inverter in parallel
+    /// across their independent UARTs. Returns one `(slow, fast)` hex pair per
+    /// responding port (in slot order) and per-port errors.
     pub fn read_all_inverters(
         &self,
         slave: u8,
@@ -214,74 +250,80 @@ impl Bus {
         timeout: Duration,
     ) -> SweepResult {
         let mut guard = self.ports.lock().unwrap();
+        let skip_fast = self.skip_fast_block.load(Ordering::Relaxed);
+        let raw_results: Vec<(
+            usize,
+            Result<(Vec<u8>, Option<Result<Vec<u8>, ModbusError>>), ModbusError>,
+        )> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                handles.push((
+                    i,
+                    s.spawn(move || {
+                        retry_stale_port(port, |port| {
+                            let sb = modbus::read_registers_quiet(
+                                port,
+                                modbus::FC_READ_HOLDING,
+                                slave,
+                                slow.0,
+                                slow.1,
+                                timeout,
+                            )?;
+                            if skip_fast || fast.1 == 0 {
+                                Ok((sb, None))
+                            } else {
+                                let fb = modbus::read_registers(
+                                    port,
+                                    modbus::FC_READ_HOLDING,
+                                    slave,
+                                    fast.0,
+                                    fast.1,
+                                    timeout,
+                                );
+                                Ok((sb, Some(fb)))
+                            }
+                        })
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err(ModbusError::Timeout))))
+                .collect()
+        });
         let mut out = Vec::new();
         let mut errs = Vec::new();
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            // Per port: one quiet-wait, then both blocks back to back with
-            // just the inter-frame gap (the gap is absorbed by the time the
-            // previous reply takes to arrive), so the poller's frames never
-            // straddle a controller write.
-            //
-            // FC03, not FC04: the HiSolar inverter is read by the vendor
-            // firmware through an RTU client that only implements FC03/06/16
-            // (docs/REGISTERS.md, binary-verified), so the 0x0FA0/0x0FAF
-            // blocks are expected to answer holding reads. FC04 is probed
-            // as a fallback (see docs/REGISTERS.md: only FC03/06/16 are
-            // spoken by this firmware).
-            let pair = retry_stale_port(port, |port| {
-                let a = modbus::read_registers_quiet(
-                    port,
-                    modbus::FC_READ_HOLDING,
-                    slave,
-                    slow.0,
-                    slow.1,
-                    timeout,
-                );
-                match a {
-                    Err(e) => Err(e),
-                    Ok(sb) => {
-                        if fast.1 == 0 {
-                            // Fast-frequency sweep: slow block only.
-                            return Ok((sb, Ok(Vec::new())));
-                        }
-                        let f = modbus::read_registers(
-                            port,
-                            modbus::FC_READ_HOLDING,
-                            slave,
-                            fast.0,
-                            fast.1,
-                            timeout,
-                        );
-                        Ok((sb, f))
-                    }
+        let mut slow_ok = 0usize;
+        let mut fast_ok = 0usize;
+        for (i, pair) in raw_results {
+            match pair {
+                Ok((sb, None)) => {
+                    slow_ok += 1;
+                    out.push((hex(&sb), String::new()));
                 }
-            });
-            let (s, f) = match pair {
-                Ok((sb, fb)) => (Ok(sb), fb),
-                Err(e) => (Err(e), Err(modbus::ModbusError::Timeout)),
-            };
-            match (s, f) {
-                (Ok(sb), Ok(fb)) => out.push((hex(&sb), hex(&fb))),
-                (Ok(sb), Err(fe)) => {
-                    // Slow block in, fast block not: report the port as read
-                    // with an empty fast window. Live 2026-11-29: the
-                    // 0x0FAF x18 tier answers neither FC03 nor FC04 on this
-                    // unit - failing the whole cycle over it would leave the
-                    // controller's view (and the raw window) empty.
+                Ok((sb, Some(Ok(fb)))) => {
+                    slow_ok += 1;
+                    fast_ok += 1;
+                    out.push((hex(&sb), hex(&fb)));
+                }
+                Ok((sb, Some(Err(fe)))) => {
+                    slow_ok += 1;
                     errs.push((i, format!("fast block: {fe}")));
                     out.push((hex(&sb), String::new()));
                 }
-                (s, f) => {
-                    let e = s
-                        .err()
-                        .map(|e| e.to_string())
-                        .or_else(|| f.err().map(|e| e.to_string()));
-                    errs.push((i, e.unwrap_or_default()));
+                Err(e) => {
+                    errs.push((i, e.to_string()));
                 }
             }
+        }
+        // If every responding inverter failed the optional 0x0FAF fast block,
+        // stop polling it on future sweeps so we don't hold the bus lock for
+        // 2 s on every poll cycle.
+        if !skip_fast && fast.1 != 0 && slow_ok > 0 && fast_ok == 0 {
+            self.skip_fast_block.store(true, Ordering::Relaxed);
         }
         (out, errs)
     }
@@ -420,77 +462,69 @@ impl Bus {
         skip_noop: bool,
     ) -> Vec<(usize, Result<(), String>)> {
         let mut guard = self.ports.lock().unwrap();
-        let mut out = Vec::new();
         let idx = (reg - blk_start) as usize;
-        let _ = idx;
-        for (i, slot) in guard.iter_mut().enumerate() {
-            let Some(port) = slot.as_mut() else {
-                continue;
-            };
-            // A per-port list (the per-phase split) beats the common value.
-            let value = per_port.and_then(|v| v.get(i).copied()).unwrap_or(value);
-            let res = (|| -> Result<(), String> {
-                let b = retry_stale_port(port, |p| {
-                    modbus::read_registers_fast(
-                        p,
-                        modbus::FC_READ_HOLDING,
-                        slave,
-                        blk_start,
-                        blk_len,
-                        timeout,
-                    )
-                })
-                .map_err(|e| format!("read block: {e}"))?;
-                if (b.len() as u16) < blk_len * 2 {
-                    return Err(format!("short block {}B", b.len()));
-                }
-                let mut vals: Vec<u16> = b
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
-                if idx >= vals.len() {
-                    return Err("reg outside block".into());
-                }
-                // 0x0FDD (idx 5, SetBatteryMaximumPower) is a SIGNED hard
-                // cap on battery power: the inverter clamps flow to the
-                // cap's direction and magnitude. Live-verified 2026-12-01:
-                // 0x0FD8=-3000 with 0x0FDD=+3000 produced NO discharge at
-                // all; the same setpoint with 0x0FDD=-3000 exported 2.66 kW
-                // on the written phase (and 0x0FDD=0 blocks charging, live
-                // 2026-11-29). So the cap must mirror the setpoint's sign:
-                // write it equal to the setpoint on every setpoint write.
-                let cap_idx = 5usize; // 0x0FDD
-                let want_cap = reg == 0x0FD8
-                    && blk_start == 0x0FD8
-                    && vals.len() > cap_idx
-                    && vals[cap_idx] != value;
-                if skip_noop && vals[idx] == value && !want_cap {
-                    // Already set: skipping the FC16 avoids a no-op write
-                    // the inverter may not acknowledge. The block read just
-                    // proved the value, so report it as verified.
-                    return Ok(());
-                }
-                vals[idx] = value;
-                if want_cap {
-                    vals[cap_idx] = value;
-                }
-                retry_stale_port(port, |p| {
-                    modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout)
-                })
-                .map_err(|e| format!("write: {e}"))?;
-                // The 8-byte FC16 echo (validated in write_multiple_registers)
-                // carries the exact block address and count that was written,
-                // so it IS the inverter's acknowledgement of this block. No
-                // second single-register read is issued: a one-register FC03
-                // request is 7 bytes and the device frames it as 8, which
-                // desynchronises the answer (the previous stale-SOC symptom).
-                Ok(())
-            })();
-            out.push((i, res));
-        }
-        out
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (i, slot) in guard.iter_mut().enumerate() {
+                let Some(port) = slot.as_mut() else {
+                    continue;
+                };
+                // A per-port list (the per-phase split) beats the common value.
+                let val_i = per_port.and_then(|v| v.get(i).copied()).unwrap_or(value);
+                handles.push((
+                    i,
+                    s.spawn(move || -> Result<(), String> {
+                        // Use read_registers_quiet (20 ms RTU settle) before
+                        // reading the setpoint block so a write never collides
+                        // with a trailing poll reply on the CH9344 UART.
+                        let b = retry_stale_port(port, |p| {
+                            modbus::read_registers_quiet(
+                                p,
+                                modbus::FC_READ_HOLDING,
+                                slave,
+                                blk_start,
+                                blk_len,
+                                timeout,
+                            )
+                        })
+                        .map_err(|e| format!("read block: {e}"))?;
+                        if (b.len() as u16) < blk_len * 2 {
+                            return Err(format!("short block {}B", b.len()));
+                        }
+                        let mut vals: Vec<u16> = b
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        if idx >= vals.len() {
+                            return Err("reg outside block".into());
+                        }
+                        let cap_idx = 5usize; // 0x0FDD
+                        let want_cap = reg == 0x0FD8
+                            && blk_start == 0x0FD8
+                            && vals.len() > cap_idx
+                            && vals[cap_idx] != val_i;
+                        if skip_noop && vals[idx] == val_i && !want_cap {
+                            return Ok(());
+                        }
+                        vals[idx] = val_i;
+                        if want_cap {
+                            vals[cap_idx] = val_i;
+                        }
+                        retry_stale_port(port, |p| {
+                            modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout)
+                        })
+                        .map_err(|e| format!("write: {e}"))?;
+                        Ok(())
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err("thread panic".into()))))
+                .collect()
+        })
     }
 
     /// Fast setpoint write for real-time controllers (e.g. frequency
