@@ -3,7 +3,32 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.33.1`** (`fbd5d1d`, 2026-12-20), with only the custom features that upstream still lacks.
 Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = v0.27 (`CHANGELOG_v0.27.md`). Function list for further re-ports: `docs/CUSTOM_FEATURES.md`.
 
-**Status:** `859/859` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds (5.3 MB). **Not deployed, not tested on hardware.**
+**Status:** `861/861` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds. HIL bench run against the v0.11 / v0.27 fork binaries (see below). **Not deployed, not tested on hardware.**
+
+---
+
+## 2026-12-21 (later) — gaps found after the port, loop profiles
+
+- **Fix: scheduled discharge covers the house.** In `optimize` mode a schedule override "discharge to N %" (slots 129–255, the live 186/252 slots) was a fixed `-discharge_limit` in upstream, i.e. up to −10.8 kW and an export. With `sell_from_battery = false` it now runs through the damped follower like a planned discharge (`current_action(…, schedule)`). Selling on keeps the fixed setpoint. Test: `scheduled_discharge_covers_the_house_unless_selling`.
+- **Follower keeps the car out of the battery's job:** with `ev_no_discharge` and a car above 100 W, the estimate and the grid error exclude `vehicle_w` (as the fork's loop did).
+- **Control-loop profiles by answering inverters** (`policy.follow`, new): 3 inverters = tick 2000 ms / gain 0.4, 2 = 5000 ms / 0.3, 1 = 5000 ms / 0.25. Fewer inverters switch at once; going back up needs 3 ticks in a row. Limits: tick 1000–5000 ms, gain 0.05–0.6. An event is logged on every change. Keepalive is now counted in seconds, not 5 s ticks.
+- **Known limit:** `mode = auto` with a discharge slot is still upstream's fixed `-discharge_limit` (live runs `optimize`).
+
+### HIL bench (`hil_plant_diff_v033.py`, results in `plant_bench/results/tier1_hil_*_v033.json`)
+Same PTY plant as the v0.27 bench, healthy bank, rms grid W after settling:
+
+| Scenario | v0.11 fork | v0.27 fork | v0.33 2 s / 0.4 (default) | v0.33 5 s / 0.3 (upstream) |
+|---|---|---|---|---|
+| +1.5 kW step (H2a) | 11 | 10 | 8 | 471 (not within 100 W in 30 s) |
+| −2.35 kW step (H2b) | 5 | 15 | 40 | 696 |
+| 1 inverter silent, +1.5 kW step (H6b) | does not follow (3.1 kW import) | does not follow | follows, within 100 W after ~34 s | — |
+| Charge vs fuse, L3 spike 5.5 kW (H4) | L3 33 A | 33 A | cuts charge to 0, L3 24.9 A | — |
+
+Gains above 0.5 or a 1 s tick ring (peaks −500…−660 W). 2 s / 0.4 was the best compromise.
+
+### Notes
+- `phase_balance` is **off by default** upstream. Turn it on (`inverter_phases = [0,1,2]`, gain 0.7) or the three inverters get equal thirds.
+- FuseGuard ramps charging up 1 kW / 10 s, so a 10 kW charge needs ~100 s to build. Per-phase cap = the fullest phase × 3, so with a heavy L3 the maximum charge is ~15 % lower than the fork's asymmetric allocation.
 
 ---
 
@@ -14,7 +39,7 @@ Method: `git merge` of the v0.27 branch onto the tag (true merge base = `v0.27.0
 ### Dropped — upstream now covers it
 | Fork feature | Upstream replacement |
 |---|---|
-| `FollowLoop` + 2 s discharge loop, anti-windup, derate-as-cap | `HouseFollower` (PR #47): damped, gain 0.3, restarts after a gap. 5 s tick |
+| `FollowLoop` + 2 s discharge loop, anti-windup, derate-as-cap | `HouseFollower` (PR #47) with the fork's `policy.follow` profiles (2 s / 0.4 with 3 inverters); the 5 s / 0.3 default was too slow on the HIL plant |
 | Asymmetric per-phase discharge/charge allocation | `phasebal.rs` (`policy.phase_balance`) |
 | Per-phase fuse protection + spike hold | `fuse::FuseGuard` (per phase, down at once, ramp up 1 kW / 10 s, stale meter = no charge) |
 | BAK SOC hundredths | PR #54 (merged upstream) |
@@ -40,10 +65,10 @@ Method: `git merge` of the v0.27 branch onto the tag (true merge base = `v0.27.0
 - New: `fuse::the_car_is_reserved_only_while_it_ramps`, `idle_sleep::*` (latch, taper, rebound, slot 101).
 
 ### Needed live config (unchanged from v0.27)
-`hardware.ev_phases = 3`, `policy.fuse_guard = {enabled, main_fuse_a = 21, limit_percent = 98}` (≈ 20.6 A; the guard takes whole amps, so 20.5 A is not expressible; max `limit_percent` is 100), `policy.fuse_limit_a = 20.5`, `policy.phase_balance` on, `policy.sleep.enabled = true`, `hardlimits.json`, `derate.proactive_current_limit = false`.
+`hardware.ev_phases = 3`, `policy.fuse_guard = {enabled, main_fuse_a = 21, limit_percent = 96}` (≈ 20.2 A; the guard takes whole amps, so 20.5 A is not expressible), `policy.fuse_limit_a = 20.5`, `policy.phase_balance = {enabled: true, gain: 0.7, inverter_phases: [0,1,2]}` (off by default!), `policy.sleep.enabled = true`, `hardlimits.json`, `derate.proactive_current_limit = false`.
 
 ### Open before a live window
-- Upstream's `HouseFollower` + 5 s tick are not yet proven on this plant. Run `plant_bench/` against this build first, then a supervised window.
+- The loop profile (`policy.follow`) is tuned on the HIL plant only; watch the first live hours (events "control loop tuned for …").
 - Derate is applied after the follower (scales its output). Fine while derate is idle; revisit if the cell voltage derate fires.
 - Policy tick is 5 s (was 2 s). Charging is still protected per phase by `FuseGuard` (reductions at once on every meter sample); the fork's 1.2x hard-spike cutoff is gone.
 - Check the live values of `policy.phase_balance` and `policy.fuse_guard` after the first start; upstream defaults differ (`main_fuse_a = 16`, `limit_percent = 80`).

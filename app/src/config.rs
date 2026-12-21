@@ -614,6 +614,74 @@ pub struct PolicyConfig {
     /// `SlotBalanceConfig`).
     #[serde(default)]
     pub slot_balance: SlotBalanceConfig,
+    /// Speed of the house-following loop by the number of answering
+    /// inverters (see `FollowConfig`).
+    #[serde(default)]
+    pub follow: FollowConfig,
+}
+
+/// One control-loop setting: how often the policy runs and how much of the
+/// measured grid error each step corrects.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FollowProfile {
+    /// Policy tick, ms (1000..=5000).
+    pub tick_ms: u32,
+    /// Share of the grid error corrected per tick (0.05..=0.6).
+    pub gain: f64,
+}
+
+impl Default for FollowProfile {
+    fn default() -> Self {
+        Self {
+            tick_ms: 5000,
+            gain: 0.3,
+        }
+    }
+}
+
+/// Fork feature: the house-following loop is tuned to how many inverters
+/// answer. A full bank gets a fast loop; with a silent inverter the plant is
+/// slower and less predictable (seen 2026-12-17), so the loop is slowed down
+/// instead of ringing. The 3-inverter setting is only used after the bank has
+/// been complete for three ticks in a row; fewer inverters switch at once.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FollowConfig {
+    pub inverters_3: FollowProfile,
+    pub inverters_2: FollowProfile,
+    pub inverters_1: FollowProfile,
+}
+
+impl Default for FollowConfig {
+    fn default() -> Self {
+        Self {
+            inverters_3: FollowProfile {
+                tick_ms: 2000,
+                gain: 0.4,
+            },
+            inverters_2: FollowProfile::default(),
+            inverters_1: FollowProfile {
+                tick_ms: 5000,
+                gain: 0.25,
+            },
+        }
+    }
+}
+
+impl FollowConfig {
+    /// The profile for `answering` inverters, limits applied.
+    pub fn profile(&self, answering: usize) -> FollowProfile {
+        let p = match answering {
+            0 | 1 => self.inverters_1,
+            2 => self.inverters_2,
+            _ => self.inverters_3,
+        };
+        FollowProfile {
+            tick_ms: p.tick_ms.clamp(1000, 5000),
+            gain: p.gain.clamp(0.05, 0.6),
+        }
+    }
 }
 
 /// Per-phase split of the setpoint (phasebal.rs). Off by default: the three
@@ -1425,6 +1493,7 @@ impl Default for PolicyConfig {
             ocpp_charger: OcppChargerConfig::default(),
             phase_balance: PhaseBalanceConfig::default(),
             slot_balance: SlotBalanceConfig::default(),
+            follow: FollowConfig::default(),
         }
     }
 }

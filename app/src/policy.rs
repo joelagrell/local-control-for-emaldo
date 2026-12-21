@@ -238,7 +238,7 @@ impl Engine {
                 .src
                 .fast_tick_ms()
                 .map(|ms| Duration::from_millis(ms.clamp(200, 5000)))
-                .unwrap_or(Duration::from_secs(5));
+                .unwrap_or(Duration::from_millis(u64::from(state.period_ms)));
             let elapsed = last_tick.elapsed();
             if elapsed >= period {
                 last_tick = std::time::Instant::now();
@@ -288,6 +288,20 @@ impl Engine {
         }
         let st = self.telem.current();
         let now = crate::telemetry::now_unix();
+        if let Some(level) = state.loop_level.step(st.inverters.len()) {
+            let profile = cfg.follow.profile(level);
+            self.telem.add_event(
+                "info",
+                "policy",
+                format!(
+                    "control loop tuned for {level} answering inverter(s): {} ms tick, gain {}",
+                    profile.tick_ms, profile.gain
+                ),
+            );
+        }
+        let profile = cfg.follow.profile(state.loop_level.level);
+        state.period_ms = profile.tick_ms;
+        state.follower.gain = Some(profile.gain);
         state
             .charge_room
             .note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
@@ -593,7 +607,12 @@ impl Engine {
                     p
                 }
             };
-            let (w, r, b) = current_action(&plan, &cfg, &st, &mut state.follower);
+            // A schedule override is a hard constraint: the active
+            // slot's action beats the optimizer's plan.
+            override_active = schedule_slot(&cfg, now as i64).is_some();
+            let schedule =
+                schedule_slot(&cfg, now as i64).and_then(|s| override_setpoint(&cfg, &st, s));
+            let (w, r, b) = current_action(&plan, &cfg, &st, &mut state.follower, schedule);
             active_plan = Some(plan.clone());
             balance = b;
             let now_i = now as i64;
@@ -603,18 +622,6 @@ impl Engine {
                 .find(|s| s.start <= now_i && s.start + 900 > now_i)
                 .map(|s| (s.intent, s.price))
                 .or(Some((plan.now_intent, 0.0)));
-            // A schedule override is a hard constraint: the active
-            // slot's action beats the optimizer's plan.
-            override_active = schedule_slot(&cfg, now as i64).is_some();
-            let (w, r) = match schedule_slot(&cfg, now as i64)
-                .and_then(|s| override_setpoint(&cfg, &st, s))
-            {
-                Some((ow, or)) => {
-                    balance = Balance::default();
-                    (ow, or)
-                }
-                None => (w, r),
-            };
             // Sleep: only the plan's sleep slots qualify. An active
             // schedule override keeps the unit awake, as does the
             // pre-wake window before the next non-sleep slot (the
@@ -1015,7 +1022,9 @@ impl Engine {
             .confirmed_w
             .is_some_and(|c| c == reg || (!fast_ext && within_write_deadband(c, reg)));
         let retry = control.writes_enabled && !verified && state.ticks_since_send >= 2;
-        let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
+        let keepalive_ticks = (u64::from(control.keepalive_secs) * 1000
+            / u64::from(state.period_ms.max(1)))
+        .max(1) as u32;
         // How the total is shared over the phases; None = equal thirds.
         // The map is configured in hardware.inverter_ports order; re-key
         // it onto the bus's attach order first — a port re-attached by
@@ -1133,6 +1142,40 @@ struct EngineState {
     /// Fork: a temporary 100 % top-balance window is open because the packs'
     /// SoC spread passed `SPREAD_OPEN_PCT`.
     spread_bal_active: bool,
+    /// Fork: which inverter count the house-following loop is tuned for.
+    loop_level: LoopLevel,
+    /// Current policy tick, ms (set by `loop_level`'s profile).
+    period_ms: u32,
+}
+
+/// Picks the inverter count the control loop is tuned for. A smaller bank is
+/// taken at once; a larger one only after three ticks in a row, so a read
+/// that drops an inverter for one cycle does not flip the loop speed.
+#[derive(Default)]
+struct LoopLevel {
+    level: usize,
+    streak: u32,
+}
+
+impl LoopLevel {
+    const UP_AFTER_TICKS: u32 = 3;
+
+    /// Returns the new level when it changed.
+    fn step(&mut self, answering: usize) -> Option<usize> {
+        let seen = answering.clamp(1, 3);
+        let before = self.level;
+        if self.level == 0 || seen <= self.level {
+            self.level = seen;
+            self.streak = 0;
+        } else {
+            self.streak += 1;
+            if self.streak >= Self::UP_AFTER_TICKS {
+                self.level = seen;
+                self.streak = 0;
+            }
+        }
+        (self.level != before).then_some(self.level)
+    }
 }
 
 impl EngineState {
@@ -1157,6 +1200,8 @@ impl EngineState {
             last_split: None,
             target_latch: Default::default(),
             spread_bal_active: false,
+            loop_level: LoopLevel::default(),
+            period_ms: 5000,
         }
     }
 }
@@ -1675,27 +1720,53 @@ fn ev_fuse_assist(policy: &crate::config::PolicyConfig, st: &crate::telemetry::S
 
 /// The cached plan's action for the current slot, with the reserve clamp
 /// applied fresh every tick (SOC may have crossed the floor since the plan
-/// was computed).
+/// was computed). `schedule` is the active schedule override's setpoint
+/// (`override_setpoint`), which beats the plan. A scheduled discharge covers
+/// the house like a planned one when selling is off (`covers_house`); any
+/// other override keeps its fixed setpoint.
 fn current_action(
     plan: &crate::optimizer::Plan,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
     follower: &mut HouseFollower,
+    schedule: Option<(i32, String)>,
 ) -> (i32, String, Balance) {
     let now = crate::telemetry::now_unix() as i64;
     let cur = plan
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let (w, intent, sell_w) = match cur {
+    let (mut w, mut intent, mut sell_w) = match cur {
         Some(s) => (s.power_w as i32, s.intent, s.sell_w),
         None => (plan.now_power_w, plan.now_intent, None),
     };
+    let mut reason = plan.reason.clone();
+    if let Some((ow, or)) = schedule {
+        reason = or;
+        if ow < 0 && covers_house(None, policy) {
+            (w, intent, sell_w) = (ow, crate::optimizer::Intent::Discharge, None);
+        } else {
+            follower.reset();
+            return (ow, reason, Balance::default());
+        }
+    }
+    // A car on the house meter is not the battery's to carry.
+    let ev_w = if intent == crate::optimizer::Intent::Discharge
+        && policy.optimizer.ev_no_discharge
+        && st.vehicle_w > 100.0
+    {
+        st.vehicle_w
+    } else {
+        0.0
+    };
     let range = zero_aim_range(intent, w, sell_w, policy, st);
     let mut w = follow_house(intent, w, sell_w, policy, st);
+    if ev_w > 0.0 && w < 0 {
+        w = (w + ev_w.round() as i32).min(0);
+    }
     // Where the slot follows the house, approach it in damped steps.
     match range {
-        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w, lo, hi),
+        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w - ev_w, lo, hi),
         None => follower.reset(),
     }
     // Within-slot balancing, only where the slot follows the house.
@@ -1717,7 +1788,7 @@ fn current_action(
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
-    (w, plan.reason.clone(), balance)
+    (w, reason, balance)
 }
 
 /// What the within-slot balancing did to a setpoint.
@@ -1898,6 +1969,8 @@ struct HouseFollower {
     /// Last setpoint this follower asked for, W (+ = charge).
     cmd: Option<f64>,
     at: i64,
+    /// Share of the grid error corrected per step; None = `FOLLOW_GAIN`.
+    gain: Option<f64>,
 }
 
 impl HouseFollower {
@@ -1908,7 +1981,14 @@ impl HouseFollower {
     /// One tick: `estimate` = the direct `follow_house` setpoint, `grid_w` =
     /// measured net grid power (+ = import), `lo..=hi` = the slot's range.
     fn step(&mut self, now: i64, estimate: i32, grid_w: f64, lo: i32, hi: i32) -> i32 {
-        self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi)
+        self.step_with(
+            self.gain.unwrap_or(FOLLOW_GAIN),
+            now,
+            estimate,
+            grid_w,
+            lo,
+            hi,
+        )
     }
 
     fn step_with(
@@ -4912,6 +4992,30 @@ mod tests {
     }
 
     #[test]
+    fn loop_speed_follows_the_number_of_answering_inverters() {
+        let mut l = LoopLevel::default();
+        // The first reading is taken as it is.
+        assert_eq!(l.step(3), Some(3));
+        let mut l = LoopLevel::default();
+        // No inverter answering (asleep): the slow setting, up after 3 ticks.
+        assert_eq!(l.step(0), Some(1));
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), Some(3));
+        // A dropped inverter slows the loop at once; one glitch tick up is ignored.
+        assert_eq!(l.step(2), Some(2));
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(2), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), Some(3));
+        let c = crate::config::FollowConfig::default();
+        assert!(c.profile(3).tick_ms < c.profile(2).tick_ms);
+        assert!(c.profile(3).gain > c.profile(2).gain);
+        assert!(c.profile(1).gain < c.profile(2).gain);
+    }
+
+    #[test]
     fn house_follower_starts_over_after_a_gap_and_respects_the_range() {
         let mut f = HouseFollower::default();
         // First tick: the direct estimate.
@@ -6172,6 +6276,34 @@ mod bank_tests {
             ["error: BAK bank incomplete or stale; holding zero"]
         );
         f.cleanup();
+    }
+
+    #[test]
+    fn scheduled_discharge_covers_the_house_unless_selling() {
+        let discharged = |sell: bool| {
+            let mut f = Fixture::new(if sell { "sched-sell" } else { "sched-follow" }, true);
+            {
+                let mut p = f.src.policy.write().unwrap();
+                p.mode = "optimize".into();
+                p.override_slots = vec![252u8; 96];
+                p.override_repeat = true;
+                p.discharge_limit_w = 10_800;
+                p.optimizer.sell_from_battery = sell;
+            }
+            f.telem.update(|s| {
+                s.grid.net_w = 800.0;
+                s.battery.power_w = 0.0;
+                s.battery.soc_percent = 60.0;
+            });
+            f.tick();
+            let w = f.act.state.lock().unwrap().calls.last().map(|c| c.0);
+            f.cleanup();
+            w
+        };
+        // The house takes 800 W: cover it instead of emptying the battery
+        // into the grid at the discharge limit.
+        assert_eq!(discharged(false), Some(-800));
+        assert_eq!(discharged(true), Some(-10_800));
     }
 
     #[test]
