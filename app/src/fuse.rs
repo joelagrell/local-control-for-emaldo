@@ -95,7 +95,7 @@ impl FuseGuard {
         }
         if st.meter.updated_at != self.sample_at {
             self.sample_at = st.meter.updated_at;
-            let allowed = allowed_charge_w(cfg, st, self.granted_w);
+            let allowed = allowed_charge_w(cfg, st, self.granted_w, now);
             if allowed < self.cap_w {
                 // Overload protection: down at once, never gradually.
                 self.cap_w = allowed;
@@ -115,7 +115,7 @@ impl FuseGuard {
 /// is charging. None when the guard is off or there is no usable measurement.
 pub fn headroom_w(cfg: &FuseGuardConfig, st: &State, now: u64) -> Option<i32> {
     // i32::MAX: everything the battery draws from the grid is counted as its own.
-    (cfg.enabled && meter_usable(st, now)).then(|| allowed_charge_w(cfg, st, i32::MAX))
+    (cfg.enabled && meter_usable(st, now)).then(|| allowed_charge_w(cfg, st, i32::MAX, now))
 }
 
 /// How long the house load is remembered when estimating room. Minutes, not
@@ -193,9 +193,35 @@ pub fn meter_usable(st: &State, now: u64) -> bool {
         && st.meter.voltage_v.iter().all(|v| *v >= MIN_PHASE_VOLTAGE)
 }
 
+/// Amps per phase the car is about to draw but the meter does not show yet.
+/// Reserved only while the car has really started (or its target was just
+/// raised): a plugged-in but full car, or one not plugged in, draws nothing
+/// and must not shrink the battery's headroom. After the ramp window the
+/// measured grid current already contains the car (fork feature,
+/// `hardware.ev_ramp_reserve_secs`).
+fn ev_unmet_a(st: &State, phase: usize, now: u64) -> f64 {
+    let ev = &st.ev;
+    if !(ev.enabled
+        && ev.ready
+        && now <= ev.ramp_until
+        && (ev.session == "charging" || ev.session == "starting")
+        && ev.target_current_a >= crate::ev::MIN_CURRENT_A)
+    {
+        return 0.0;
+    }
+    let drawn = if ev.current_a[phase] > 0.05 {
+        ev.current_a[phase]
+    } else if ev.charging_w > 50.0 {
+        ev.charging_w / (3.0 * st.meter.voltage_v[phase].max(1.0))
+    } else {
+        0.0
+    };
+    (f64::from(ev.target_current_a) - drawn).max(0.0)
+}
+
 /// Total charge power that keeps every phase within the limit: what the
 /// battery already draws from the grid plus the headroom of the fullest phase.
-fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32) -> i32 {
+fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32, now: u64) -> i32 {
     // PV charges the battery on the DC side and does not load the fuses.
     // Taking the smallest estimate of the battery's grid draw errs on the
     // side of less charging.
@@ -204,12 +230,13 @@ fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32) -> i32 {
         .map(|i| {
             let volts = st.meter.voltage_v[i];
             let exported_w = f64::from(-st.meter.power_w[i].min(0));
+            let reserved_w = volts * ev_unmet_a(st, i, now);
             if exported_w > 0.0 {
                 // The measured current also holds reactive current, which
                 // charging would not cancel.
-                volts * cfg.limit_a() + exported_w
+                volts * cfg.limit_a() + exported_w - reserved_w
             } else {
-                volts * (cfg.limit_a() - st.meter.current_a[i])
+                volts * (cfg.limit_a() - st.meter.current_a[i]) - reserved_w
             }
         })
         .fold(f64::INFINITY, f64::min);
@@ -413,8 +440,36 @@ mod tests {
         // Seen on the real meter: 2.24 A of current while exporting 137 W.
         let mut st = state([2.24; 3], NOW);
         st.meter.power_w = [-137; 3];
-        let allowed = allowed_charge_w(&cfg(), &st, 0);
+        let allowed = allowed_charge_w(&cfg(), &st, 0, NOW);
         assert_eq!(allowed, ((230.0 * 16.0 + 137.0) * 3.0) as i32);
+    }
+
+    #[test]
+    fn the_car_is_reserved_only_while_it_ramps() {
+        // Limit 16 A, 2 A of house load per phase.
+        let mut st = state([2.0; 3], NOW);
+        st.ev.enabled = true;
+        st.ev.session = "charging".into();
+        st.ev.target_current_a = 10;
+        let allowed = |s: &State, now: u64| allowed_charge_w(&cfg(), s, 0, now);
+
+        // Car not reporting active (full / unplugged): nothing reserved.
+        st.ev.ready = false;
+        st.ev.ramp_until = 0;
+        assert_eq!(allowed(&st, NOW), (230.0 * 14.0 * 3.0) as i32);
+
+        // Car just started: its 10 A are held back (14 - 10 = 4 A per phase).
+        st.ev.ready = true;
+        st.ev.ramp_until = NOW + 45;
+        assert_eq!(allowed(&st, NOW), (230.0 * 4.0 * 3.0) as i32);
+
+        // Once it draws, only the unmet part is reserved (the meter now shows it).
+        st.ev.current_a = [6.0; 3];
+        st.meter.current_a = [8.0; 3];
+        assert_eq!(allowed(&st, NOW), (230.0 * 4.0 * 3.0) as i32);
+
+        // Window over: the measured grid current already holds the car.
+        assert_eq!(allowed(&st, NOW + 46), (230.0 * 8.0 * 3.0) as i32);
     }
 
     #[test]

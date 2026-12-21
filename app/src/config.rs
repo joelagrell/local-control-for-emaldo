@@ -2216,20 +2216,6 @@ impl Default for HardwareConfig {
     }
 }
 
-impl Config {
-    /// Effective inverter-port -> meter-phase mapping (`0=L1, 1=L2, 2=L3`).
-    /// Honours `policy.phase_balance.inverter_phases` when customized, falling
-    /// back to legacy `hardware.phase_map` if present.
-    pub fn effective_inverter_phases(&self) -> [u8; 3] {
-        let pb = self.policy.phase_balance.inverter_phases;
-        if pb != [0, 1, 2] {
-            pb
-        } else {
-            self.hardware.phase_map.unwrap_or(pb)
-        }
-    }
-}
-
 pub struct Store {
     inner: RwLock<Config>,
     path: PathBuf,

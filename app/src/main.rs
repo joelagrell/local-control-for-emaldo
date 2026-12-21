@@ -48,6 +48,7 @@ mod gridrewards;
 mod hardlimits;
 mod hardware;
 mod history;
+mod idle_sleep;
 mod iot_button;
 mod loadforecast;
 mod logship;

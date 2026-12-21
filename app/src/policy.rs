@@ -355,6 +355,42 @@ impl Engine {
         }
         state.bal_prev = bal_active;
 
+        // Fork: open a temporary 100 % top-balance window while the packs'
+        // SoC spread is wide, so the BMS can balance the cells.
+        let spread = crate::idle_sleep::pack_soc_spread(&st);
+        let hard_max_soc = limits.map_or(100.0, |l| l.current().max_soc_percent);
+        if cfg.optimizer.max_soc_percent < 100.0 && hard_max_soc >= 99.5 {
+            if !state.spread_bal_active && spread >= crate::idle_sleep::SPREAD_OPEN_PCT {
+                state.spread_bal_active = true;
+                state.plan_cache = None;
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    format!(
+                        "pack SoC spread {spread}% >= {}%: opening temporary 100% top-balance window",
+                        crate::idle_sleep::SPREAD_OPEN_PCT
+                    ),
+                );
+            } else if state.spread_bal_active
+                && (st.battery.soc_percent >= 99.3 || spread <= crate::idle_sleep::SPREAD_CLOSE_PCT)
+            {
+                state.spread_bal_active = false;
+                state.plan_cache = None;
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    format!(
+                        "pack SoC spread balanced (spread {spread}%, soc {:.1}%): closing temporary 100% window",
+                        st.battery.soc_percent
+                    ),
+                );
+            }
+            if state.spread_bal_active {
+                cfg.optimizer.max_soc_percent = hard_max_soc.min(100.0);
+            }
+        } else if state.spread_bal_active {
+            state.spread_bal_active = false;
+        }
         // A live meter, UI update or one responsive module must not
         // mask an incomplete active CAN bank. Use the existing stop path.
         if !crate::can_poll::bank_ready(&st.can, now) {
@@ -473,12 +509,17 @@ impl Engine {
             st.battery.power_w,
         );
         let bleed_ema = state.bleed.ema;
+        // Fork: the inverters answer Modbus 3/3 after a wake. Until then (and
+        // while draining into sleep) the policy writes nothing but zero.
+        let ready = self.sleep.as_ref().is_none_or(|s| s.ready_for_setpoints());
 
         let setpoint_w;
         let reason;
         // For the plain-language summary in optimize mode: the current
         // slot's intent and price (the reason string alone doesn't say).
         let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
+        // The plan in force this tick (optimize mode), for the idle-sleep hooks.
+        let mut active_plan: Option<crate::optimizer::Plan> = None;
         // Sleep mode: the plan's sleep slots switch the inverters off.
         let mut want_sleep = false;
         // Reason shown while a sleep (planned or doze) replaces the
@@ -553,6 +594,7 @@ impl Engine {
                 }
             };
             let (w, r, b) = current_action(&plan, &cfg, &st, &mut state.follower);
+            active_plan = Some(plan.clone());
             balance = b;
             let now_i = now as i64;
             opt_now = plan
@@ -684,6 +726,76 @@ impl Engine {
         } else {
             (setpoint_w, reason)
         };
+        // Fork: hold a reached target (no wake on BMS SoC rebound), sleep at
+        // the emergency floor and on idle slots / reached targets.
+        let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+        let block_key =
+            crate::idle_sleep::current_slot_block(&cfg, now as i64, active_plan.as_ref());
+        let forced_awake = state.recharging || state.boosting || reserving || ext.is_some();
+        let (latched, latch_reason) = if have_battery && !forced_awake {
+            state.target_latch.step(
+                block_key,
+                st.battery.soc_percent,
+                st.battery.power_w,
+                discharge_floor(&cfg),
+                sleeping,
+                std::time::Instant::now(),
+            )
+        } else {
+            (false, None)
+        };
+        if latched {
+            setpoint_w = 0;
+            if let Some(lr) = latch_reason {
+                reason = lr.to_string();
+            }
+        }
+        let emergency_sleep = self.sleep.is_some()
+            && cfg.sleep.enabled
+            && have_battery
+            && !forced_awake
+            && !block_key.is_charging()
+            && st.battery.soc_percent <= crate::idle_sleep::EMERGENCY_SLEEP_SOC;
+        if emergency_sleep {
+            setpoint_w = 0;
+            want_sleep = true;
+            sleep_why = format!(
+                "emergency sleep: SoC {:.1}% <= {:.1}%",
+                st.battery.soc_percent,
+                crate::idle_sleep::EMERGENCY_SLEEP_SOC
+            );
+        }
+        if self.sleep.is_some()
+            && cfg.sleep.enabled
+            && !want_sleep
+            && !forced_awake
+            && crate::idle_sleep::should_sleep_idle(
+                &cfg,
+                &st,
+                now as i64,
+                active_plan.as_ref(),
+                setpoint_w,
+                latched,
+                block_key,
+            )
+        {
+            want_sleep = true;
+            sleep_why = if let Some(lr) = latch_reason {
+                format!("{lr}, inverters off")
+            } else if st.battery.soc_percent <= discharge_floor(&cfg) {
+                "min SoC reached, inverters off".to_string()
+            } else {
+                "idle slot, inverters off".to_string()
+            };
+        }
+        // Sleeping can switch on again at once: for an emergency, a forced
+        // charge, or when charging at the emergency floor.
+        let sleep_bypass_cooldown = emergency_sleep
+            || state.boosting
+            || state.recharging
+            || (block_key.is_charging()
+                && have_battery
+                && st.battery.soc_percent <= crate::idle_sleep::EMERGENCY_SLEEP_SOC);
         // Both kinds of forced charge and an external directive need the
         // inverters, so they beat sleep.
         let mut want_sleep =
@@ -782,13 +894,29 @@ impl Engine {
             }
             None => (setpoint_w, reason),
         };
+        // Fork: no setpoint until the inverters are Modbus-ready (sleeping,
+        // grace period, draining into sleep, or booting after a wake). The
+        // SleepController owns the pre-sleep 0 W unload and the contactors.
+        let (setpoint_w, reason) = if !want_sleep && !ready {
+            let sleep_msg = self.telem.current().sleep.reason;
+            let msg = if !sleep_msg.is_empty() {
+                sleep_msg
+            } else if sleeping {
+                "grace period to activate".to_string()
+            } else {
+                "waking inverters (waiting for Modbus ready)".to_string()
+            };
+            (0, msg)
+        } else {
+            (setpoint_w, reason)
+        };
         if let Some(sc) = &self.sleep {
             if let Some(d) = &ext {
                 if d.inhibit_sleep {
                     sc.inhibit(&format!("{}: {}", d.source, d.reason));
                 }
             }
-            sc.set_desired(want_sleep, &reason);
+            sc.set_desired_with_bypass(want_sleep, &reason, sleep_bypass_cooldown);
         }
         let cs = self.act.status();
         let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
@@ -829,7 +957,7 @@ impl Engine {
             state.last_sent = None; // hands off; next non-auto tick writes fresh
             return;
         }
-        if want_sleep {
+        if want_sleep || !ready {
             // No setpoint writes against powered-down inverters; the
             // cleared last_sent makes the first awake tick re-send.
             // Sleep is a decision too: beat the dead-man, or it zeroes
@@ -999,6 +1127,12 @@ struct EngineState {
     /// written.
     phases: crate::phasebal::PhaseBalancer,
     last_split: Option<[i32; 3]>,
+    /// Fork: holds a reached charge/discharge target against BMS SoC rebound
+    /// so the inverters are not woken again (idle_sleep.rs).
+    target_latch: crate::idle_sleep::TargetLatch,
+    /// Fork: a temporary 100 % top-balance window is open because the packs'
+    /// SoC spread passed `SPREAD_OPEN_PCT`.
+    spread_bal_active: bool,
 }
 
 impl EngineState {
@@ -1021,6 +1155,8 @@ impl EngineState {
             reserve_recharge: crate::reserve::ReserveRecharge::default(),
             phases: crate::phasebal::PhaseBalancer::default(),
             last_split: None,
+            target_latch: Default::default(),
+            spread_bal_active: false,
         }
     }
 }
@@ -1158,13 +1294,13 @@ impl PlanKey {
 
 /// The SOC floor no discharge may cross: the user reserve, but never
 /// below the absolute minimum.
-fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
+pub(crate) fn discharge_floor(p: &crate::config::PolicyConfig) -> f64 {
     p.reserve_percent.max(p.absolute_min_percent)
 }
 
 /// Local quarter-hour index (0..95) of a unix timestamp. The schedule
 /// table is local time and repeats daily.
-fn local_quarter_index(t: i64) -> usize {
+pub(crate) fn local_quarter_index(t: i64) -> usize {
     unsafe {
         let tt = t as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
@@ -1201,7 +1337,7 @@ fn full_charge_window(interval_days: u32, last: i64, now: i64, soc: f64) -> (boo
 /// The schedule override active at `t`, if any (0x80 = no override;
 /// empty table = no schedule). A one-shot table (`!override_repeat`)
 /// only applies before its `override_until` deadline.
-fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
+pub(crate) fn schedule_slot(p: &crate::config::PolicyConfig, t: i64) -> Option<u8> {
     if p.override_slots.is_empty() {
         return None;
     }
@@ -5442,6 +5578,8 @@ mod bank_tests {
             // Keep the shared timestamp fresh via a non-CAN update, as a live
             // meter or UI poll would.
             self.telem.update(|_| {});
+            // The poller reports the woken inverters ready in a live system.
+            self.sleep.mark_inverters_ready(3, 3);
             self.engine.tick(&mut self.run);
         }
 
@@ -5872,6 +6010,10 @@ mod bank_tests {
         f.tick();
         f.sleep.tick_for_test();
         assert!(!f.sleep.sleeping());
+        if sleep {
+            // The woken inverters are only written to once they answer (fork).
+            f.tick();
+        }
         assert_eq!(
             f.act.status().confirmed_w,
             Some(if sleep { 0 } else { 150 })
@@ -6055,6 +6197,8 @@ mod bank_tests {
         });
         f.tick();
         f.sleep.tick_for_test();
+        // The woken inverters are only written to once they answer (fork).
+        f.tick();
         {
             let st = f.act.state.lock().unwrap();
             assert_eq!(st.calls.len(), 1);

@@ -1838,12 +1838,6 @@ pub trait Actuator: Send + Sync {
         self.apply(watts, reason);
     }
 
-    /// `apply` with exact per-port inverter targets `[inv0, inv1, inv2]` (W).
-    /// Actuators without per-phase support apply the sum.
-    fn apply_per_phase(&self, inv_watts: [i32; 3], reason: &str) {
-        self.apply(inv_watts.iter().sum(), reason);
-    }
-
     /// Re-key the phase map (`policy.phase_balance.inverter_phases`, defined
     /// in the order of `hardware.inverter_ports`) onto the bus's current
     /// attach order — a port re-attached by the re-probe lands at the end of
@@ -1892,8 +1886,6 @@ pub struct Applied {
     pub snapshot_taken: bool,
     /// Setpoint the actuator has confirmed, in watts (+ = charging).
     pub confirmed_w: Option<i32>,
-    /// Per-port inverter setpoints `[inv0, inv1, inv2]` confirmed by hardware (W).
-    pub confirmed_per_phase: Option<[i32; 3]>,
 }
 
 /// The driver's actuator: one register in the inverter's setpoint block.
@@ -1963,17 +1955,6 @@ impl Actuator for RegisterActuator {
         );
     }
 
-    fn apply_per_phase(&self, inv_watts: [i32; 3], reason: &str) {
-        let max = crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
-        let clamped = inv_watts.map(|w| w.clamp(-max, max));
-        self.ctrl.request_per_phase(
-            crate::regs::hs_control::MAX_POWER,
-            clamped,
-            "policy",
-            reason,
-        );
-    }
-
     fn apply_safety(&self, watts: i32, reason: &str) {
         // Same register path as `apply`, but through the safety source so the
         // rate limits cannot delay a demanded reduction.
@@ -1989,19 +1970,15 @@ impl Actuator for RegisterActuator {
 
     fn status(&self) -> Applied {
         let st = self.ctrl.status();
-        let confirmed_w = st
-            .confirmed
-            .and_then(|(key, w)| (Some(key) == self.ctrl.power_context()).then_some(w));
         Applied {
             writes_enabled: st.writes_enabled,
             write_count: st.write_count,
             last_result: st.last_result.clone(),
             last_plain: st.last_plain.clone(),
             snapshot_taken: st.snapshot_taken,
-            confirmed_w,
-            // Same gate as `confirmed_w`: a queued write or a changed bus/sleep
-            // context invalidates the per-phase confirmation too.
-            confirmed_per_phase: confirmed_w.and(st.verified_per_phase),
+            confirmed_w: st
+                .confirmed
+                .and_then(|(key, w)| (Some(key) == self.ctrl.power_context()).then_some(w)),
         }
     }
 }
