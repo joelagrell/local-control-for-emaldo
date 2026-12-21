@@ -3,32 +3,40 @@
 Fork of [`johanneswilm/local-control-for-emaldo`](https://github.com/johanneswilm/local-control-for-emaldo) built on upstream **`v0.33.1`** (`fbd5d1d`, 2026-12-20), with only the custom features that upstream still lacks.
 Older lines: `main` = v0.11 (`CHANGELOG_v0.11.md`), `feat/upstream-0.27-port` = v0.27 (`CHANGELOG_v0.27.md`). Function list for further re-ports: `docs/CUSTOM_FEATURES.md`.
 
-**Status:** `861/861` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds. HIL bench run against the v0.11 / v0.27 fork binaries (see below). **Not deployed, not tested on hardware.**
+**Status:** `864/864` tests pass, `cargo fmt --check` OK, no compiler warnings, ARMv7 binary builds. HIL bench run against the v0.11 / v0.27 fork binaries (see below). Hardware state: see the end of this file.
 
 ---
 
-## 2026-12-21 (later) — gaps found after the port, loop profiles
+## 2026-12-21 (night) — the v0.11 loop, per-phase method and measurement path ported
 
-- **Fix: scheduled discharge covers the house.** In `optimize` mode a schedule override "discharge to N %" (slots 129–255, the live 186/252 slots) was a fixed `-discharge_limit` in upstream, i.e. up to −10.8 kW and an export. With `sell_from_battery = false` it now runs through the damped follower like a planned discharge (`current_action(…, schedule)`). Selling on keeps the fixed setpoint. Test: `scheduled_discharge_covers_the_house_unless_selling`.
-- **Follower keeps the car out of the battery's job:** with `ev_no_discharge` and a car above 100 W, the estimate and the grid error exclude `vehicle_w` (as the fork's loop did).
-- **Control-loop profiles by answering inverters** (`policy.follow`, new): 3 inverters = tick 2000 ms / gain 0.4, 2 = 5000 ms / 0.3, 1 = 5000 ms / 0.25. Fewer inverters switch at once; going back up needs 3 ticks in a row. Limits: tick 1000–5000 ms, gain 0.05–0.6. An event is logged on every change. Keepalive is now counted in seconds, not 5 s ticks.
-- **Known limit:** `mode = auto` with a discharge slot is still upstream's fixed `-discharge_limit` (live runs `optimize`).
+- **House-following loop = the v0.11 method** (`HouseFollower::track`, sample and hold): the setpoint starts at 88 % of the house estimate (the battery reading is DC), then each step waits `settle` seconds for the inverters to deliver it and corrects `gain` of the grid error that is left (dead band 7 W). Anything that cuts the setpoint downstream (derate, fuse guard, hard limit, absolute-min hold) is fed back (`clamp_to`) so the loop does not wind up. The 1 s policy tick runs right after each new meter sample.
+- **Parameters by answering inverters** (`policy.follow.inverters_3 / _2 / _1`, tick 1 s in all): 3 = gain 0.85, wait 3 s; 2 = 0.6, 4 s; 1 = 0.35, 6 s. Fewer inverters switch at once (and restart the loop from the estimate: the plant just changed); going back up needs 3 ticks in a row. Event on every change. Optional `fast_settle_ms` (shorter wait for errors > 300 W) rang on the HIL plant, off by default.
+- **`auto` mode follows the house too:** discharge slots and "cover the house" (101) use the same loop (EV excluded with `ev_no_discharge`). Mode `auto` with `override_default = 0x80` stays hands-off.
+- **Per-phase split = the v0.11 method** (`phasebal.rs` rewritten; `policy.phase_balance` now **on by default**): discharge: each inverter covers its own phase (share ∝ phase load = import + what that inverter delivers), re-evaluated once per meter sample after a 2 s wait; charge: equal thirds, each phase limited by the room the fuse guard leaves it. With a silent inverter: equal split over the answering ones.
+- **Fuse guard per phase** (`fuse.rs`): with a split, each phase's cap = its own battery draw + its fuse headroom; total = sum of the caps (a heavy L3 no longer limits L1/L2). Ramp-up 1 kW per 3 s (was 10 s). A session that is *waking* the inverters reserves the EV's target current at once.
+- **Measurement path:** the follower steers on the meter's own fast average (`meter.net_w_avg`: median-of-3, a step over 180 W passes at once) instead of `grid.net_w`, whose median/mean filter holds a real step back one sample; the policy ticks within ~0.2 s of a new meter sample. The meter is read every 1 s (13 reads/s would add nothing: the loop is gated by the inverters, not the meter).
+- **Fix: scheduled discharge covers the house** (earlier today): upstream fires a fixed `-discharge_limit` for "discharge to N %" overrides (an export). With `sell_from_battery = false` they follow the house.
+- Keepalive and retry are counted in seconds, not 5 s ticks.
 
 ### HIL bench (`hil_plant_diff_v033.py`, results in `plant_bench/results/tier1_hil_*_v033.json`)
-Same PTY plant as the v0.27 bench, healthy bank, rms grid W after settling:
+Same PTY plant, healthy bank unless noted, rms grid W after settling (lower = better):
 
-| Scenario | v0.11 fork | v0.27 fork | v0.33 2 s / 0.4 (default) | v0.33 5 s / 0.3 (upstream) |
+| Scenario | v0.11 fork | v0.27 fork | v0.33 (this) | upstream 5 s / 0.3 |
 |---|---|---|---|---|
-| +1.5 kW step (H2a) | 11 | 10 | 8 | 471 (not within 100 W in 30 s) |
-| −2.35 kW step (H2b) | 5 | 15 | 40 | 696 |
-| 1 inverter silent, +1.5 kW step (H6b) | does not follow (3.1 kW import) | does not follow | follows, within 100 W after ~34 s | — |
-| Charge vs fuse, L3 spike 5.5 kW (H4) | L3 33 A | 33 A | cuts charge to 0, L3 24.9 A | — |
+| Scheduled discharge, skewed load (H1a) | 6 | 12 | 3 | — |
+| +1.5 kW step (H2a) | 10 | 10 | 3 | 471 |
+| −2.35 kW step (H2b) | 16 | 14 | 2 | 696 |
+| Full charge vs fuse (H3), grid kW / max A per phase | 9.9 / 18.6 | 9.9 / 18.6 | 11.7 / 19.2 (limit 20.2) | — |
+| L3 spike 5.5 kW (H4), max A L1/L2 | 17 | 15 | 17 (L3 charge 0) | — |
+| EV 16 A + battery (H5), max A | 19.5 | 19.7 | 19.1 | — |
+| 1 inverter silent, settled (H6) | 1.6 kW import | 1.5 kW | 0.05 kW | — |
+| 1 inverter silent, +1.5 kW step (H6b) | does not follow | does not follow | follows, < 100 W after ~20 s | — |
 
-Gains above 0.5 or a 1 s tick ring (peaks −500…−660 W). 2 s / 0.4 was the best compromise.
+Gain 1.0 or settle 2 s rings (peaks −1000…−2900 W); 0.85 / 3 s was the best. Offline model (`plant_bench/sim_follower_compare.py`, real 4.5 h trace): the 3-inverter set is unstable at plant gain 2 (hence the slower sets), the 1-inverter set is stable up to gain 2 / dead time 8 s.
 
 ### Notes
-- `phase_balance` is **off by default** upstream. Turn it on (`inverter_phases = [0,1,2]`, gain 0.7) or the three inverters get equal thirds.
-- FuseGuard ramps charging up 1 kW / 10 s, so a 10 kW charge needs ~100 s to build. Per-phase cap = the fullest phase × 3, so with a heavy L3 the maximum charge is ~15 % lower than the fork's asymmetric allocation.
+- `phase_balance` gain (now default 1.0) is the share of the change toward the measured split taken per sample.
+- Known limit: the fork's hard 1.2x spike cutoff is gone; the guard reacts per meter sample instead, per phase.
 
 ---
 

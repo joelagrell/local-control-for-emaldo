@@ -233,6 +233,7 @@ impl Engine {
     fn run(&self) {
         let mut state = EngineState::new();
         let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
+        let mut last_meter_at = 0;
         loop {
             let period = self
                 .src
@@ -240,11 +241,17 @@ impl Engine {
                 .map(|ms| Duration::from_millis(ms.clamp(200, 5000)))
                 .unwrap_or(Duration::from_millis(u64::from(state.period_ms)));
             let elapsed = last_tick.elapsed();
-            if elapsed >= period {
+            // A fast loop runs right after each new meter sample instead of
+            // up to a period later: the reading it steers on is then fresh.
+            let fresh_sample = period <= Duration::from_secs(2)
+                && elapsed >= period / 2
+                && self.telem.meter_updated_at() != last_meter_at;
+            if elapsed >= period || fresh_sample {
                 last_tick = std::time::Instant::now();
+                last_meter_at = self.telem.meter_updated_at();
                 self.tick(&mut state);
             } else {
-                std::thread::sleep((period - elapsed).min(Duration::from_millis(200)));
+                std::thread::sleep((period - elapsed).min(Duration::from_millis(50)));
             }
         }
     }
@@ -289,6 +296,9 @@ impl Engine {
         let st = self.telem.current();
         let now = crate::telemetry::now_unix();
         if let Some(level) = state.loop_level.step(st.inverters.len()) {
+            // The plant changed (an inverter dropped out or came back): the
+            // setpoint worked out for the old bank no longer fits.
+            state.follower.reset();
             let profile = cfg.follow.profile(level);
             self.telem.add_event(
                 "info",
@@ -301,7 +311,11 @@ impl Engine {
         }
         let profile = cfg.follow.profile(state.loop_level.level);
         state.period_ms = profile.tick_ms;
-        state.follower.gain = Some(profile.gain);
+        state.follower.params = Some(LoopParams {
+            gain: profile.gain,
+            settle_secs: i64::from(profile.settle_ms.div_ceil(1000)),
+            fast_settle_secs: i64::from(profile.fast_settle_ms.div_ceil(1000)),
+        });
         state
             .charge_room
             .note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
@@ -677,7 +691,7 @@ impl Engine {
             self.telem.update(|s| s.policy.plan = plan);
         } else {
             state.plan_cache = None;
-            let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
+            let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now, Some(&mut state.follower));
             balance = b;
             setpoint_w = w;
             reason = r;
@@ -880,7 +894,19 @@ impl Engine {
         // Last word on the setpoint: the main fuses. Only ever lowers
         // charging; non-charging setpoints pass through unchanged.
         let wanted_w = setpoint_w;
-        let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
+        // With a per-phase split the guard limits each phase by itself.
+        // Not while an external directive needs symmetric delivery, and not
+        // with a silent inverter (the equal split over the answering ones).
+        let split_on =
+            cfg.phase_balance.enabled && ext.is_none() && !(1..3).contains(&st.inverters.len());
+        let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit_phases(
+            &cfg,
+            &st,
+            wanted_w,
+            now,
+            split_on.then(|| state.phases.phase_w()),
+        );
+        state.phases.set_caps(state.fuse_guard.phase_caps());
         fuse.planning_charge_w = state.charge_room.planning_w();
         let reason = if setpoint_w < wanted_w {
             format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
@@ -1006,6 +1032,11 @@ impl Engine {
             );
         }
         let reg = applied;
+        // Whatever cut the setpoint below what the loop asked for must not
+        // be integrated against: continue from the cut value.
+        if reg != followed_w {
+            state.follower.clamp_to(reg);
+        }
         // The decision itself is the liveness signal: a steady setpoint
         // sends no writes, but the caller is alive and the dead-man
         // must not zero it (keepalive_secs can exceed deadman_secs).
@@ -1021,7 +1052,8 @@ impl Engine {
         let verified = cs
             .confirmed_w
             .is_some_and(|c| c == reg || (!fast_ext && within_write_deadband(c, reg)));
-        let retry = control.writes_enabled && !verified && state.ticks_since_send >= 2;
+        let retry_ticks = (5000 / state.period_ms.max(1)).max(2);
+        let retry = control.writes_enabled && !verified && state.ticks_since_send >= retry_ticks;
         let keepalive_ticks = (u64::from(control.keepalive_secs) * 1000
             / u64::from(state.period_ms.max(1)))
         .max(1) as u32;
@@ -1033,7 +1065,9 @@ impl Engine {
         let mut split_cfg = cfg.phase_balance;
         // Balancing services require symmetric 3-phase delivery; house-load
         // phase balancing must not skew an external balancing setpoint.
-        if ext.is_some() {
+        // A silent inverter has no phase of its own to steer: equal split
+        // over the answering ones.
+        if !split_on {
             split_cfg.enabled = false;
         }
         split_cfg.inverter_phases = self
@@ -1751,11 +1785,8 @@ fn current_action(
         }
     }
     // A car on the house meter is not the battery's to carry.
-    let ev_w = if intent == crate::optimizer::Intent::Discharge
-        && policy.optimizer.ev_no_discharge
-        && st.vehicle_w > 100.0
-    {
-        st.vehicle_w
+    let ev_w = if intent == crate::optimizer::Intent::Discharge {
+        car_to_exclude(policy, st)
     } else {
         0.0
     };
@@ -1766,7 +1797,7 @@ fn current_action(
     }
     // Where the slot follows the house, approach it in damped steps.
     match range {
-        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w - ev_w, lo, hi),
+        Some((lo, hi)) => w = follower.step(now, w, control_grid_w(st) - ev_w, lo, hi),
         None => follower.reset(),
     }
     // Within-slot balancing, only where the slot follows the house.
@@ -1969,26 +2000,93 @@ struct HouseFollower {
     /// Last setpoint this follower asked for, W (+ = charge).
     cmd: Option<f64>,
     at: i64,
-    /// Share of the grid error corrected per step; None = `FOLLOW_GAIN`.
-    gain: Option<f64>,
+    /// Time of the last step that moved the setpoint (fork loop only).
+    moved_at: i64,
+    /// Fork loop parameters; None = the plain damped loop (`FOLLOW_GAIN`).
+    params: Option<LoopParams>,
 }
+
+/// Fork house-following loop: sample and hold. After a step the loop waits
+/// `settle_secs` for the inverters to deliver it (dead time, ramp), then
+/// corrects `gain` of the grid error that is left. With a short dead time a
+/// gain near 1 is stable and the grid is back at zero after a couple of
+/// seconds; a bank with silent inverters answers slower and gets a lower gain
+/// and a longer wait (`FollowProfile`).
+#[derive(Clone, Copy, Debug)]
+struct LoopParams {
+    gain: f64,
+    settle_secs: i64,
+    /// Shorter wait while the grid error is above `LOOP_FAST_W` (0 = none).
+    fast_settle_secs: i64,
+}
+
+/// Grid error (W) below which the fork loop leaves the setpoint alone.
+const LOOP_DEADBAND_W: f64 = 7.0;
+/// Grid error (W) above which the shorter wait applies.
+const LOOP_FAST_W: f64 = 300.0;
+/// The starting estimate is taken at this share: the battery reading is DC,
+/// so the house estimate is high by the inverter losses and an exact start
+/// exports for a few seconds.
+const LOOP_START_SHARE: f64 = 0.88;
 
 impl HouseFollower {
     fn reset(&mut self) {
         self.cmd = None;
     }
 
+    /// Something downstream (derate, fuse guard, hard limit) cut the setpoint
+    /// to `w`: continue from there, so the loop does not wind up behind it.
+    fn clamp_to(&mut self, w: i32) {
+        if let Some(cmd) = self.cmd {
+            let w = f64::from(w);
+            if (cmd < 0.0 && w > cmd) || (cmd > 0.0 && w < cmd) {
+                self.cmd = Some(w);
+            }
+        }
+    }
+
     /// One tick: `estimate` = the direct `follow_house` setpoint, `grid_w` =
     /// measured net grid power (+ = import), `lo..=hi` = the slot's range.
     fn step(&mut self, now: i64, estimate: i32, grid_w: f64, lo: i32, hi: i32) -> i32 {
-        self.step_with(
-            self.gain.unwrap_or(FOLLOW_GAIN),
-            now,
-            estimate,
-            grid_w,
-            lo,
-            hi,
-        )
+        match self.params {
+            Some(p) => self.track(p, now, estimate, grid_w, lo, hi),
+            None => self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi),
+        }
+    }
+
+    fn track(
+        &mut self,
+        p: LoopParams,
+        now: i64,
+        estimate: i32,
+        grid_w: f64,
+        lo: i32,
+        hi: i32,
+    ) -> i32 {
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let next = match self.cmd {
+            Some(cmd) if now - self.at <= FOLLOW_STALE_SECS => {
+                let wait = if p.fast_settle_secs > 0 && grid_w.abs() > LOOP_FAST_W {
+                    p.fast_settle_secs
+                } else {
+                    p.settle_secs
+                };
+                if now - self.moved_at < wait || grid_w.abs() <= LOOP_DEADBAND_W {
+                    cmd
+                } else {
+                    self.moved_at = now;
+                    cmd - p.gain * grid_w
+                }
+            }
+            _ => {
+                self.moved_at = now;
+                f64::from(estimate) * LOOP_START_SHARE
+            }
+        }
+        .clamp(lo, hi);
+        self.cmd = Some(next);
+        self.at = now;
+        next.round() as i32
     }
 
     fn step_with(
@@ -2973,16 +3071,46 @@ pub fn compute_setpoint(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> (i32, String) {
-    let (w, reason, _) = compute_setpoint_balanced(p, st, 0);
+    let (w, reason, _) = compute_setpoint_balanced(p, st, 0, None);
     (w, reason)
 }
 
+/// The grid power the follower steers on. While the grid meter is fresh: its
+/// own short average (`net_w_avg`: median-of-3 against single glitches, but a
+/// step over 180 W passes at once). The shared `grid.net_w` goes through a
+/// slower filter that holds a real step back for a sample. Without a fresh
+/// meter: the shared reading.
+fn control_grid_w(st: &crate::telemetry::State) -> f64 {
+    let fresh = st.meter.available
+        && crate::telemetry::now_unix().saturating_sub(st.meter.updated_at) <= 3
+        && st.meter.net_w_avg.is_finite();
+    if fresh {
+        st.meter.net_w_avg
+    } else {
+        st.grid.net_w
+    }
+}
+
+/// Power of a car on the house meter that the battery must not carry
+/// (`optimizer.ev_no_discharge`), W.
+fn car_to_exclude(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> f64 {
+    if p.optimizer.ev_no_discharge && st.vehicle_w > 100.0 {
+        st.vehicle_w
+    } else {
+        0.0
+    }
+}
+
 /// `compute_setpoint` with the within-slot balancing applied to the
-/// cover-the-house action. `now = 0` leaves the balancing out.
+/// cover-the-house action. `now = 0` leaves the balancing out. With a
+/// `follower`, the house-following actions (discharge while selling is off,
+/// cover the house) approach the house in the follower's steps instead of
+/// setting the direct estimate.
 fn compute_setpoint_balanced(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
     now: u64,
+    mut follower: Option<&mut HouseFollower>,
 ) -> (i32, String, Balance) {
     let soc = st.battery.soc_percent;
     let mut balance = Balance::default();
@@ -3035,6 +3163,11 @@ fn compute_setpoint_balanced(
         action = action_for_slot(p, p.override_default, soc);
     }
 
+    if !matches!(action.as_str(), "discharge" | "selfuse") {
+        if let Some(f) = follower.as_deref_mut() {
+            f.reset();
+        }
+    }
     let mut w: i32 = match action.as_str() {
         "charge" => {
             if soc >= p.override_high as f64 {
@@ -3045,7 +3178,24 @@ fn compute_setpoint_balanced(
         }
         "discharge" => {
             if soc <= discharge_floor(p) {
+                if let Some(f) = follower.as_deref_mut() {
+                    f.reset();
+                }
                 0
+            } else if let Some(f) = follower.as_deref_mut().filter(|_| covers_house(None, p)) {
+                let ev_w = car_to_exclude(p, st);
+                let est = (follow_house(crate::optimizer::Intent::Discharge, 0, None, p, st)
+                    + ev_w.round() as i32)
+                    .min(0);
+                let w = f.step(
+                    crate::telemetry::now_unix() as i64,
+                    est,
+                    control_grid_w(st) - ev_w,
+                    -p.discharge_limit(),
+                    0,
+                );
+                balance.aim = true;
+                w
             } else {
                 -p.discharge_limit()
             }
@@ -3059,10 +3209,20 @@ fn compute_setpoint_balanced(
             //   house = grid.net_w − battery.power_w   (+ = import)
             // To reach 0 W at the grid the battery must supply `house`:
             //   battery_power = −house = battery.power_w − grid.net_w
-            let house = st.grid.net_w - st.battery.power_w;
+            let ev_w = car_to_exclude(p, st);
+            let house = st.grid.net_w - st.battery.power_w - ev_w;
             let want = -house.round() as i32;
             let (lo, hi) = (-p.discharge_limit(), p.charge_limit());
-            let plain = want.clamp(lo, hi);
+            let plain = match follower.as_deref_mut() {
+                Some(f) => f.step(
+                    crate::telemetry::now_unix() as i64,
+                    want.clamp(lo, hi),
+                    control_grid_w(st) - ev_w,
+                    lo,
+                    hi,
+                ),
+                None => want.clamp(lo, hi),
+            };
             let offset = if now > 0 {
                 slot_balance_w(&p.slot_balance, &st.meter, now)
             } else {
@@ -4077,7 +4237,7 @@ mod tests {
         let (m, now) = meter_in_slot(450, 50.0);
         s.meter = m;
         s.grid.net_w = 800.0; // house 800 W, battery idle
-        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now, None);
         assert_eq!(w, -1200);
         assert_eq!(
             b,
@@ -4088,7 +4248,7 @@ mod tests {
         );
         // The discharge limit still holds.
         s.grid.net_w = 2900.0;
-        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now, None);
         assert_eq!(w, -3000);
         assert_eq!(b.offset_w, -100);
         // Without a time the plain setpoint comes back.
@@ -5010,9 +5170,33 @@ mod tests {
         assert_eq!(l.step(3), None);
         assert_eq!(l.step(3), Some(3));
         let c = crate::config::FollowConfig::default();
-        assert!(c.profile(3).tick_ms < c.profile(2).tick_ms);
         assert!(c.profile(3).gain > c.profile(2).gain);
-        assert!(c.profile(1).gain < c.profile(2).gain);
+        assert!(c.profile(2).gain > c.profile(1).gain);
+        assert!(c.profile(3).settle_ms < c.profile(2).settle_ms);
+        assert!(c.profile(2).settle_ms < c.profile(1).settle_ms);
+    }
+
+    #[test]
+    fn the_fork_loop_holds_while_the_inverters_deliver_and_then_corrects() {
+        let mut f = HouseFollower {
+            params: Some(LoopParams {
+                gain: 0.85,
+                settle_secs: 3,
+                fast_settle_secs: 0,
+            }),
+            ..Default::default()
+        };
+        // Starts at 88 % of the estimate, then waits for the inverters.
+        assert_eq!(f.step(100, -1000, 1000.0, -10_000, 0), -880);
+        assert_eq!(f.step(101, -1000, 800.0, -10_000, 0), -880);
+        assert_eq!(f.step(102, -1000, 800.0, -10_000, 0), -880);
+        // Then it takes 85 % of the error that is left.
+        assert_eq!(f.step(103, -1000, 100.0, -10_000, 0), -965);
+        // Inside the dead band nothing moves, however long it lasts.
+        assert_eq!(f.step(107, -1000, 5.0, -10_000, 0), -965);
+        // A cut made downstream (derate, fuse guard) is the new starting point.
+        f.clamp_to(-300);
+        assert_eq!(f.step(110, -1000, 100.0, -10_000, 0), -385);
     }
 
     #[test]
@@ -6300,9 +6484,10 @@ mod bank_tests {
             f.cleanup();
             w
         };
-        // The house takes 800 W: cover it instead of emptying the battery
-        // into the grid at the discharge limit.
-        assert_eq!(discharged(false), Some(-800));
+        // The house takes 800 W: the loop starts at 88 % of the estimate (the
+        // battery reading is DC) instead of emptying the battery into the grid
+        // at the discharge limit.
+        assert_eq!(discharged(false), Some(-704));
         assert_eq!(discharged(true), Some(-10_800));
     }
 

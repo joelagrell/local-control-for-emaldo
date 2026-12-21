@@ -143,9 +143,9 @@ Today card with daily kWh; hero flow with the EV node; Solar/EV info cards; dyna
 
 | Section | On v0.33.1 |
 |---|---|
-| 1.1 House following | Upstream `HouseFollower` (PR #47) + fork `policy.follow` profiles by answering inverters (2 s / 0.4 with 3); scheduled discharge slots follow the house too; fork's `FollowLoop` dropped. HIL-verified, not live |
-| 1.2 Per-phase asymmetric | Upstream `phasebal.rs` used; fork allocation dropped |
-| 1.3 Main-fuse protection | Upstream `FuseGuard` used; fork's 1.2x spike cutoff dropped; EV reservation re-added in `fuse.rs` (4.2) |
+| 1.1 House following | Fork loop re-implemented in `HouseFollower::track` (v0.11 method: 88 % start, wait + gain by answering inverters, anti-windup); scheduled discharge and `auto` follow the house. HIL-verified, not live |
+| 1.2 Per-phase asymmetric | `phasebal.rs` rewritten to the fork method (discharge per phase load, charge within per-phase fuse room) |
+| 1.3 Main-fuse protection | Upstream `FuseGuard` made per-phase (caps per phase, faster ramp, EV reserve from "waking"); fork's 1.2x spike cutoff dropped; EV reservation re-added in `fuse.rs` (4.2) |
 | 1.4 Derate as cap | Not ported (derate scales the follower output) |
 | 2.1 / 2.2 Graceful sleep/wake + grace | Ported (`sleep.rs`), works with upstream `inhibit()` |
 | 2.3 / 2.4 Idle sleep, target latch | Ported as `idle_sleep.rs` (upstream never sleeps in schedule overrides) |

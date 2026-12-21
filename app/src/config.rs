@@ -627,24 +627,32 @@ pub struct PolicyConfig {
 pub struct FollowProfile {
     /// Policy tick, ms (1000..=5000).
     pub tick_ms: u32,
-    /// Share of the grid error corrected per tick (0.05..=0.6).
+    /// Share of the grid error corrected per step (0.05..=1.0).
     pub gain: f64,
+    /// Wait after a step for the inverters to deliver it, ms (0..=15000).
+    pub settle_ms: u32,
+    /// Shorter wait while the grid error is above 300 W, ms (0 = none; off
+    /// by default: it rang on the HIL plant).
+    pub fast_settle_ms: u32,
 }
 
 impl Default for FollowProfile {
     fn default() -> Self {
         Self {
-            tick_ms: 5000,
-            gain: 0.3,
+            tick_ms: 1000,
+            gain: 0.6,
+            settle_ms: 4000,
+            fast_settle_ms: 0,
         }
     }
 }
 
 /// Fork feature: the house-following loop is tuned to how many inverters
-/// answer. A full bank gets a fast loop; with a silent inverter the plant is
-/// slower and less predictable (seen 2026-12-17), so the loop is slowed down
-/// instead of ringing. The 3-inverter setting is only used after the bank has
-/// been complete for three ticks in a row; fewer inverters switch at once.
+/// answer. A full bank gets the fast loop (1 s tick, gain 0.85, 3 s wait);
+/// with a silent inverter the plant is slower and less predictable (seen
+/// 2026-12-17), so gain goes down and the wait up instead of ringing. The
+/// 3-inverter setting is only used after the bank has been complete for three
+/// ticks in a row; fewer inverters switch at once.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FollowConfig {
@@ -657,13 +665,17 @@ impl Default for FollowConfig {
     fn default() -> Self {
         Self {
             inverters_3: FollowProfile {
-                tick_ms: 2000,
-                gain: 0.4,
+                tick_ms: 1000,
+                gain: 0.85,
+                settle_ms: 3000,
+                fast_settle_ms: 0,
             },
             inverters_2: FollowProfile::default(),
             inverters_1: FollowProfile {
-                tick_ms: 5000,
-                gain: 0.25,
+                tick_ms: 1000,
+                gain: 0.35,
+                settle_ms: 6000,
+                fast_settle_ms: 0,
             },
         }
     }
@@ -679,15 +691,19 @@ impl FollowConfig {
         };
         FollowProfile {
             tick_ms: p.tick_ms.clamp(1000, 5000),
-            gain: p.gain.clamp(0.05, 0.6),
+            gain: p.gain.clamp(0.05, 1.0),
+            settle_ms: p.settle_ms.min(15_000),
+            fast_settle_ms: p.fast_settle_ms.min(p.settle_ms),
         }
     }
 }
 
-/// Per-phase split of the setpoint (phasebal.rs). Off by default: the three
-/// inverters then get the same third each, as the vendor writes it. With it
-/// on, power is shifted between the inverters until the grid meter reads the
-/// same on all three phases. Needs the grid meter and all three inverters.
+/// Per-phase split of the setpoint (phasebal.rs). On by default in the fork;
+/// off, the three inverters get the same third each, as the vendor writes it. With it
+/// on (fork method): in discharge each inverter covers its own phase's load,
+/// in charge the thirds are limited by what the fuse guard leaves each phase.
+/// Needs the grid meter and all three inverters; with a silent inverter the
+/// equal split over the answering ones is used.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PhaseBalanceConfig {
@@ -695,16 +711,17 @@ pub struct PhaseBalanceConfig {
     /// The meter phase (0 = L1, 1 = L2, 2 = L3) each inverter port feeds,
     /// in the order of `hardware.inverter_ports`.
     pub inverter_phases: [u8; 3],
-    /// Share of the measured imbalance corrected per meter sample (0.05..1).
+    /// Share of the change toward the measured split taken per meter sample
+    /// (0.05..1; 1 = directly).
     pub gain: f64,
 }
 
 impl Default for PhaseBalanceConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             inverter_phases: [0, 1, 2],
-            gain: 0.7,
+            gain: 1.0,
         }
     }
 }

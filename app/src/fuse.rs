@@ -26,7 +26,7 @@ const MIN_PHASE_VOLTAGE: f64 = 150.0;
 /// increases come at most once per `RAMP_UP_INTERVAL_SECS`, so the battery
 /// cannot overshoot while the meter and the inverters lag behind each other.
 const RAMP_UP_W: i32 = 1000;
-const RAMP_UP_INTERVAL_SECS: u64 = 10;
+const RAMP_UP_INTERVAL_SECS: u64 = 3;
 /// The inverters are one per phase.
 const PHASES: usize = 3;
 
@@ -40,9 +40,22 @@ pub struct FuseGuard {
     sample_at: u64,
     /// When the cap last rose (unix seconds).
     raised_at: u64,
+    /// What each meter phase can take, when the inverters get different
+    /// shares (set only with a per-phase split).
+    phase_caps: Option<[i32; 3]>,
 }
 
 impl FuseGuard {
+    /// Room per meter phase for the split of the last call; None without a
+    /// per-phase split or without charging.
+    pub fn phase_caps(&self) -> Option<[i32; 3]> {
+        self.phase_caps
+    }
+
+    /// `per_phase`: the split last sent per meter phase when the inverters
+    /// get different shares; the guard then limits each phase by itself
+    /// instead of limiting all by the fullest one.
+    #[cfg(test)]
     pub(crate) fn policy_limit(
         &mut self,
         policy: &crate::config::PolicyConfig,
@@ -50,25 +63,49 @@ impl FuseGuard {
         wanted_w: i32,
         now: u64,
     ) -> (i32, FuseStatus) {
-        let result = self.limit(&policy.fuse_guard, st, wanted_w, now);
+        self.policy_limit_phases(policy, st, wanted_w, now, None)
+    }
+
+    pub(crate) fn policy_limit_phases(
+        &mut self,
+        policy: &crate::config::PolicyConfig,
+        st: &State,
+        wanted_w: i32,
+        now: u64,
+        per_phase: Option<[i32; 3]>,
+    ) -> (i32, FuseStatus) {
+        let result = self.limit_phases(&policy.fuse_guard, st, wanted_w, now, per_phase);
         if wanted_w > 0 && policy.derate.enabled && st.battery.charge_blocked {
             // The MOS veto follows this guard. Forget the unused grant but
             // keep sample_at so only a new meter sample can restart charging.
             self.cap_w = 0;
             self.granted_w = 0;
             self.raised_at = 0;
+            self.phase_caps = None;
         }
         result
     }
 
     /// Return the setpoint to use instead of `wanted_w` (+ = charge) and what
     /// to show the user. Non-charging setpoints pass through unchanged.
+    #[cfg(test)]
     pub fn limit(
         &mut self,
         cfg: &FuseGuardConfig,
         st: &State,
         wanted_w: i32,
         now: u64,
+    ) -> (i32, FuseStatus) {
+        self.limit_phases(cfg, st, wanted_w, now, None)
+    }
+
+    pub fn limit_phases(
+        &mut self,
+        cfg: &FuseGuardConfig,
+        st: &State,
+        wanted_w: i32,
+        now: u64,
+        per_phase: Option<[i32; 3]>,
     ) -> (i32, FuseStatus) {
         let mut status = FuseStatus {
             enabled: cfg.enabled,
@@ -95,7 +132,17 @@ impl FuseGuard {
         }
         if st.meter.updated_at != self.sample_at {
             self.sample_at = st.meter.updated_at;
-            let allowed = allowed_charge_w(cfg, st, self.granted_w, now);
+            let allowed = match per_phase {
+                Some(prev) => {
+                    let caps = allowed_charge_phases(cfg, st, self.granted_w, prev, now);
+                    self.phase_caps = Some(caps);
+                    caps.iter().sum::<i32>()
+                }
+                None => {
+                    self.phase_caps = None;
+                    allowed_charge_w(cfg, st, self.granted_w, now)
+                }
+            };
             if allowed < self.cap_w {
                 // Overload protection: down at once, never gradually.
                 self.cap_w = allowed;
@@ -105,6 +152,9 @@ impl FuseGuard {
             }
         }
         let granted = wanted_w.min(self.cap_w);
+        if per_phase.is_none() {
+            self.phase_caps = None;
+        }
         status.limiting = granted < wanted_w;
         self.granted_w = granted;
         (granted, status)
@@ -201,12 +251,12 @@ pub fn meter_usable(st: &State, now: u64) -> bool {
 /// `hardware.ev_ramp_reserve_secs`).
 fn ev_unmet_a(st: &State, phase: usize, now: u64) -> f64 {
     let ev = &st.ev;
-    if !(ev.enabled
-        && ev.ready
-        && now <= ev.ramp_until
-        && (ev.session == "charging" || ev.session == "starting")
-        && ev.target_current_a >= crate::ev::MIN_CURRENT_A)
-    {
+    // A session that is waking the inverters will draw the target as soon as
+    // the gun is powered: reserve it from the start, not from the first poll.
+    let waking = ev.session == "waking";
+    let ramping =
+        ev.ready && now <= ev.ramp_until && (ev.session == "charging" || ev.session == "starting");
+    if !(ev.enabled && (waking || ramping) && ev.target_current_a >= crate::ev::MIN_CURRENT_A) {
         return 0.0;
     }
     let drawn = if ev.current_a[phase] > 0.05 {
@@ -219,28 +269,62 @@ fn ev_unmet_a(st: &State, phase: usize, now: u64) -> f64 {
     (f64::from(ev.target_current_a) - drawn).max(0.0)
 }
 
-/// Total charge power that keeps every phase within the limit: what the
-/// battery already draws from the grid plus the headroom of the fullest phase.
-fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32, now: u64) -> i32 {
+/// Charge headroom of each phase, W: what the fuse limit leaves above the
+/// current the meter shows (the battery's own grid draw is part of it).
+fn headroom_per_phase(cfg: &FuseGuardConfig, st: &State, now: u64) -> [f64; PHASES] {
+    std::array::from_fn(|i| {
+        let volts = st.meter.voltage_v[i];
+        let exported_w = f64::from(-st.meter.power_w[i].min(0));
+        let reserved_w = volts * ev_unmet_a(st, i, now);
+        if exported_w > 0.0 {
+            // The measured current also holds reactive current, which
+            // charging would not cancel.
+            volts * cfg.limit_a() + exported_w - reserved_w
+        } else {
+            volts * (cfg.limit_a() - st.meter.current_a[i]) - reserved_w
+        }
+    })
+}
+
+/// What the battery draws from the grid right now, W.
+fn battery_grid_draw_w(st: &State, granted_w: i32) -> f64 {
     // PV charges the battery on the DC side and does not load the fuses.
     // Taking the smallest estimate of the battery's grid draw errs on the
     // side of less charging.
-    let from_grid = (st.battery.power_w - st.pv.power_w).clamp(0.0, f64::from(granted_w));
-    let headroom_per_phase = (0..PHASES)
-        .map(|i| {
-            let volts = st.meter.voltage_v[i];
-            let exported_w = f64::from(-st.meter.power_w[i].min(0));
-            let reserved_w = volts * ev_unmet_a(st, i, now);
-            if exported_w > 0.0 {
-                // The measured current also holds reactive current, which
-                // charging would not cancel.
-                volts * cfg.limit_a() + exported_w - reserved_w
-            } else {
-                volts * (cfg.limit_a() - st.meter.current_a[i]) - reserved_w
-            }
-        })
+    (st.battery.power_w - st.pv.power_w).clamp(0.0, f64::from(granted_w))
+}
+
+/// Total charge power that keeps every phase within the limit: what the
+/// battery already draws from the grid plus the headroom of the fullest phase.
+fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32, now: u64) -> i32 {
+    let from_grid = battery_grid_draw_w(st, granted_w);
+    let headroom = headroom_per_phase(cfg, st, now)
+        .into_iter()
         .fold(f64::INFINITY, f64::min);
-    (from_grid + headroom_per_phase * PHASES as f64).max(0.0) as i32
+    (from_grid + headroom * PHASES as f64).max(0.0) as i32
+}
+
+/// What each phase can take in charge, W, own draw included, when the
+/// inverters are given different shares (`prev_phase_w` = the split last
+/// sent, per meter phase). A heavy phase then limits only itself.
+fn allowed_charge_phases(
+    cfg: &FuseGuardConfig,
+    st: &State,
+    granted_w: i32,
+    prev_phase_w: [i32; 3],
+    now: u64,
+) -> [i32; PHASES] {
+    let from_grid = battery_grid_draw_w(st, granted_w);
+    let prev_sum: f64 = prev_phase_w.iter().map(|w| f64::from((*w).max(0))).sum();
+    let room = headroom_per_phase(cfg, st, now);
+    std::array::from_fn(|i| {
+        let own = if prev_sum > 0.0 {
+            from_grid * f64::from(prev_phase_w[i].max(0)) / prev_sum
+        } else {
+            from_grid / PHASES as f64
+        };
+        (own + room[i]).clamp(0.0, f64::from(crate::regs::hs_control::POWER_LIMIT_ABS_MAX)) as i32
+    })
 }
 
 #[cfg(test)]
@@ -324,10 +408,27 @@ mod tests {
     }
 
     #[test]
+    fn a_heavy_phase_limits_only_itself_with_a_per_phase_split() {
+        // 16 A limit; L3 is nearly full, L1 and L2 are almost idle.
+        let st = state([2.0, 2.0, 15.0], NOW);
+        let one_for_all = allowed_charge_w(&cfg(), &st, 0, NOW);
+        let caps = allowed_charge_phases(&cfg(), &st, 0, [0; 3], NOW);
+        assert!(caps[2] < 300 && caps[0] > 3000, "caps {caps:?}");
+        assert!(caps.iter().sum::<i32>() > 5 * one_for_all);
+        // The guard hands the caps on, and only with a per-phase split.
+        let mut guard = FuseGuard::default();
+        guard.limit_phases(&cfg(), &st, 5000, NOW, Some([0; 3]));
+        assert_eq!(guard.phase_caps(), Some(caps));
+        let st = state([2.0, 2.0, 15.0], NOW + 5);
+        guard.limit_phases(&cfg(), &st, 5000, NOW + 5, None);
+        assert_eq!(guard.phase_caps(), None);
+    }
+
+    #[test]
     fn ramps_to_the_wanted_power_when_there_is_room() {
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 1).0, 1000);
-        // Samples 5 s apart, one step per 10 s: 1 kW at 0 s, 2 kW at 10 s ...
-        assert_eq!(settle([1.0, 1.0, 1.0], 5000, 3).0, 2000);
+        // Samples 5 s apart, one step per 3 s: 1 kW at 0 s, 2 kW at 5 s ...
+        assert_eq!(settle([1.0, 1.0, 1.0], 5000, 3).0, 3000);
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 10).0, 5000);
     }
 
@@ -366,8 +467,8 @@ mod tests {
         assert_eq!(tick(80, true), 0);
         assert_eq!(tick(85, true), 0);
         assert_eq!(tick(90, false), 1000);
-        assert_eq!(tick(95, false), 1000);
-        assert_eq!(tick(100, false), 2000);
+        assert_eq!(tick(91, false), 1000);
+        assert_eq!(tick(95, false), 2000);
     }
 
     #[test]
@@ -470,6 +571,13 @@ mod tests {
 
         // Window over: the measured grid current already holds the car.
         assert_eq!(allowed(&st, NOW + 46), (230.0 * 8.0 * 3.0) as i32);
+
+        // A session that is still waking the inverters reserves the target.
+        st.ev.ready = false;
+        st.ev.session = "waking".into();
+        st.ev.current_a = [0.0; 3];
+        st.meter.current_a = [2.0; 3];
+        assert_eq!(allowed(&st, NOW + 100), (230.0 * 4.0 * 3.0) as i32);
     }
 
     #[test]
